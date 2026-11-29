@@ -741,7 +741,7 @@ async function buildSubtreeOverview({
   const focusNum = Number(focusId);
   const isRoot = focusNum === Number(rootId);
   const { currentKey, closedKey } = getCurrentAndClosedMonthKeys();
-  const { rootNode, legs, members } = analyzeTree(tree, focusNum, { useStoredLegForHeads: isRoot });
+  const { rootNode, legs, members, totals } = analyzeTree(tree, focusNum, { useStoredLegForHeads: isRoot });
 
   let historyRows = [];
   if (isRoot) {
@@ -1554,7 +1554,6 @@ exports.getActiveBuilders = async (req, res) => {
       const legA = legStats.find((l) => l.leg === 'A') || legStats[0];
       const legB = legStats.find((l) => l.leg === 'B') || legStats[1];
 
-      // Both primary legs (A & B) must have members and business activity
       if (legA && legB && legA.members > 0 && legB.members > 0 && legA.has_business && legB.has_business) {
         const idRow = identityMap.get(node.buyer_id) || {};
         const combinedLegPv = round2(legStats.reduce((sum, l) => sum + l.pv, 0));
