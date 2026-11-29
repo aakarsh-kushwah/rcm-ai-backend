@@ -741,7 +741,7 @@ async function buildSubtreeOverview({
   const focusNum = Number(focusId);
   const isRoot = focusNum === Number(rootId);
   const { currentKey, closedKey } = getCurrentAndClosedMonthKeys();
-  const { rootNode, legs, totals } = analyzeTree(tree, focusNum, { useStoredLegForHeads: isRoot });
+  const { rootNode, legs, members } = analyzeTree(tree, focusNum, { useStoredLegForHeads: isRoot });
 
   let historyRows = [];
   if (isRoot) {
