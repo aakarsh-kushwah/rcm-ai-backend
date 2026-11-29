@@ -1,10 +1,10 @@
 /**
  * @file server.js
- * @description Core HTTP + Socket.io server. Nothing else.
+ * @description Core HTTP + Socket.io server (High-concurrency production setup).
  *   - CORS config         -> config/cors.js
  *   - Rate limiting       -> middleware/rateLimiter.js
  *   - Metrics             -> middleware/metrics.js
- *   - Social sync jobs    -> ../rcm-reels-worker   (local process; not started by this server)
+ *   - Social sync jobs    -> ../rcm-reels-worker
  *   - Push notifications  -> In-process direct batching (controllers/notificationController.js)
  *   - Seeding             -> scripts/seedSuperAdmin.js
  */
@@ -36,20 +36,15 @@ const { metricsMiddleware, metricsHandler } = require("./middleware/metrics");
 const IS_PROD = process.env.NODE_ENV === "production";
 const PORT = Number(process.env.PORT) || 5000;
 
-// Proxy hops between the socket and the real client.
-// Client -> Cloudflare -> Edge/Render/Tablet = verify req.ip in production.
+// Proxy hops between socket and real client (Cloudflare -> Render/Tablet)
 const TRUST_PROXY_HOPS = Number(process.env.TRUST_PROXY_HOPS ?? 3);
 
 const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS) || 25 * 1000;
-// Time to keep serving while the load balancer notices /ready is failing.
 const DRAIN_DELAY_MS = Number(process.env.DRAIN_DELAY_MS ?? 5000);
 const REDIS_WAIT_MS = Number(process.env.REDIS_WAIT_MS) || 5000;
 const DB_HEALTH_INTERVAL_MS = Number(process.env.DB_HEALTH_INTERVAL_MS) || 30 * 1000;
-
-// Cloudflare already compresses responses for free. Enable only if you run without it.
 const ENABLE_APP_COMPRESSION = process.env.ENABLE_COMPRESSION === "true";
 
-// With several instances and no sticky sessions, use "websocket" only.
 const SOCKET_TRANSPORTS = (process.env.SOCKET_TRANSPORTS || "websocket,polling")
     .split(",")
     .map((t) => t.trim())
@@ -61,21 +56,16 @@ const SOCKET_TRANSPORTS = (process.env.SOCKET_TRANSPORTS || "websocket,polling")
 const app = express();
 app.disable("x-powered-by");
 
-// Which machine answered this request? Set NODE_NAME=tablet on the tablet and NODE_NAME=render on Render,
-// then look at the `x-served-by` response header in DevTools -> Network.
 const NODE_NAME = process.env.NODE_NAME || "unknown";
 app.use((req, res, next) => {
     res.setHeader("X-Served-By", NODE_NAME);
     next();
 });
-app.set("trust proxy", TRUST_PROXY_HOPS); // must be before any middleware
+app.set("trust proxy", TRUST_PROXY_HOPS);
 
 const server = http.createServer(app);
-
-// Must be higher than the load balancer idle timeout (~60s).
 server.keepAliveTimeout = 65 * 1000;
 server.headersTimeout = 66 * 1000;
-// Whole request (incl. 10MB image uploads on slow mobile networks) must finish in 2 min.
 server.requestTimeout = 120 * 1000;
 
 let isShuttingDown = false;
@@ -90,7 +80,7 @@ const isInfraPath = (req) =>
 // 🛡️ MIDDLEWARE
 // ============================================================
 
-// 1. Logging (never log Authorization / Cookie / Set-Cookie)
+// 1. Logging
 app.use(
     pinoHttp({
         logger,
@@ -123,26 +113,30 @@ app.use(metricsMiddleware(isInfraPath));
 app.use(helmet({ crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" } }));
 if (ENABLE_APP_COMPRESSION) app.use(compression());
 
-// 4. CORS
-// NOTE: `origin: true` reflects any request Origin. In production, review whether strict
-// allowlist (`allowedOrigins`) should be enforced instead so arbitrary origins aren't reflected.
-app.use(
-    cors({
-        origin: true,
-        credentials: true,
-        allowedHeaders: [
-            "Content-Type",
-            "Authorization",
-            "x-lifelines-token",
-            "X-Requested-With",
-            "Accept",
-            "Origin",
-            "X-Trace-Id",
-        ],
-    })
-);
+// 4. CORS (MUST be before rate limiter so even 429/5xx responses carry CORS headers)
+const corsOptions = {
+    origin: true,
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+        "Content-Type",
+        "Authorization",
+        "x-lifelines-token",
+        "X-Requested-With",
+        "Accept",
+        "Origin",
+        "X-Trace-Id",
+        "Cache-Control",
+        "Pragma",
+    ],
+    maxAge: 86400, // Cache preflight for 24h to cut OPTIONS traffic drastically
+};
 
-// 5. Infra endpoints BEFORE the rate limiter so probes are never throttled
+app.use(cors(corsOptions));
+// Short-circuit preflight OPTIONS before rate limiter so preflight never gets 429
+app.options("*", cors(corsOptions));
+
+// 5. Infra endpoints BEFORE rate limiter
 const checkDb = async () => {
     if (isCheckingDb || isShuttingDown) return;
     isCheckingDb = true;
@@ -157,7 +151,6 @@ const checkDb = async () => {
     }
 };
 
-// Liveness: "is the process alive?" Never fails because of DB. Fails only while shutting down.
 app.get("/health", (req, res) => {
     res.status(isShuttingDown ? 503 : 200).json({
         status: isShuttingDown ? "shutting_down" : "alive",
@@ -166,7 +159,6 @@ app.get("/health", (req, res) => {
     });
 });
 
-// Readiness: "should traffic be routed here?"
 app.get("/ready", (req, res) => {
     const ok = dbHealthy && !isShuttingDown;
     res.status(ok ? 200 : 503).json({
@@ -179,10 +171,19 @@ app.get("/ready", (req, res) => {
 
 app.get("/metrics", metricsHandler);
 
-// 6. Global rate limiter (Redis-backed when rate-limit-redis is installed)
-app.use(globalLimiter);
+// 6. Global rate limiter (skip OPTIONS and lightweight lifelines status polling)
+app.use((req, res, next) => {
+    if (
+        req.method === "OPTIONS" ||
+        req.path.startsWith("/api/lifelines/status/") ||
+        req.path.startsWith("/lifelines/status/")
+    ) {
+        return next();
+    }
+    return globalLimiter(req, res, next);
+});
 
-// 7. Parsers (small default. Multipart uploads are handled by Multer inside the upload route)
+// 7. Parsers
 app.use(cookieParser());
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ limit: "1mb", extended: true }));
@@ -191,13 +192,30 @@ app.use(express.urlencoded({ limit: "1mb", extended: true }));
 // 🔌 SOCKET.IO
 // ============================================================
 const io = socketIo(server, {
-    cors: { origin: allowedOrigins, credentials: true },
+    cors: {
+        origin: Array.isArray(allowedOrigins) && allowedOrigins.length > 0 ? allowedOrigins : true,
+        credentials: true,
+    },
     transports: SOCKET_TRANSPORTS,
-    perMessageDeflate: false, // saves a lot of CPU at high connection counts
+    perMessageDeflate: false,
     pingInterval: 25 * 1000,
     pingTimeout: 20 * 1000,
     maxHttpBufferSize: 1e6,
 });
+
+io.on("connection", (socket) => {
+    socket.on("join", (room) => {
+        if (room && typeof room === "string" && room.length <= 64) {
+            socket.join(room);
+        }
+    });
+    socket.on("leave", (room) => {
+        if (room && typeof room === "string" && room.length <= 64) {
+            socket.leave(room);
+        }
+    });
+});
+
 app.set("io", io);
 setIoInstance(io);
 
@@ -213,9 +231,7 @@ const waitForRedis = (timeoutMs) =>
             resolve(true);
         };
         const timer = setTimeout(() => {
-            if (typeof redisClient.off === "function") {
-                redisClient.off("ready", onReady);
-            }
+            if (typeof redisClient.off === "function") redisClient.off("ready", onReady);
             resolve(false);
         }, timeoutMs);
 
@@ -230,17 +246,13 @@ const waitForRedis = (timeoutMs) =>
 const attachSocketRedisAdapter = async () => {
     try {
         if (!redisClient || typeof redisClient.duplicate !== "function") {
-            logger.warn(
-                "Redis client does not support duplicate(); Socket.io running with in-memory adapter (single instance only)."
-            );
+            logger.warn("Redis duplicate() unavailable; Socket.io using in-memory adapter.");
             return;
         }
 
         const ready = await waitForRedis(REDIS_WAIT_MS);
         if (!ready) {
-            logger.warn(
-                "Redis not ready after wait; Socket.io is running with in-memory adapter (single instance only)."
-            );
+            logger.warn("Redis not ready after wait; Socket.io using in-memory adapter.");
             return;
         }
 
@@ -254,10 +266,7 @@ const attachSocketRedisAdapter = async () => {
         io.adapter(createAdapter(pubClient, subClient));
         logger.info("Socket.io Redis adapter attached");
     } catch (err) {
-        logger.warn(
-            { err: err.message },
-            "Socket.io Redis adapter skipped; running with in-memory adapter (single instance only)"
-        );
+        logger.warn({ err: err.message }, "Socket.io Redis adapter skipped; using in-memory adapter.");
     }
 };
 
@@ -266,7 +275,6 @@ const attachSocketRedisAdapter = async () => {
 // ============================================================
 const apiV1 = express.Router();
 
-// More specific paths MUST be mounted before their parent ("/admin")
 apiV1.use("/admin/instagram", require("./routes/instagramRoutes"));
 apiV1.use("/upload", require("./routes/uploadRoutes"));
 apiV1.use("/auth", require("./routes/authRoutes"));
@@ -290,7 +298,6 @@ const lifelinesRoutes = require("./routes/lifelinesRoutes");
 app.use("/api/lifelines", lifelinesRoutes);
 app.use("/lifelines", lifelinesRoutes);
 
-// /api/v1 is canonical; /api kept for backward compatibility
 app.use("/api/v1", apiV1);
 app.use("/api", apiV1);
 
@@ -301,7 +308,6 @@ app.use((req, res) => {
     res.status(404).json({ success: false, message: "Route not found", traceId: req.id });
 });
 
-/** Converts known library errors (Multer, body-parser) into correct 4xx responses. */
 const normalizeError = (err) => {
     if (err && err.name === "MulterError") {
         switch (err.code) {
@@ -351,13 +357,11 @@ const startServer = async () => {
     try {
         await connectDB();
 
-        // Run patchColumns strictly once at startup
         const patchColumns = require("./scripts/patchColumns");
         await patchColumns().catch((err) =>
             logger.warn({ err: err.message }, "Startup patchColumns warning")
         );
 
-        // Cross-platform safe auto-migrations (Windows + Linux)
         await new Promise((resolve) => {
             const { spawn } = require("child_process");
             const envFlag = IS_PROD ? "production" : process.env.NODE_ENV || "development";
@@ -368,10 +372,7 @@ const startServer = async () => {
             });
 
             migrate.on("error", (err) => {
-                logger.warn(
-                    { err: err.message },
-                    "⚠️ [MIGRATION SKIPPED] Could not trigger migration CLI process."
-                );
+                logger.warn({ err: err.message }, "⚠️ [MIGRATION SKIPPED] Could not trigger migration CLI process.");
                 resolve();
             });
 
@@ -379,15 +380,13 @@ const startServer = async () => {
                 if (code === 0) {
                     logger.info("✅ [MIGRATION SUCCESS] Database schema is up to date.");
                 } else {
-                    logger.warn(
-                        `⚠️ [MIGRATION WARNING] Database migration process exited with code ${code}.`
-                    );
+                    logger.warn(`⚠️ [MIGRATION WARNING] Database migration process exited with code ${code}.`);
                 }
                 resolve();
             });
         });
 
-        await checkDb(); // so /ready is correct immediately, not after 30s
+        await checkDb();
         await attachSocketRedisAdapter();
 
         if (!healthTimer) {
@@ -400,6 +399,7 @@ const startServer = async () => {
                 {
                     port: PORT,
                     env: process.env.NODE_ENV,
+                    node: NODE_NAME,
                     trustProxy: TRUST_PROXY_HOPS,
                     transports: SOCKET_TRANSPORTS,
                 },
@@ -407,7 +407,7 @@ const startServer = async () => {
             );
         });
     } catch (err) {
-        console.error("❌ STARTUP FAILURE:", err); // logger may not flush before exit
+        console.error("❌ STARTUP FAILURE:", err);
         logger.fatal({ err: err.message, stack: err.stack }, "Startup failure");
         process.exit(1);
     }
@@ -420,7 +420,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
     if (isShuttingDown) return;
-    isShuttingDown = true; // /ready and /health now return 503
+    isShuttingDown = true;
     logger.info(`${signal} received. Starting graceful shutdown...`);
 
     const forceTimer = setTimeout(() => {
@@ -435,12 +435,10 @@ const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
             healthTimer = null;
         }
 
-        // Give the load balancer time to stop routing new traffic here.
         if (drain && DRAIN_DELAY_MS > 0) await sleep(DRAIN_DELAY_MS);
 
-        // Stop accepting new connections; drop idle keep-alive sockets so close() can finish
         if (typeof server.closeIdleConnections === "function") server.closeIdleConnections();
-        await new Promise((resolve) => io.close(() => resolve())); // also closes the HTTP server
+        await new Promise((resolve) => io.close(() => resolve()));
         logger.info("HTTP + Socket.io drained.");
 
         const results = await Promise.allSettled([
@@ -452,9 +450,7 @@ const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
         ]);
         results
             .filter((r) => r.status === "rejected")
-            .forEach((r) =>
-                logger.warn({ err: r.reason?.message }, "Error during resource close")
-            );
+            .forEach((r) => logger.warn({ err: r.reason?.message }, "Error during resource close"));
 
         logger.info("All connections closed. Bye.");
         process.exit(exitCode);
@@ -473,7 +469,6 @@ process.on("unhandledRejection", (reason) => {
     );
 });
 process.on("uncaughtException", (err) => {
-    // Process state may be corrupt: do not wait for drain, exit fast.
     logger.fatal({ err: err.message, stack: err.stack }, "Uncaught exception");
     shutdown("uncaughtException", 1, { drain: false });
 });
