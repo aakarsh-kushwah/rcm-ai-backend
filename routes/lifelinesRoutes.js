@@ -121,11 +121,15 @@ router.get('/live-check', routeTimeout(8000), safe('liveCheckLifelines'));
 router.get('/status/:buyerId', safe('getSyncStatus'));
 router.get('/status', safe('getSyncStatus'));
 
-// --- Core Overview & High-Speed Macro Stats ---
+// --- Core Overview, Member Full Overview & Active Builders ---
 router.get('/overview/:buyerId', routeTimeout(15000), safe('getLifelinesOverview', ['getOverview']));
 router.get('/overview', routeTimeout(15000), safe('getLifelinesOverview', ['getOverview']));
+router.get('/member-overview/:buyerId', routeTimeout(15000), safe('getMemberOverview', ['getLifelinesOverview']));
+router.get('/member-overview', routeTimeout(15000), safe('getMemberOverview', ['getLifelinesOverview']));
+router.get('/active-builders/:buyerId', routeTimeout(15000), safe('getActiveBuilders'));
+router.get('/active-builders', routeTimeout(15000), safe('getActiveBuilders'));
 
-// --- Recent Team Joinings Tracker (Last 3 Months, Proposer/Sponsor) ---
+// --- Recent Team Joinings Tracker (Current + Past Months History, Leg Breakdown) ---
 router.get('/new-joinings/:buyerId', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 router.get('/new-joinings', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 
