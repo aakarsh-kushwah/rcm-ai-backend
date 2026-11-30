@@ -23,12 +23,13 @@ const socketIo = require("socket.io");
 const { createAdapter } = require("@socket.io/redis-adapter");
 
 const { logger } = require("./utils/logger");
-const { connectDB, sequelize } = require("./models");
+const { connectDB, sequelize, pingDB } = require("./models");
 const { connection: redisClient } = require("./config/redis");
 const { setIoInstance } = require("./services/socketService");
 const { allowedOrigins } = require("./config/cors");
 const { globalLimiter, getClientIp } = require("./middleware/rateLimiter");
 const { metricsMiddleware, metricsHandler } = require("./middleware/metrics");
+const { initClosingCronJobs, stopClosingCronJobs } = require("./services/closingCronService");
 
 // ============================================================
 // ⚙️ CONFIG
@@ -154,7 +155,11 @@ const checkDb = async () => {
     if (isCheckingDb || isShuttingDown) return;
     isCheckingDb = true;
     try {
-        await sequelize.authenticate();
+        if (typeof pingDB === "function") {
+            await pingDB();
+        } else {
+            await sequelize.authenticate();
+        }
         dbHealthy = true;
     } catch (err) {
         dbHealthy = false;
@@ -321,6 +326,11 @@ apiV1.use("/channels", require("./routes/channelRoutes"));
 apiV1.use("/calculator", require("./routes/calculatorRoutes"));
 apiV1.use("/shorts", require("./routes/shortsRoutes"));
 
+// Graceful cart user-data fallback (prevents frontend 404 spam on auth hydration)
+apiV1.get("/user/cart/user-data", (req, res) => {
+    res.status(200).json({ success: true, cart: [], items: [], count: 0 });
+});
+
 // Lifelines routes
 const lifelinesRoutes = require("./routes/lifelinesRoutes");
 app.use("/api/lifelines", lifelinesRoutes);
@@ -429,6 +439,9 @@ const startServer = async () => {
         await checkDb(); // so /ready is correct immediately, not after 30s
         await attachSocketRedisAdapter();
 
+        // Initialize automated Month-End Closing Snapshot scheduler (23:30 & 23:58 IST + 1st day 06:00 IST)
+        initClosingCronJobs();
+
         if (!healthTimer) {
             healthTimer = setInterval(checkDb, DB_HEALTH_INTERVAL_MS);
             healthTimer.unref();
@@ -471,6 +484,8 @@ const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
     forceTimer.unref();
 
     try {
+        stopClosingCronJobs();
+
         if (healthTimer) {
             clearInterval(healthTimer);
             healthTimer = null;

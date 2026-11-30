@@ -1,7 +1,14 @@
 ﻿'use strict';
 
+const crypto = require('crypto');
 const axios = require('axios');
-const { RcmIdentity, RcmMonthlyTurnoverHistory, MemberMonthlySnapshot, sequelize } = require('../models');
+const {
+  RcmIdentity,
+  RcmMonthlyTurnoverHistory,
+  MemberMonthlySnapshot,
+  LifelineBuildRequest,
+  sequelize
+} = require('../models');
 const { parseQuery } = require('../utils/queryParser');
 const {
   createRcmSession,
@@ -14,8 +21,71 @@ const { searchLifelineMembers } = require('../utils/treeSearchHelper');
 const { emitProgress } = require('../services/socketService');
 const { issueToken, revokeToken, allowAttempt, clearAttempts } = require('../services/lifelinesAuth');
 const activeView = require('../services/rcmActiveView');
+const { runMonthEndClosingJob, syncSingleRootSnapshot } = require('../services/closingCronService');
 
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
+const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
+
+// ---------------------------------------------------------------------------
+// AES-256-GCM Credential Encryption + Mailer Helper (Self-contained & safe)
+// ---------------------------------------------------------------------------
+function getCryptoKey() {
+  const secret =
+    process.env.LIFELINE_CRED_KEY ||
+    process.env.CREDENTIAL_ENCRYPTION_KEY ||
+    process.env.JWT_SECRET ||
+    'teamdekho-lifeline-default-key-change-in-env';
+  return crypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function encryptSecret(plainText) {
+  if (!plainText) return null;
+  const key = getCryptoKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+async function sendLifelineReadyEmail(toEmail, { buyerId, associateName }) {
+  if (!toEmail) return { sent: false, reason: 'missing_email' };
+  const smtpUser = process.env.SMTP_USER || process.env.MAIL_USER || process.env.GMAIL_USER;
+  const smtpPass = process.env.SMTP_PASS || process.env.MAIL_PASS || process.env.GMAIL_APP_PASSWORD;
+
+  if (!smtpUser || !smtpPass) {
+    console.warn(`[MAILER NOTICE] SMTP credentials not configured; queued notification for ${toEmail} (Buyer ID: ${buyerId})`);
+    return { sent: false, reason: 'smtp_not_configured' };
+  }
+
+  try {
+    const nodemailer = require('nodemailer');
+    const transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: { user: smtpUser, pass: smtpPass }
+    });
+
+    const displayName = associateName || `Associate #${buyerId}`;
+    await transporter.sendMail({
+      from: `"TeamDekho Lifelines" <${SENDER_EMAIL}>`,
+      to: toEmail,
+      subject: `Your TeamDekho Lifeline Tree is Ready (${buyerId})`,
+      html: `
+        <div style="font-family:Arial,sans-serif;line-height:1.6;color:#111;">
+          <h2>Lifeline Tree Ready</h2>
+          <p>Namaste <strong>${displayName}</strong> (ID: <strong>${buyerId}</strong>),</p>
+          <p>Aapka Lifeline network tree aur data TeamDekho par <strong>READY</strong> ho gaya hai.</p>
+          <p>Ab aap login karke apna current month live data, legs summary, new joinings, aur past closed months ki history dekh sakte hain.</p>
+          <p style="font-size:12px;color:#666;">TeamDekho Support • ${SENDER_EMAIL}</p>
+        </div>
+      `
+    });
+    return { sent: true };
+  } catch (err) {
+    console.warn('[MAILER WARN]:', err.message);
+    return { sent: false, reason: err.message };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Resilient Scraper & Session Adapters
@@ -103,9 +173,17 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   setImmediate(async () => {
     try {
       await scrapeGroupSafe(session, buyerId, macroInfo);
+      if (typeof syncSingleRootSnapshot === 'function') {
+        await syncSingleRootSnapshot(buyerId).catch(() => {});
+      }
     } catch (err) {
       console.error('[BACKGROUND CRAWL ERROR]:', err.message);
-      emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'error', isComplete: true, message: 'Tree sync failed.' });
+      emitProgress('LIFELINES_SYNC_PROGRESS', {
+        buyerId,
+        status: 'error',
+        isComplete: true,
+        message: 'Tree sync failed.'
+      });
     } finally {
       activeBackgroundCrawls.delete(crawlKey);
       invalidateTree(buyerId);
@@ -436,12 +514,12 @@ const NODE_COLUMN_CANDIDATES = [
   'buyer_id', 'parent_id', 'name', 'status', 'kyc_status', 'leg_type', 'level',
   'current_pv', 'self_pv', 'repurchase_amt', 'purchase_amt', 'total_group_pv', 'children_count',
   'join_date', 'sponsor_id', 'sponsor_name', 'proposer_id', 'proposer_name',
-  'is_baseline', 'discovered_at'
+  'is_baseline', 'discovered_at', 'lft', 'rgt', 'root_buyer_id'
 ];
-const GRAPH_TTL_MS = 30 * 1000;
+const GRAPH_TTL_MS = 45 * 1000;
 const GRAPH_MIN_RELOAD_MS = 5 * 1000;
-const TREE_TTL_MS = 15 * 1000;
-const MAX_CACHED_TREES = 8;
+const TREE_TTL_MS = 20 * 1000;
+const MAX_CACHED_TREES = 5;
 
 let nodeDescPromise = null;
 function getNodeDesc() {
@@ -473,6 +551,7 @@ function normalizeNode(row, depth) {
   return {
     buyer_id: Number(row.buyer_id),
     parent_id: row.parent_id === null || row.parent_id === undefined || row.parent_id === '' ? null : Number(row.parent_id),
+    root_buyer_id: row.root_buyer_id ? Number(row.root_buyer_id) : null,
     name: row.name || null,
     status: Number(row.status ?? 1),
     kyc_status: row.kyc_status || null,
@@ -490,6 +569,8 @@ function normalizeNode(row, depth) {
     proposer_name: row.proposer_name || null,
     is_baseline: row.is_baseline === undefined || row.is_baseline === null ? 1 : Number(row.is_baseline),
     discovered_at: row.discovered_at || null,
+    lft: row.lft !== undefined && row.lft !== null ? Number(row.lft) : null,
+    rgt: row.rgt !== undefined && row.rgt !== null ? Number(row.rgt) : null,
     depth
   };
 }
@@ -729,6 +810,32 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
   return { rootNode, legs, members, totals };
 }
 
+// ---------------------------------------------------------------------------
+// Historical Snapshot Reader (Closed / Past Months)
+// ---------------------------------------------------------------------------
+async function loadHistoricalMonthData(rootId, monthKey) {
+  const cleanKey = String(monthKey || '').replace('-', '').trim();
+  const dashedKey = /^\d{6}$/.test(cleanKey)
+    ? `${cleanKey.slice(0, 4)}-${cleanKey.slice(4, 6)}`
+    : cleanKey;
+
+  const histRows = await RcmMonthlyTurnoverHistory.findAll({
+    where: { buyer_id: Number(rootId), year_month: [cleanKey, dashedKey] },
+    raw: true
+  }).catch(() => []);
+  const summaryRow = histRows[0] || null;
+
+  const snapRows = await select(
+    `SELECT * FROM rcm_member_monthly_snapshots
+     WHERE month_key IN (:cleanKey, :dashedKey)
+     ORDER BY total_group_pv DESC, pv DESC
+     LIMIT 1000`,
+    { cleanKey, dashedKey }
+  ).catch(() => []);
+
+  return { summaryRow, snapRows, monthKey: cleanKey };
+}
+
 // Builds a full overview payload for ANY focusId (root user or any downline member)
 async function buildSubtreeOverview({
   tree,
@@ -827,7 +934,6 @@ async function buildSubtreeOverview({
     };
   });
 
-  // New joinings history across months for this focusId's entire downline
   const joiningHistoryByMonth = [];
   const now = new Date();
   let baseDate = now;
@@ -899,6 +1005,14 @@ async function buildSubtreeOverview({
     });
   }
 
+  // If user selected a specific closed/past month (e.g., 202610), attach locked snapshot info
+  const cleanRequestedMonth = String(requestedMonthKey || '').replace('-', '').trim();
+  const isViewingPastMonth = /^\d{6}$/.test(cleanRequestedMonth) && cleanRequestedMonth !== currentKey;
+  let historicalSnapshot = null;
+  if (isViewingPastMonth && isRoot) {
+    historicalSnapshot = await loadHistoricalMonthData(rootId, cleanRequestedMonth);
+  }
+
   const officialPin = pickPin(identity);
   const profilePic = pickPhoto(identity);
   const displayName = identity.name || rootNode?.name || `Associate #${focusNum}`;
@@ -919,6 +1033,9 @@ async function buildSubtreeOverview({
     photoUrl: profilePic,
     synced: Boolean(rootNode || turnoverCurrent || activeLive.exists),
     treeTruncated: Boolean(tree.truncated),
+    isViewingPastMonth,
+    selectedMonthKey: isViewingPastMonth ? cleanRequestedMonth : currentKey,
+    historicalSnapshot,
     total_pv: totalPv,
     totalPv,
     self_pv: selfPv,
@@ -1067,13 +1184,14 @@ async function fetchTurnoverRows(buyerId, limit = 12) {
 }
 
 // ---------------------------------------------------------------------------
-// POST /sync
+// POST /sync (Live Credential Verify + Ready Tree Fast Sync OR 24h Queue)
 // ---------------------------------------------------------------------------
 exports.syncLifelines = async (req, res) => {
   try {
     setNoStore(res);
     const rawId = req.body?.buyerId || req.body?.buyer_id || req.body?.dist_no || req.body?.distNo || req.body?.rcmId || req.body?.id;
     const password = req.body?.password || req.body?.rcmPassword || req.body?.pass;
+    const userEmail = String(req.body?.email || req.body?.userEmail || req.user?.email || '').trim();
     const buyerId = safeNumber(rawId, 0);
 
     if (!/^\d{6,10}$/.test(String(buyerId)) || !password) {
@@ -1119,10 +1237,51 @@ exports.syncLifelines = async (req, res) => {
       console.warn('[MACRO FETCH FALLBACK]:', macroErr.message);
     }
 
+    // Check if tree already exists in TiDB
+    const existingNodeRows = await select(
+      'SELECT buyer_id FROM rcm_downline_nodes WHERE buyer_id = :buyerId OR parent_id = :buyerId LIMIT 1',
+      { buyerId }
+    ).catch(() => []);
+    const hasExistingTree = existingNodeRows.length > 0;
+    const autoBuildOnLive = process.env.AUTO_BUILD_ON_LIVE === 'true';
+
+    if (!hasExistingTree && !autoBuildOnLive && LifelineBuildRequest) {
+      const existingReq = await LifelineBuildRequest.findOne({ where: { buyer_id: buyerId } }).catch(() => null);
+      if (!existingReq || existingReq.status !== 'READY') {
+        const encryptedPassword = encryptSecret(password);
+        const assocName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
+        const targetEmail = userEmail || existingReq?.user_email || SENDER_EMAIL;
+
+        await LifelineBuildRequest.upsert({
+          buyer_id: buyerId,
+          associate_name: assocName,
+          user_id: req.user?.id || null,
+          user_email: targetEmail,
+          encrypted_password: encryptedPassword,
+          status: existingReq?.status === 'BUILDING' ? 'BUILDING' : 'PENDING_BUILD',
+          requested_at: existingReq?.requested_at || new Date()
+        }).catch((err) => console.warn('[BUILD QUEUE UPSERT WARN]:', err.message));
+
+        return sendSafe(res, 200, {
+          success: true,
+          pendingBuild: true,
+          status: 'PENDING_BUILD',
+          setupEtaHours: 24,
+          message: 'Your Lifeline setup is in progress and will be ready within 24 hours. We will notify you via email once completed.',
+          token,
+          lifelinesToken: token,
+          buyerId,
+          identity: macroInfo?.identity || { buyer_id: buyerId }
+        });
+      }
+    }
+
     invalidateTree(buyerId);
 
     sendSafe(res, 200, {
       success: true,
+      pendingBuild: false,
+      status: 'READY',
       message: 'Instant macro overview unlocked.',
       token,
       lifelinesToken: token,
@@ -1149,6 +1308,156 @@ exports.syncLifelines = async (req, res) => {
   } catch (error) {
     console.error('Error in syncLifelines:', error.message);
     return sendSafe(res, 500, { success: false, message: 'Lifelines sync failed.' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Build Queue & Admin Endpoints
+// ---------------------------------------------------------------------------
+exports.requestLifelineBuild = async (req, res) => {
+  try {
+    setNoStore(res);
+    const buyerId = safeNumber(req.body?.buyerId || req.body?.buyer_id, 0);
+    const email = String(req.body?.email || req.user?.email || '').trim();
+    const associateName = String(req.body?.associateName || req.body?.name || '').trim() || `Associate #${buyerId}`;
+    const password = req.body?.password || '';
+
+    if (!/^\d{6,10}$/.test(String(buyerId))) {
+      return sendSafe(res, 400, { success: false, message: 'Valid RCM buyerId is required.' });
+    }
+    if (!email) {
+      return sendSafe(res, 400, { success: false, message: 'Email address is required for notification.' });
+    }
+    if (!LifelineBuildRequest) {
+      return sendSafe(res, 500, { success: false, message: 'Build queue model unavailable.' });
+    }
+
+    const payload = {
+      buyer_id: buyerId,
+      associate_name: associateName,
+      user_id: req.user?.id || null,
+      user_email: email,
+      status: 'PENDING_BUILD',
+      requested_at: new Date()
+    };
+    if (password) {
+      payload.encrypted_password = encryptSecret(password);
+    }
+
+    await LifelineBuildRequest.upsert(payload);
+    return sendSafe(res, 200, {
+      success: true,
+      status: 'PENDING_BUILD',
+      setupEtaHours: 24,
+      message: 'Your Lifeline setup is in progress and will be ready within 24 hours. We will notify you via email once completed.'
+    });
+  } catch (err) {
+    console.error('Error in requestLifelineBuild:', err.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to submit Lifeline setup request.' });
+  }
+};
+
+exports.getBuildRequestStatus = async (req, res) => {
+  try {
+    setNoStore(res);
+    const buyerId = safeNumber(req.params.buyerId || req.query.buyerId, 0);
+    if (!buyerId || !LifelineBuildRequest) {
+      return sendSafe(res, 200, { success: true, status: 'UNKNOWN' });
+    }
+    const row = await LifelineBuildRequest.findOne({
+      where: { buyer_id: buyerId },
+      attributes: ['id', 'buyer_id', 'associate_name', 'user_email', 'status', 'requested_at', 'completed_at', 'notified_at'],
+      raw: true
+    });
+    return sendSafe(res, 200, { success: true, data: row || null, status: row?.status || 'NOT_REQUESTED' });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Failed to check build request status.' });
+  }
+};
+
+exports.getAdminBuildRequests = async (req, res) => {
+  try {
+    setNoStore(res);
+    if (!LifelineBuildRequest) return sendSafe(res, 200, { success: true, data: [] });
+    const statusFilter = String(req.query.status || '').trim();
+    const where = statusFilter ? { status: statusFilter } : {};
+    const rows = await LifelineBuildRequest.findAll({
+      where,
+      order: [['requested_at', 'DESC']],
+      limit: 200,
+      raw: true
+    });
+    return sendSafe(res, 200, { success: true, data: rows });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Failed to load build requests.' });
+  }
+};
+
+exports.markBuildReadyAndNotify = async (req, res) => {
+  try {
+    setNoStore(res);
+    const id = req.params.id;
+    const buyerIdParam = safeNumber(req.body?.buyerId || req.body?.buyer_id, 0);
+    if (!LifelineBuildRequest) {
+      return sendSafe(res, 500, { success: false, message: 'Build queue model unavailable.' });
+    }
+
+    const record = id
+      ? await LifelineBuildRequest.findByPk(id)
+      : await LifelineBuildRequest.findOne({ where: { buyer_id: buyerIdParam } });
+
+    if (!record) {
+      return sendSafe(res, 404, { success: false, message: 'Build request not found.' });
+    }
+
+    const now = new Date();
+    const mailRes = await sendLifelineReadyEmail(record.user_email, {
+      buyerId: record.buyer_id,
+      associateName: record.associate_name
+    });
+
+    // Wipe encrypted password once tree is marked READY
+    await record.update({
+      status: 'READY',
+      encrypted_password: null,
+      completed_at: now,
+      notified_at: mailRes.sent ? now : record.notified_at
+    });
+
+    invalidateTree(record.buyer_id);
+
+    return sendSafe(res, 200, {
+      success: true,
+      message: mailRes.sent
+        ? 'Lifeline marked READY, password wiped, and email sent.'
+        : 'Lifeline marked READY and password wiped (email queued/check SMTP config).',
+      mail: mailRes,
+      data: {
+        id: record.id,
+        buyer_id: record.buyer_id,
+        status: record.status,
+        completed_at: record.completed_at,
+        notified_at: record.notified_at
+      }
+    });
+  } catch (err) {
+    console.error('Error in markBuildReadyAndNotify:', err.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to mark build ready.' });
+  }
+};
+
+exports.triggerClosingSnapshotAdmin = async (req, res) => {
+  try {
+    setNoStore(res);
+    const monthKey = req.body?.monthKey || req.query?.monthKey || null;
+    const result = await runMonthEndClosingJob({
+      monthKeyOverride: monthKey,
+      skipLiveRefresh: true,
+      reason: 'admin-manual-trigger'
+    });
+    return sendSafe(res, 200, { success: true, data: result });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Closing snapshot failed.' });
   }
 };
 
@@ -1351,7 +1660,7 @@ exports.getLifelinesOverview = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /member-overview/:buyerId  (Full root-style overview for any downline member)
+// GET /member-overview/:buyerId
 // ---------------------------------------------------------------------------
 exports.getMemberOverview = async (req, res) => {
   try {
@@ -1430,7 +1739,7 @@ exports.getLifelinesChildren = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /new-joinings/:buyerId  (Current + Past Months History + Leg Breakdown)
+// GET /new-joinings/:buyerId
 // ---------------------------------------------------------------------------
 const getNewJoinings = async (req, res) => {
   try {
@@ -1486,7 +1795,7 @@ const getNewJoinings = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /active-builders/:buyerId  (Active members with downline & business in BOTH legs)
+// GET /active-builders/:buyerId
 // ---------------------------------------------------------------------------
 exports.getActiveBuilders = async (req, res) => {
   try {
@@ -1591,7 +1900,7 @@ exports.getActiveBuilders = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /assistant-query  (Fixed past-month indexing — never leaks current PV into past months)
+// GET /assistant-query
 // ---------------------------------------------------------------------------
 exports.getAssistantQuery = async (req, res) => {
   try {
@@ -1751,7 +2060,7 @@ exports.getAssistantQuery = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /member/:buyerId  (Local legs, live enrichment, sponsor/proposer names, is_baseline new joinings)
+// GET /member/:buyerId
 // ---------------------------------------------------------------------------
 exports.getMemberFullProfile = async (req, res) => {
   try {
@@ -1989,7 +2298,7 @@ exports.getMemberFullProfile = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /search  (Fast flexible search + dono legs summary for each result)
+// GET /search
 // ---------------------------------------------------------------------------
 exports.searchLifelines = async (req, res) => {
   setNoStore(res);

@@ -5,7 +5,7 @@ module.exports = (sequelize, DataTypes) => {
     'RcmIdentity',
     {
       buyer_id: {
-        type: DataTypes.INTEGER.UNSIGNED,
+        type: DataTypes.BIGINT,
         primaryKey: true,
         allowNull: false
       },
@@ -25,6 +25,11 @@ module.exports = (sequelize, DataTypes) => {
       mobile_no: {
         type: DataTypes.STRING(20),
         allowNull: true
+      },
+      email: {
+        type: DataTypes.STRING(150),
+        allowNull: true,
+        defaultValue: null
       },
       custom_photo_url: {
         type: DataTypes.STRING(500),
@@ -66,7 +71,7 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: null
       },
       sponsor_id: {
-        type: DataTypes.INTEGER.UNSIGNED,
+        type: DataTypes.BIGINT,
         allowNull: true,
         defaultValue: null
       },
@@ -76,7 +81,7 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: null
       },
       proposer_id: {
-        type: DataTypes.INTEGER.UNSIGNED,
+        type: DataTypes.BIGINT,
         allowNull: true,
         defaultValue: null
       },
@@ -85,8 +90,13 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         defaultValue: null
       },
+      curr_pin: {
+        type: DataTypes.STRING(60),
+        allowNull: true,
+        defaultValue: null
+      },
       highest_pin: {
-        type: DataTypes.STRING(50),
+        type: DataTypes.STRING(60),
         allowNull: true,
         defaultValue: 'ASSOCIATE BUYER'
       },
@@ -130,6 +140,16 @@ module.exports = (sequelize, DataTypes) => {
           unique: false,
           name: 'idx_identity_name',
           fields: ['name']
+        },
+        {
+          unique: false,
+          name: 'idx_identity_sponsor',
+          fields: ['sponsor_id']
+        },
+        {
+          unique: false,
+          name: 'idx_identity_join_date',
+          fields: ['join_date']
         },
         {
           unique: false,

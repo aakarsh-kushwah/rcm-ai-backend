@@ -7,6 +7,7 @@
  *  - Stage 2a (Live Skeleton): Walks ONLY branches with group PV > 0 (sub-minute exact turnover calculation).
  *  - Stage 2b (Delta Structure Crawl): Detects new joinings (including 0-PV direct/top-level joinings)
  *    via is_baseline + discovered_at, prioritizes changed legs (A, B, C...), and emits real-time events.
+ *  - Hardened with withDbRetry for TiDB Cloud + Nested Set (lft/rgt) indexing support.
  */
 
 const axios = require('axios');
@@ -18,6 +19,26 @@ try {
 }
 
 const { DownlineNode, MemberMonthlySnapshot, RcmIdentity, RcmMonthlyTurnoverHistory, sequelize } = models;
+
+const dbRetry =
+  typeof models.withDbRetry === 'function'
+    ? models.withDbRetry
+    : async (fn, retries = 3, baseDelayMs = 300) => {
+        let lastErr;
+        for (let attempt = 1; attempt <= retries; attempt++) {
+          try {
+            return await fn();
+          } catch (err) {
+            lastErr = err;
+            const msg = `${err?.code || ''} ${err?.message || ''}`;
+            if (!/ECONNRESET|ETIMEDOUT|EPIPE|PROTOCOL_CONNECTION_LOST|Connection lost/i.test(msg) || attempt === retries) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+          }
+        }
+        throw lastErr;
+      };
 
 let activeView = null;
 try {
@@ -48,7 +69,7 @@ const BACKOFF_STEP_MS = 600;
 const GAP_START_MS = envNum('RCM_GAP_START_MS', 150);
 const GAP_MIN_MS = envNum('RCM_GAP_MIN_MS', 100);
 const GAP_MAX_MS = envNum('RCM_GAP_MAX_MS', 3000);
-const SKELETON_WORKERS = envNum('RCM_SKELETON_WORKERS', 6);
+const SKELETON_WORKERS = envNum('RCM_SKELETON_WORKERS', 4);
 const PV_PAGE_SIZE = 10;
 const MONEY_EPS = 0.05;
 const DELTA_SCAN_LIMIT = envNum('RCM_DELTA_SCAN_LIMIT', 400);
@@ -105,15 +126,19 @@ async function ensureDiscoveryColumns() {
   discoveryColumnsChecked = true;
   if (!sequelize) return false;
   try {
-    const desc = await sequelize.getQueryInterface().describeTable('rcm_downline_nodes');
+    const desc = await dbRetry(() => sequelize.getQueryInterface().describeTable('rcm_downline_nodes'), 2, 250);
     if (!desc.is_baseline) {
-      await sequelize.query(
-        'ALTER TABLE rcm_downline_nodes ADD COLUMN is_baseline TINYINT(1) NOT NULL DEFAULT 1'
+      await dbRetry(
+        () => sequelize.query('ALTER TABLE rcm_downline_nodes ADD COLUMN is_baseline TINYINT(1) NOT NULL DEFAULT 1'),
+        2,
+        250
       ).catch(() => {});
     }
     if (!desc.discovered_at) {
-      await sequelize.query(
-        'ALTER TABLE rcm_downline_nodes ADD COLUMN discovered_at DATETIME NULL'
+      await dbRetry(
+        () => sequelize.query('ALTER TABLE rcm_downline_nodes ADD COLUMN discovered_at DATETIME NULL'),
+        2,
+        250
       ).catch(() => {});
     }
     discoveryColumnsReady = true;
@@ -127,20 +152,105 @@ async function ensureDiscoveryColumns() {
 async function stampDiscoveryFlags(buyerId, { isBaseline, discoveredAt }) {
   if (!sequelize || !discoveryColumnsReady) return;
   try {
-    await sequelize.query(
-      `UPDATE rcm_downline_nodes
-          SET is_baseline = :isBaseline,
-              discovered_at = COALESCE(discovered_at, :discoveredAt)
-        WHERE buyer_id = :buyerId`,
-      {
-        replacements: {
-          isBaseline: isBaseline ? 1 : 0,
-          discoveredAt: discoveredAt || new Date(),
-          buyerId: String(buyerId)
-        }
-      }
+    await dbRetry(
+      () =>
+        sequelize.query(
+          `UPDATE rcm_downline_nodes
+              SET is_baseline = :isBaseline,
+                  discovered_at = COALESCE(discovered_at, :discoveredAt)
+            WHERE buyer_id = :buyerId`,
+          {
+            replacements: {
+              isBaseline: isBaseline ? 1 : 0,
+              discoveredAt: discoveredAt || new Date(),
+              buyerId: String(buyerId)
+            }
+          }
+        ),
+      2,
+      200
     );
   } catch {}
+}
+
+/**
+ * Compute and store Nested Set (lft, rgt) boundaries for a subtree in batches
+ * to enable fast O(1)/range subtree queries without deep recursion.
+ */
+async function rebuildNestedSetForRoot(rootId) {
+  if (!sequelize) return;
+  try {
+    const rows = await dbRetry(
+      () =>
+        sequelize.query(
+          `SELECT buyer_id, parent_id
+             FROM rcm_downline_nodes
+            WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr`,
+          {
+            replacements: { rootNum: Number(rootId), rootStr: String(rootId) },
+            type: sequelize.QueryTypes.SELECT
+          }
+        ),
+      2,
+      250
+    );
+
+    if (!rows || rows.length === 0 || rows.length > 100000) return;
+
+    const childrenMap = new Map();
+    const allIds = new Set();
+    for (const r of rows) {
+      const id = String(r.buyer_id);
+      allIds.add(id);
+      if (r.parent_id !== null && r.parent_id !== undefined && String(r.parent_id) !== id) {
+        const pid = String(r.parent_id);
+        if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+        childrenMap.get(pid).push(id);
+      }
+    }
+
+    const rootKey = String(rootId);
+    if (!allIds.has(rootKey)) return;
+
+    const updates = [];
+    let counter = 1;
+    const visited = new Set();
+
+    const walk = (id) => {
+      if (visited.has(id)) return;
+      visited.add(id);
+      const lft = counter++;
+      const kids = childrenMap.get(id) || [];
+      for (const kid of kids) {
+        walk(kid);
+      }
+      const rgt = counter++;
+      updates.push({ id, lft, rgt });
+    };
+
+    walk(rootKey);
+
+    const BATCH_SIZE = 250;
+    for (let i = 0; i < updates.length; i += BATCH_SIZE) {
+      const batch = updates.slice(i, i + BATCH_SIZE);
+      const caseLft = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${u.lft}`).join(' ');
+      const caseRgt = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${u.rgt}`).join(' ');
+      const idList = batch.map((u) => Number(u.id)).join(',');
+      await dbRetry(
+        () =>
+          sequelize.query(
+            `UPDATE rcm_downline_nodes
+                SET lft = CASE ${caseLft} ELSE lft END,
+                    rgt = CASE ${caseRgt} ELSE rgt END
+              WHERE buyer_id IN (${idList})`
+          ),
+        2,
+        250
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.warn(`[NESTED SET WARN] ${rootId}:`, err.message);
+  }
 }
 
 const getRawId = (obj) => {
@@ -351,7 +461,7 @@ function extractPv(obj) {
 async function safeUpsert(model, payload, label) {
   if (!model || !model.upsert) return;
   try {
-    await model.upsert(payload);
+    await dbRetry(() => model.upsert(payload), 3, 250);
   } catch (err) {
     console.warn(`[DB UPSERT WARN] ${label}:`, err.message);
   }
@@ -365,9 +475,14 @@ async function upsertTurnoverHistorySafe({ buyerId, yearMonth, totalPv, selfPv, 
     if (!monthCol) return;
 
     const monthVal = monthCol === 'year_month' ? yearMonth : yearMonth.replace('-', '');
-    const existing = await RcmMonthlyTurnoverHistory.findOne({
-      where: { buyer_id: Number(buyerId), [monthCol]: monthVal }
-    });
+    const existing = await dbRetry(
+      () =>
+        RcmMonthlyTurnoverHistory.findOne({
+          where: { buyer_id: Number(buyerId), [monthCol]: monthVal }
+        }),
+      2,
+      250
+    );
 
     const data = {
       buyer_id: Number(buyerId),
@@ -379,14 +494,14 @@ async function upsertTurnoverHistorySafe({ buyerId, yearMonth, totalPv, selfPv, 
       updated_at: new Date()
     };
 
-    if (existing) await existing.update(data);
-    else await RcmMonthlyTurnoverHistory.create(data);
+    if (existing) await dbRetry(() => existing.update(data), 2, 250);
+    else await dbRetry(() => RcmMonthlyTurnoverHistory.create(data), 2, 250);
   } catch (err) {
     console.warn(`[TURNOVER HISTORY WARN] ${buyerId} ${yearMonth}:`, err.message);
   }
 }
 
-function createWriter(limit = 8) {
+function createWriter(limit = 6) {
   const queue = [];
   let active = 0;
   const idleWaiters = [];
@@ -634,7 +749,9 @@ async function fetchUserProfile(session, distNo, month, year) {
         if (k !== 'buyer_id' && Object.keys(attrs).length > 0 && !attrs[k]) delete idPayload[k];
       });
       if (Object.keys(idPayload).length > 1) {
-        await RcmIdentity.upsert(idPayload).catch((err) => console.warn('[IDENTITY SAVE ERROR]:', err.message));
+        await dbRetry(() => RcmIdentity.upsert(idPayload), 2, 250).catch((err) =>
+          console.warn('[IDENTITY SAVE ERROR]:', err.message)
+        );
       }
     }
 
@@ -837,21 +954,26 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
   });
 
   if (sequelize && totalPvCurrent > 0) {
-    await sequelize.query(
-      `UPDATE rcm_sync_state
-          SET macro_pv = :macroPv,
-              residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
-              state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
-              updated_at = :now
-        WHERE owner_id = :owner AND month_key = :monthKey`,
-      {
-        replacements: {
-          macroPv: round2(totalPvCurrent),
-          now: new Date(),
-          owner: Number(buyerId),
-          monthKey: currentMonthKey
-        }
-      }
+    await dbRetry(
+      () =>
+        sequelize.query(
+          `UPDATE rcm_sync_state
+              SET macro_pv = :macroPv,
+                  residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+                  state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+                  updated_at = :now
+            WHERE owner_id = :owner AND month_key = :monthKey`,
+          {
+            replacements: {
+              macroPv: round2(totalPvCurrent),
+              now: new Date(),
+              owner: Number(buyerId),
+              monthKey: currentMonthKey
+            }
+          }
+        ),
+      2,
+      200
     ).catch(() => {});
   }
 
@@ -935,7 +1057,7 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   }
   sk.macroPv = round2(Math.max(rootPv.groupPv || 0, parseNum(knownMacroPv)));
 
-  const writer = createWriter(8);
+  const writer = createWriter(6);
   const ratios = [];
   const viewRows = new Map();
   const failed = [];
@@ -1224,22 +1346,25 @@ async function setLastPvSig(distNo, monthKey, sig, ttlSec = PV_SIG_TTL_SEC) {
   } catch {}
 }
 
-// Prioritize root & top-level/direct leaders first so 0-PV new joinings directly under
-// any leader are detected quickly without scanning the entire deep tree.
 async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT) {
   const candidates = [String(rootId)];
   if (!sequelize) return candidates;
   try {
-    const rows = await sequelize.query(
-      `SELECT buyer_id
-         FROM rcm_downline_nodes
-        WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr
-        ORDER BY level ASC, COALESCE(last_synced_at, '1970-01-01') ASC
-        LIMIT :lim`,
-      {
-        replacements: { rootNum: Number(rootId), rootStr: String(rootId), lim: Number(limit) || 400 },
-        type: sequelize.QueryTypes.SELECT
-      }
+    const rows = await dbRetry(
+      () =>
+        sequelize.query(
+          `SELECT buyer_id
+             FROM rcm_downline_nodes
+            WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr
+            ORDER BY level ASC, COALESCE(last_synced_at, '1970-01-01') ASC
+            LIMIT :lim`,
+          {
+            replacements: { rootNum: Number(rootId), rootStr: String(rootId), lim: Number(limit) || 400 },
+            type: sequelize.QueryTypes.SELECT
+          }
+        ),
+      2,
+      250
     );
     const seen = new Set(candidates);
     for (const r of rows) {
@@ -1289,7 +1414,7 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
         if (!parsed) continue;
 
         const existedBefore = DownlineNode && typeof DownlineNode.findByPk === 'function'
-          ? Boolean(await DownlineNode.findByPk(String(parsed.id)).catch(() => null))
+          ? Boolean(await dbRetry(() => DownlineNode.findByPk(String(parsed.id)), 2, 200).catch(() => null))
           : false;
 
         await persistParsedNode(parsed, key, node.depth + 1, root, monthKey, {
@@ -1344,6 +1469,9 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
   }
 
   if (!aborted) {
+    if (fullTree) {
+      await rebuildNestedSetForRoot(root);
+    }
     await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
   }
   return { aborted, newJoiningsFound };
@@ -1393,13 +1521,12 @@ function startBackgroundTreeCrawler({
       await ensureDiscoveryColumns();
       wasShieldedBeforeRun = await isShieldedRecently(root);
       hasExistingTree = DownlineNode && typeof DownlineNode.count === 'function'
-        ? (await DownlineNode.count({ where: { parent_id: root } }).catch(() => 0)) > 0
+        ? (await dbRetry(() => DownlineNode.count({ where: { parent_id: root } }), 2, 200).catch(() => 0)) > 0
         : false;
 
       const pvSnap = await fetchPvOnlyFull(session, root, m, y);
       const effectiveMacroPv = round2(Math.max(pvSnap.ok ? pvSnap.groupPv : 0, parseNum(knownMacroPv)));
 
-      // Detect which direct legs (A, B, C, ...) changed PV
       const topPvRows = effectiveMacroPv > 0
         ? await fetchPvChildren(session, root, m, y).catch(() => [])
         : [];
@@ -1426,12 +1553,17 @@ function startBackgroundTreeCrawler({
 
       let hasProcessedGap = true;
       if (sequelize && effectiveMacroPv > 0) {
-        const stRows = await sequelize.query(
-          'SELECT state, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
-          {
-            replacements: { owner: Number(root), monthKey },
-            type: sequelize.QueryTypes.SELECT
-          }
+        const stRows = await dbRetry(
+          () =>
+            sequelize.query(
+              'SELECT state, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
+              {
+                replacements: { owner: Number(root), monthKey },
+                type: sequelize.QueryTypes.SELECT
+              }
+            ),
+          2,
+          200
         ).catch(() => []);
         const st = stRows[0];
         if (st && st.state === 'VERIFIED' && Math.abs(effectiveMacroPv - parseNum(st.processed_pv)) <= MONEY_EPS) {
@@ -1517,7 +1649,7 @@ async function fetchChildrenOnDemand(rootId, parentId) {
       const parsed = parseDownlineItem(children[i], i);
       if (!parsed) continue;
       const existedBefore = DownlineNode && typeof DownlineNode.findByPk === 'function'
-        ? Boolean(await DownlineNode.findByPk(String(parsed.id)).catch(() => null))
+        ? Boolean(await dbRetry(() => DownlineNode.findByPk(String(parsed.id)), 2, 200).catch(() => null))
         : false;
       await persistParsedNode(parsed, parentId, 1, rootId, monthKey, {
         isNew: !existedBefore,
@@ -1555,6 +1687,7 @@ module.exports = {
   fetchPvOnlyFull,
   fetchPvChildren,
   fetchDistributorInfo,
+  rebuildNestedSetForRoot,
   syncSkeletonNow: async ({ session, buyerId, month, year, io, knownMacroPv = 0 }) => {
     const root = String(buyerId);
     const state = { count: 0, error: null, phase: 'SKELETON', skeletonDone: false, skeleton: null, failedNodes: [] };

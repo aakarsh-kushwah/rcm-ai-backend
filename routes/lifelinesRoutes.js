@@ -105,9 +105,18 @@ router.param('buyerId', (req, res, next, idVal) => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. PUBLIC TIER (Portal Sync & Auth Initialization)
+// 4. PUBLIC TIER (Portal Sync, 24h Build Request & Status Check)
 // ---------------------------------------------------------------------------
 router.post('/sync', routeTimeout(25000), safe('syncLifelines'));
+router.post('/build-request', routeTimeout(15000), safe('requestLifelineBuild'));
+router.get('/build-status/:buyerId', routeTimeout(10000), safe('getBuildRequestStatus'));
+router.get('/build-status', routeTimeout(10000), safe('getBuildRequestStatus'));
+
+// --- Admin Build Queue & Month-End Closing Triggers ---
+router.get('/admin/build-requests', routeTimeout(15000), safe('getAdminBuildRequests'));
+router.post('/admin/build-requests/:id/ready', routeTimeout(20000), safe('markBuildReadyAndNotify'));
+router.post('/admin/build-requests/ready', routeTimeout(20000), safe('markBuildReadyAndNotify'));
+router.post('/admin/closing-snapshot', routeTimeout(60000), safe('triggerClosingSnapshotAdmin'));
 
 // ---------------------------------------------------------------------------
 // 5. PROTECTED TIER (Enterprise Lifelines Engine)

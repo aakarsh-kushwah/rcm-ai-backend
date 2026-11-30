@@ -5,7 +5,7 @@ module.exports = (sequelize, DataTypes) => {
     'MemberMonthlySnapshot',
     {
       buyer_id: {
-        type: DataTypes.INTEGER.UNSIGNED,
+        type: DataTypes.BIGINT,
         allowNull: false,
         primaryKey: true,
       },
@@ -14,13 +14,50 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: false,
         primaryKey: true,
       },
-      pv: {
-        type: DataTypes.MEDIUMINT.UNSIGNED,
+      parent_id: {
+        type: DataTypes.BIGINT,
+        allowNull: true,
+      },
+      upline_id: {
+        type: DataTypes.BIGINT,
+        allowNull: true,
+      },
+      name: {
+        type: DataTypes.STRING(100),
+        allowNull: true,
+      },
+      level: {
+        type: DataTypes.INTEGER,
         allowNull: false,
-        defaultValue: 0,
+        defaultValue: 1,
+      },
+      self_pv: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0.00,
+      },
+      pv: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0.00,
+      },
+      total_group_pv: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0.00,
       },
       purchase_amt: {
-        type: DataTypes.DECIMAL(10, 2),
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0.00,
+      },
+      self_repurchase_amt: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0.00,
+      },
+      repurchase_amt: {
+        type: DataTypes.DECIMAL(14, 2),
         allowNull: false,
         defaultValue: 0.00,
       },
@@ -29,20 +66,32 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         defaultValue: 'A',
       },
+      kyc_status: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+        defaultValue: 'KYC OK',
+      },
+      curr_pin: {
+        type: DataTypes.STRING(60),
+        allowNull: true,
+      },
+      highest_pin: {
+        type: DataTypes.STRING(60),
+        allowNull: true,
+      },
       status: {
         type: DataTypes.TINYINT(1),
         allowNull: false,
         defaultValue: 1,
       },
-      total_group_pv: {
-        type: DataTypes.MEDIUMINT.UNSIGNED,
+      is_new_joining: {
+        type: DataTypes.TINYINT(1),
         allowNull: false,
         defaultValue: 0,
       },
-      repurchase_amt: {
-        type: DataTypes.DECIMAL(10, 2),
-        allowNull: false,
-        defaultValue: 0.00,
+      snapshotted_at: {
+        type: DataTypes.DATE,
+        allowNull: true,
       },
     },
     {
@@ -52,7 +101,9 @@ module.exports = (sequelize, DataTypes) => {
       collate: 'utf8mb4_unicode_ci',
       indexes: [
         { name: 'idx_member_snapshot_month', fields: ['month_key'] },
-        { name: 'idx_member_snapshot_leg', fields: ['leg_type'] },
+        { name: 'idx_member_snapshot_parent_month', fields: ['month_key', 'parent_id'] },
+        { name: 'idx_member_snapshot_leg', fields: ['month_key', 'leg_type'] },
+        { name: 'idx_member_snapshot_joining', fields: ['month_key', 'is_new_joining'] },
       ],
     }
   );
