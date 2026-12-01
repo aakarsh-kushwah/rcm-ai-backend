@@ -2,11 +2,13 @@
 
 /**
  * rcmGroupScraper.js
- * High-performance dual sync:
+ * High-performance dual sync with Automatic Month-Rollover Guard:
+ *  - Auto Month-Rollover: Auto-creates month_key if missing, verifies previous month snapshot
+ *    is locked, and resets stale previous-month PV/repurchase rows in safe batches.
  *  - Stage 1 (Fast Sync): Instant root info, personal info (proposer/sponsor/join_date), direct legs, macro PV.
  *  - Stage 2a (Live Skeleton): Walks ONLY branches with group PV > 0 (sub-minute exact turnover calculation).
  *  - Stage 2b (Delta Structure Crawl): Detects new joinings (including 0-PV direct/top-level joinings)
- *    via is_baseline + discovered_at, prioritizes changed legs (A, B, C...), and emits real-time events.
+ *    via is_baseline + discovered_at without overwriting current-month live PV.
  *  - Hardened with withDbRetry for TiDB Cloud + Nested Set (lft/rgt) indexing support.
  */
 
@@ -90,6 +92,19 @@ const round2 = (n) => Math.round(n * 100) / 100;
 const round1 = (n) => Math.round(n * 10) / 10;
 const legLabel = (i) => (i < 26 ? String.fromCharCode(65 + i) : `L${i + 1}`);
 
+function getPrevMonthKey(currentMonthKey) {
+  const clean = String(currentMonthKey || '').replace('-', '').trim();
+  if (!/^\d{6}$/.test(clean)) {
+    const d = new Date();
+    const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+    return `${prev.getFullYear()}${String(prev.getMonth() + 1).padStart(2, '0')}`;
+  }
+  const y = parseInt(clean.slice(0, 4), 10);
+  const m = parseInt(clean.slice(4, 6), 10);
+  const prev = new Date(y, m - 2, 1);
+  return `${prev.getFullYear()}${String(prev.getMonth() + 1).padStart(2, '0')}`;
+}
+
 let gapMs = GAP_START_MS;
 let okStreak = 0;
 let nextRequestSlot = 0;
@@ -113,6 +128,146 @@ async function throttle() {
   nextRequestSlot = slot + gapMs + jitter(Math.floor(gapMs * 0.3));
   const wait = slot - now;
   if (wait > 0) await sleep(wait);
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Month-Rollover Guard (Auto-creates month_key & resets stale PV)
+// ---------------------------------------------------------------------------
+let lastRolloverVerifiedMonth = null;
+let rolloverInFlight = null;
+let monthKeyColumnReady = false;
+
+async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {}) {
+  const cleanKey = String(currentMonthKey || '').replace('-', '').trim() ||
+    `${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+
+  if (!sequelize) return { resetCount: 0, monthKey: cleanKey, skipped: true };
+  if (!force && lastRolloverVerifiedMonth === cleanKey) {
+    return { resetCount: 0, monthKey: cleanKey, skipped: true };
+  }
+  if (rolloverInFlight) return rolloverInFlight;
+
+  rolloverInFlight = (async () => {
+    try {
+      let desc = await dbRetry(
+        () => sequelize.getQueryInterface().describeTable('rcm_downline_nodes'),
+        2,
+        250
+      );
+
+      let justAddedMonthKey = false;
+      if (!desc || !desc.month_key) {
+        await dbRetry(
+          () => sequelize.query('ALTER TABLE rcm_downline_nodes ADD COLUMN month_key VARCHAR(10) NULL'),
+          2,
+          250
+        );
+        justAddedMonthKey = true;
+        desc = await dbRetry(
+          () => sequelize.getQueryInterface().describeTable('rcm_downline_nodes'),
+          2,
+          250
+        );
+      }
+      monthKeyColumnReady = Boolean(desc && desc.month_key);
+
+      const pvCols = ['current_pv', 'self_pv', 'repurchase_amt', 'purchase_amt', 'total_group_pv']
+        .filter((col) => Boolean(desc[col]));
+
+      if (pvCols.length === 0) {
+        lastRolloverVerifiedMonth = cleanKey;
+        return { resetCount: 0, monthKey: cleanKey, skipped: true };
+      }
+
+      const tsCol = desc.last_synced_at ? 'last_synced_at' : (desc.updated_at ? 'updated_at' : null);
+      const monthStart = `${cleanKey.slice(0, 4)}-${cleanKey.slice(4, 6)}-01 00:00:00`;
+      const nonZeroExpr = pvCols.map((c) => `COALESCE(\`${c}\`, 0) > 0`).join(' OR ');
+      const staleCond = (justAddedMonthKey || force || !tsCol)
+        ? '(month_key IS NULL OR month_key < :cleanKey)'
+        : `((month_key IS NOT NULL AND month_key < :cleanKey) OR (month_key IS NULL AND (\`${tsCol}\` IS NULL OR \`${tsCol}\` < :monthStart)))`;
+      const staleWhere = `${staleCond} AND (${nonZeroExpr})`;
+
+      const countRows = await dbRetry(
+        () =>
+          sequelize.query(
+            `SELECT COUNT(*) AS cnt FROM rcm_downline_nodes WHERE ${staleWhere}`,
+            { replacements: { cleanKey, monthStart }, type: sequelize.QueryTypes.SELECT }
+          ),
+        2,
+        250
+      );
+      const staleCount = Number(countRows?.[0]?.cnt || 0);
+      if (staleCount === 0) {
+        lastRolloverVerifiedMonth = cleanKey;
+        return { resetCount: 0, monthKey: cleanKey, skipped: false };
+      }
+
+      // Guard: verify previous month snapshot is locked before zeroing live table
+      const prevMonthKey = getPrevMonthKey(cleanKey);
+      const prevDashed = `${prevMonthKey.slice(0, 4)}-${prevMonthKey.slice(4, 6)}`;
+      const snapCheck = await dbRetry(
+        () =>
+          sequelize.query(
+            `SELECT COUNT(*) AS cnt FROM rcm_member_monthly_snapshots WHERE month_key IN (:prevMonthKey, :prevDashed)`,
+            { replacements: { prevMonthKey, prevDashed }, type: sequelize.QueryTypes.SELECT }
+          ),
+        2,
+        250
+      ).catch(() => [{ cnt: 0 }]);
+
+      let snapshotLocked = Number(snapCheck?.[0]?.cnt || 0) > 0;
+      if (!snapshotLocked && !force) {
+        console.warn(`[MONTH ROLLOVER GUARD] Snapshot for ${prevMonthKey} not found yet. Locking ${prevMonthKey} before resetting ${cleanKey}...`);
+        try {
+          const closingCron = require('./closingCronService');
+          if (closingCron && typeof closingCron.runMonthEndClosingJob === 'function') {
+            await closingCron.runMonthEndClosingJob({
+              monthKeyOverride: prevMonthKey,
+              skipLiveRefresh: true,
+              reason: 'auto-pre-rollover-guard'
+            });
+            snapshotLocked = true;
+          }
+        } catch (lockErr) {
+          console.error(`[MONTH ROLLOVER ABORT] Could not lock ${prevMonthKey} before reset:`, lockErr.message);
+          return { resetCount: 0, monthKey: cleanKey, prevMonthKey, snapshotLocked: false, aborted: true };
+        }
+      }
+
+      const setExpr = [
+        ...pvCols.map((c) => `\`${c}\` = 0`),
+        '`month_key` = :cleanKey'
+      ].join(', ');
+
+      let totalReset = 0;
+      const BATCH_LIMIT = 2000;
+      for (let loop = 0; loop < 100; loop += 1) {
+        const [meta] = await dbRetry(
+          () =>
+            sequelize.query(
+              `UPDATE rcm_downline_nodes SET ${setExpr} WHERE ${staleWhere} LIMIT ${BATCH_LIMIT}`,
+              { replacements: { cleanKey, monthStart } }
+            ),
+          3,
+          300
+        );
+        const affected = Number(meta?.affectedRows ?? meta?.changedRows ?? 0);
+        totalReset += affected;
+        if (affected < BATCH_LIMIT) break;
+      }
+
+      lastRolloverVerifiedMonth = cleanKey;
+      console.log(`✅ [MONTH ROLLOVER] Reset ${totalReset} stale previous-month nodes to 0 for ${cleanKey} (previous month ${prevMonthKey} locked: ${snapshotLocked}).`);
+      return { resetCount: totalReset, monthKey: cleanKey, prevMonthKey, snapshotLocked };
+    } catch (err) {
+      console.warn('[MONTH ROLLOVER WARN]:', err.message);
+      return { resetCount: 0, monthKey: cleanKey, error: err.message };
+    } finally {
+      rolloverInFlight = null;
+    }
+  })();
+
+  return rolloverInFlight;
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +295,9 @@ async function ensureDiscoveryColumns() {
         2,
         250
       ).catch(() => {});
+    }
+    if (desc.month_key) {
+      monthKeyColumnReady = true;
     }
     discoveryColumnsReady = true;
   } catch (err) {
@@ -171,6 +329,27 @@ async function stampDiscoveryFlags(buyerId, { isBaseline, discoveredAt }) {
       200
     );
   } catch {}
+}
+
+async function findExistingNodeForStructure(buyerId) {
+  if (sequelize && monthKeyColumnReady) {
+    try {
+      const rows = await dbRetry(
+        () =>
+          sequelize.query(
+            'SELECT buyer_id, month_key FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+            { replacements: { id: String(buyerId) }, type: sequelize.QueryTypes.SELECT }
+          ),
+        2,
+        200
+      );
+      return rows && rows[0] ? rows[0] : null;
+    } catch {}
+  }
+  if (DownlineNode && typeof DownlineNode.findByPk === 'function') {
+    return await dbRetry(() => DownlineNode.findByPk(String(buyerId), { raw: true }), 2, 200).catch(() => null);
+  }
+  return null;
 }
 
 /**
@@ -462,6 +641,24 @@ async function safeUpsert(model, payload, label) {
   if (!model || !model.upsert) return;
   try {
     await dbRetry(() => model.upsert(payload), 3, 250);
+    if (
+      model === DownlineNode &&
+      payload?.buyer_id &&
+      payload?.month_key &&
+      sequelize &&
+      monthKeyColumnReady &&
+      (!model.rawAttributes || !model.rawAttributes.month_key)
+    ) {
+      await dbRetry(
+        () =>
+          sequelize.query(
+            'UPDATE rcm_downline_nodes SET month_key = :mk WHERE buyer_id = :id',
+            { replacements: { mk: String(payload.month_key), id: String(payload.buyer_id) } }
+          ),
+        2,
+        200
+      ).catch(() => {});
+    }
   } catch (err) {
     console.warn(`[DB UPSERT WARN] ${label}:`, err.message);
   }
@@ -536,29 +733,56 @@ function createWriter(limit = 6) {
 async function persistParsedNode(parsed, parentId, level, rootId, monthKey, discoveryOpts = null) {
   const mKey = monthKey || `${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}`;
   const rId = String(rootId || parentId);
+  const preserveLivePv = Boolean(
+    discoveryOpts &&
+    discoveryOpts.isNew === false &&
+    String(discoveryOpts.existingMonthKey || '') === String(mKey)
+  );
 
-  const payload = {
-    buyer_id: String(parsed.id),
-    dist_no: String(parsed.id),
-    root_buyer_id: Number(rId),
-    month_key: mKey,
-    name: parsed.name,
-    status: parsed.status,
-    terminated: parsed.status === 0 ? 1 : 0,
-    self_pv: parsed.selfPv || 0,
-    current_pv: parsed.selfPv || 0,
-    repurchase_amt: parsed.repurchaseAmt || 0,
-    level: level || 0,
-    kyc_status: parsed.kycStatus || 'A',
-    last_synced_at: new Date()
-  };
+  if (preserveLivePv && DownlineNode && typeof DownlineNode.update === 'function') {
+    // Preserve live PV/repurchase written by Stage 2a skeleton sync; update only structural/profile fields
+    const structuralUpdate = {
+      name: parsed.name,
+      status: parsed.status,
+      terminated: parsed.status === 0 ? 1 : 0,
+      level: level || 0,
+      kyc_status: parsed.kycStatus || 'A',
+      last_synced_at: new Date()
+    };
+    if (parentId) {
+      structuralUpdate.parent_id = String(parentId);
+      structuralUpdate.parent_dist_no = String(parentId);
+    }
+    await dbRetry(
+      () => DownlineNode.update(structuralUpdate, { where: { buyer_id: String(parsed.id) } }),
+      2,
+      250
+    ).catch((err) => console.warn(`[DB STRUCT UPDATE WARN] ${parsed.id}:`, err.message));
+  } else {
+    const payload = {
+      buyer_id: String(parsed.id),
+      dist_no: String(parsed.id),
+      root_buyer_id: Number(rId),
+      month_key: mKey,
+      name: parsed.name,
+      status: parsed.status,
+      terminated: parsed.status === 0 ? 1 : 0,
+      self_pv: 0,
+      current_pv: 0,
+      repurchase_amt: 0,
+      total_group_pv: 0,
+      level: level || 0,
+      kyc_status: parsed.kycStatus || 'A',
+      last_synced_at: new Date()
+    };
 
-  if (parentId) {
-    payload.parent_id = String(parentId);
-    payload.parent_dist_no = String(parentId);
+    if (parentId) {
+      payload.parent_id = String(parentId);
+      payload.parent_dist_no = String(parentId);
+    }
+
+    await safeUpsert(DownlineNode, payload, `DownlineNode ${parsed.id}`);
   }
-
-  await safeUpsert(DownlineNode, payload, `DownlineNode ${parsed.id}`);
 
   if (discoveryOpts && discoveryOpts.isNew) {
     await stampDiscoveryFlags(parsed.id, {
@@ -798,6 +1022,9 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
   const currentYearMonth = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
   const prevYearMonth = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
 
+  // Guarantee stale previous-month PV is zeroed once the new month begins
+  await ensureMonthRolloverReset(currentMonthKey);
+
   console.log(`[FAST SYNC] Starting overview sync for associate: ${buyerId}`);
 
   const downlineRes = await safeGet(session, `${DOWNLINE_API_URL}?dist_no=${buyerId}`);
@@ -862,13 +1089,17 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
 
   directLegs = directLegs.map((leg, index) => {
     const row = findLegRow(currentRows, leg, index);
+    const legGroupPv = row ? extractPv(row) : 0;
     const rowSelfPv = row ? parseNum(row.self_pv || row.current_pv) : 0;
     const rowRepurchase = row ? parseNum(row.repurchase_amt || row.re_purchase_amt || row.purchase_amt) : 0;
+    const safeRepurchase = rowRepurchase > 0
+      ? rowRepurchase
+      : (rowSelfPv > 0 || legGroupPv > 0 ? leg.repurchase_amt : 0);
     return {
       ...leg,
-      pv: row ? extractPv(row) : 0,
-      self_pv: rowSelfPv > 0 ? rowSelfPv : leg.self_pv,
-      repurchase_amt: rowRepurchase > 0 ? rowRepurchase : leg.repurchase_amt,
+      pv: legGroupPv,
+      self_pv: rowSelfPv > 0 ? rowSelfPv : 0,
+      repurchase_amt: safeRepurchase,
       pvKnown: Boolean(row)
     };
   });
@@ -896,7 +1127,7 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
     terminated: profile.terminated ? 1 : 0,
     self_pv: selfPvCurrent,
     current_pv: selfPvCurrent,
-    repurchase_amt: rootAmounts.repurchaseAmt,
+    repurchase_amt: selfPvCurrent > 0 ? rootAmounts.repurchaseAmt : 0,
     total_group_pv: totalPvCurrent,
     level: 0,
     last_synced_at: new Date()
@@ -939,7 +1170,7 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
     self_pv: selfPvCurrent,
     total_pv: totalPvCurrent,
     total_group_pv: totalPvCurrent,
-    repurchase_amt: rootAmounts.repurchaseAmt,
+    repurchase_amt: selfPvCurrent > 0 ? rootAmounts.repurchaseAmt : 0,
     status: profile.terminated ? 0 : 1,
     last_synced_at: new Date()
   }, 'MemberMonthlySnapshot current');
@@ -953,7 +1184,7 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
     legBPv: legBCurrent
   });
 
-  if (sequelize && totalPvCurrent > 0) {
+  if (sequelize) {
     await dbRetry(
       () =>
         sequelize.query(
@@ -1025,6 +1256,10 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   const y = year || now.getFullYear();
   const isCurrentMonth = m === now.getMonth() + 1 && y === now.getFullYear();
   const monthKey = `${y}${String(m).padStart(2, '0')}`;
+
+  if (isCurrentMonth) {
+    await ensureMonthRolloverReset(monthKey);
+  }
 
   const sk = {
     state: 'CALIBRATING',
@@ -1413,13 +1648,13 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
         const parsed = parseDownlineItem(children[i], i);
         if (!parsed) continue;
 
-        const existedBefore = DownlineNode && typeof DownlineNode.findByPk === 'function'
-          ? Boolean(await dbRetry(() => DownlineNode.findByPk(String(parsed.id)), 2, 200).catch(() => null))
-          : false;
+        const existingNode = await findExistingNodeForStructure(parsed.id);
+        const existedBefore = Boolean(existingNode);
 
         await persistParsedNode(parsed, key, node.depth + 1, root, monthKey, {
           isNew: !existedBefore,
-          isBaseline: fullTree
+          isBaseline: fullTree,
+          existingMonthKey: existingNode?.month_key || null
         });
 
         if (!existedBefore) {
@@ -1519,6 +1754,8 @@ function startBackgroundTreeCrawler({
 
     try {
       await ensureDiscoveryColumns();
+      await ensureMonthRolloverReset(monthKey);
+
       wasShieldedBeforeRun = await isShieldedRecently(root);
       hasExistingTree = DownlineNode && typeof DownlineNode.count === 'function'
         ? (await dbRetry(() => DownlineNode.count({ where: { parent_id: root } }), 2, 200).catch(() => 0)) > 0
@@ -1648,12 +1885,12 @@ async function fetchChildrenOnDemand(rootId, parentId) {
     for (let i = 0; i < children.length; i++) {
       const parsed = parseDownlineItem(children[i], i);
       if (!parsed) continue;
-      const existedBefore = DownlineNode && typeof DownlineNode.findByPk === 'function'
-        ? Boolean(await dbRetry(() => DownlineNode.findByPk(String(parsed.id)), 2, 200).catch(() => null))
-        : false;
+      const existingNode = await findExistingNodeForStructure(parsed.id);
+      const existedBefore = Boolean(existingNode);
       await persistParsedNode(parsed, parentId, 1, rootId, monthKey, {
         isNew: !existedBefore,
-        isBaseline: false
+        isBaseline: false,
+        existingMonthKey: existingNode?.month_key || null
       });
       saved++;
     }
@@ -1680,6 +1917,7 @@ function getCrawlStatus(rootId) {
 }
 
 module.exports = {
+  ensureMonthRolloverReset,
   syncOverviewFast,
   startBackgroundTreeCrawler,
   getCrawlStatus,

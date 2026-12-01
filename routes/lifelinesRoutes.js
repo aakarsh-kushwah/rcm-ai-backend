@@ -10,12 +10,32 @@ const router = express.Router();
 const lifelinesController = require('../controllers/lifelinesController');
 const lifelinesAuthModule = require('../services/lifelinesAuth');
 
+const ALLOWED_ORIGINS = new Set([
+  'https://www.rcmai.in',
+  'https://rcmai.in',
+  'https://www.teamdekho.in',
+  'https://teamdekho.in',
+  'http://localhost:3000',
+  'http://localhost:5173'
+]);
+
+function applyCorsIfAllowed(req, res) {
+  if (!res || res.headersSent || res.writableEnded) return;
+  const origin = req.headers?.origin;
+  if (origin && (ALLOWED_ORIGINS.has(origin) || origin.endsWith('.rcmai.in') || origin.endsWith('.teamdekho.in'))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 1. RESILIENT AUTH MIDDLEWARE RESOLVER (Zero-Crash Fallback)
 // ---------------------------------------------------------------------------
-let authMiddleware = lifelinesAuthModule?.requireLifelinesAuth
-  || lifelinesAuthModule?.verifyToken
-  || lifelinesAuthModule?.lifelinesAuth;
+let authMiddleware =
+  lifelinesAuthModule?.requireLifelinesAuth ||
+  lifelinesAuthModule?.verifyToken ||
+  lifelinesAuthModule?.lifelinesAuth;
 
 if (typeof authMiddleware !== 'function') {
   console.warn('[ROUTER SECURITY NOTICE]: requireLifelinesAuth middleware not found as function. Using pass-through fallback.');
@@ -39,6 +59,7 @@ function safe(handlerName, fallbackAliases = []) {
   if (!targetFn) {
     console.error(`[TITAN ROUTE CRITICAL]: Handler '${handlerName}' (aliases: ${candidates.join(', ')}) is undefined in lifelinesController!`);
     return (req, res) => {
+      applyCorsIfAllowed(req, res);
       if (!res.headersSent && !res.writableEnded) {
         res.status(501).json({
           success: false,
@@ -50,9 +71,11 @@ function safe(handlerName, fallbackAliases = []) {
   }
 
   return async (req, res, next) => {
+    applyCorsIfAllowed(req, res);
     try {
       await targetFn(req, res, next);
     } catch (err) {
+      applyCorsIfAllowed(req, res);
       console.error(`[ROUTER UNHANDLED EXCEPTION] [${req.method} ${req.originalUrl}]:`, err.message);
       if (!res.headersSent && !res.writableEnded) {
         res.status(500).json({
@@ -70,6 +93,7 @@ function safe(handlerName, fallbackAliases = []) {
 // ---------------------------------------------------------------------------
 const routeTimeout = (ms = 18000) => (req, res, next) => {
   res.setTimeout(ms, () => {
+    applyCorsIfAllowed(req, res);
     if (!res.headersSent && !res.writableEnded) {
       res.status(504).json({
         success: false,
@@ -82,6 +106,7 @@ const routeTimeout = (ms = 18000) => (req, res, next) => {
 };
 
 const secureHeaders = (req, res, next) => {
+  applyCorsIfAllowed(req, res);
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
@@ -94,6 +119,7 @@ router.use(secureHeaders);
 router.param('buyerId', (req, res, next, idVal) => {
   const cleaned = String(idVal || '').trim();
   if (!/^\d{4,12}$/.test(cleaned)) {
+    applyCorsIfAllowed(req, res);
     return res.status(400).json({
       success: false,
       code: 'INVALID_BUYER_ID',
@@ -112,16 +138,16 @@ router.post('/build-request', routeTimeout(15000), safe('requestLifelineBuild'))
 router.get('/build-status/:buyerId', routeTimeout(10000), safe('getBuildRequestStatus'));
 router.get('/build-status', routeTimeout(10000), safe('getBuildRequestStatus'));
 
+// ---------------------------------------------------------------------------
+// 5. PROTECTED TIER (Enterprise Lifelines Engine & Admin Triggers)
+// ---------------------------------------------------------------------------
+router.use(authMiddleware);
+
 // --- Admin Build Queue & Month-End Closing Triggers ---
 router.get('/admin/build-requests', routeTimeout(15000), safe('getAdminBuildRequests'));
 router.post('/admin/build-requests/:id/ready', routeTimeout(20000), safe('markBuildReadyAndNotify'));
 router.post('/admin/build-requests/ready', routeTimeout(20000), safe('markBuildReadyAndNotify'));
 router.post('/admin/closing-snapshot', routeTimeout(60000), safe('triggerClosingSnapshotAdmin'));
-
-// ---------------------------------------------------------------------------
-// 5. PROTECTED TIER (Enterprise Lifelines Engine)
-// ---------------------------------------------------------------------------
-router.use(authMiddleware);
 
 // --- Session, Live Check & Real-Time Sync Status ---
 router.post('/logout', safe('logoutLifelines'));

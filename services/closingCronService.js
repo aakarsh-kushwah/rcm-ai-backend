@@ -1,543 +1,386 @@
-/**
- * @file src/services/closingCronService.js
- * @description Automated Month-End Closing Snapshot Service (Asia/Kolkata IST)
- *              Zero-RAM TiDB bulk snapshot + Root Turnover History lock
- */
+'use strict';
 
-const { sequelize, withDbRetry, ensureLifelineSchema } = require('../models');
-const { logger } = require('../utils/logger');
+const models = require('../models');
 
-let cronStarted = false;
-let fallbackInterval = null;
-let nodeCronTasks = [];
-let isJobRunning = false;
-const executedRunKeys = new Set();
+const { sequelize } = models;
+const withDbRetry =
+  typeof models.withDbRetry === 'function'
+    ? models.withDbRetry
+    : async (fn) => fn();
 
-/**
- * Get current date/time parts in Asia/Kolkata (IST)
- */
-const getIstParts = (date = new Date()) => {
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Kolkata',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-    });
+const logger = {
+  info: (meta, msg) => console.log(JSON.stringify({ level: 30, time: Date.now(), msg, ...meta })),
+  warn: (meta, msg) => console.warn(JSON.stringify({ level: 40, time: Date.now(), msg, ...meta })),
+  error: (meta, msg) => console.error(JSON.stringify({ level: 50, time: Date.now(), msg, ...meta }))
+};
 
-    const parts = {};
-    for (const part of formatter.formatToParts(date)) {
-        if (part.type !== 'literal') {
-            parts[part.type] = part.value;
-        }
-    }
+function getIstParts(date = new Date()) {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+  const parts = Object.fromEntries(
+    formatter
+      .formatToParts(date)
+      .filter((p) => p.type !== 'literal')
+      .map((p) => [p.type, p.value])
+  );
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(parts.hour) % 24,
+    minute: Number(parts.minute)
+  };
+}
 
-    const year = Number(parts.year);
-    const month = Number(parts.month);
-    const day = Number(parts.day);
-    const hour = Number(parts.hour === '24' ? '0' : parts.hour);
-    const minute = Number(parts.minute);
+function getPreviousMonthKey(date = new Date()) {
+  const ist = getIstParts(date);
+  const d = new Date(ist.year, ist.month - 2, 1);
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
 
-    // Check if tomorrow in IST is day 1 (handles 28, 29, 30, 31 day months cleanly)
-    const tomorrow = new Date(date.getTime() + 24 * 60 * 60 * 1000);
-    const tomorrowParts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Kolkata',
-        day: '2-digit',
-    }).formatToParts(tomorrow);
-    const tomorrowDay = Number(tomorrowParts.find((p) => p.type === 'day')?.value || 0);
-    const isLastDayOfMonth = tomorrowDay === 1;
+function getCurrentMonthKey(date = new Date()) {
+  const ist = getIstParts(date);
+  return `${ist.year}${String(ist.month).padStart(2, '0')}`;
+}
 
-    // Previous month calculation
-    const prevYear = month === 1 ? year - 1 : year;
-    const prevMonth = month === 1 ? 12 : month - 1;
+function isLastDayOfMonthIst(date = new Date()) {
+  const ist = getIstParts(date);
+  const lastDay = new Date(ist.year, ist.month, 0).getDate();
+  return ist.day === lastDay;
+}
 
-    return {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        isLastDayOfMonth,
-        ymCompact: `${year}${String(month).padStart(2, '0')}`,
-        ymDashed: `${year}-${String(month).padStart(2, '0')}`,
-        prevYmCompact: `${prevYear}${String(prevMonth).padStart(2, '0')}`,
-        prevYmDashed: `${prevYear}-${String(prevMonth).padStart(2, '0')}`,
-        dateStamp: `${parts.year}-${parts.month}-${parts.day}`,
+async function ensureClosingTables() {
+  if (!sequelize) return { snapCols: {}, histCols: {} };
+
+  await withDbRetry(() =>
+    sequelize.query(`
+      CREATE TABLE IF NOT EXISTS rcm_member_monthly_snapshots (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        root_buyer_id BIGINT NOT NULL,
+        buyer_id BIGINT NOT NULL,
+        month_key VARCHAR(6) NOT NULL,
+        parent_id BIGINT NULL,
+        leg_type VARCHAR(16) NULL,
+        level INT NOT NULL DEFAULT 0,
+        name VARCHAR(255) NULL,
+        status TINYINT NOT NULL DEFAULT 1,
+        kyc_status VARCHAR(32) NULL,
+        self_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        group_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        repurchase_amt DECIMAL(14,2) NOT NULL DEFAULT 0,
+        is_locked TINYINT(1) NOT NULL DEFAULT 1,
+        locked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_root_buyer_month (root_buyer_id, buyer_id, month_key),
+        KEY idx_buyer_month (buyer_id, month_key),
+        KEY idx_root_month (root_buyer_id, month_key)
+      )
+    `)
+  );
+
+  await withDbRetry(() =>
+    sequelize.query(`
+      CREATE TABLE IF NOT EXISTS rcm_monthly_turnover_history (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        buyer_id BIGINT NOT NULL,
+        \`year_month\` VARCHAR(6) NOT NULL,
+        self_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        leg_a_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        leg_b_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        total_group_pv DECIMAL(14,2) NOT NULL DEFAULT 0,
+        self_repurchase_amt DECIMAL(14,2) NOT NULL DEFAULT 0,
+        total_repurchase_amt DECIMAL(14,2) NOT NULL DEFAULT 0,
+        total_members INT NOT NULL DEFAULT 0,
+        active_members INT NOT NULL DEFAULT 0,
+        inactive_members INT NOT NULL DEFAULT 0,
+        new_joinings_count INT NOT NULL DEFAULT 0,
+        is_closed TINYINT(1) NOT NULL DEFAULT 1,
+        closed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_buyer_year_month (buyer_id, \`year_month\`),
+        KEY idx_year_month (\`year_month\`)
+      )
+    `)
+  );
+
+  const qi = sequelize.getQueryInterface();
+  const snapCols = await qi.describeTable('rcm_member_monthly_snapshots').catch(() => ({}));
+  if (snapCols && !snapCols.root_buyer_id) {
+    await sequelize.query('ALTER TABLE rcm_member_monthly_snapshots ADD COLUMN root_buyer_id BIGINT NOT NULL DEFAULT 0').catch(() => {});
+  }
+  if (snapCols && !snapCols.is_locked) {
+    await sequelize.query('ALTER TABLE rcm_member_monthly_snapshots ADD COLUMN is_locked TINYINT(1) NOT NULL DEFAULT 1').catch(() => {});
+  }
+  if (snapCols && !snapCols.locked_at) {
+    await sequelize.query('ALTER TABLE rcm_member_monthly_snapshots ADD COLUMN locked_at DATETIME NULL').catch(() => {});
+  }
+
+  const histCols = await qi.describeTable('rcm_monthly_turnover_history').catch(() => ({}));
+  if (histCols && !histCols.is_closed) {
+    await sequelize.query('ALTER TABLE rcm_monthly_turnover_history ADD COLUMN is_closed TINYINT(1) NOT NULL DEFAULT 1').catch(() => {});
+  }
+  if (histCols && !histCols.closed_at) {
+    await sequelize.query('ALTER TABLE rcm_monthly_turnover_history ADD COLUMN closed_at DATETIME NULL').catch(() => {});
+  }
+
+  const finalSnapCols = await qi.describeTable('rcm_member_monthly_snapshots').catch(() => ({}));
+  const finalHistCols = await qi.describeTable('rcm_monthly_turnover_history').catch(() => ({}));
+  return { snapCols: finalSnapCols || {}, histCols: finalHistCols || {} };
+}
+
+function buildDynamicUpsert(tableName, columnMap, updateCols) {
+  const entries = Object.entries(columnMap).filter(([, val]) => val !== undefined);
+  const colsSql = entries.map(([col]) => `\`${col}\``).join(', ');
+  const valsSql = entries.map(([col]) => `:${col}`).join(', ');
+  const replacements = {};
+  for (const [col, val] of entries) {
+    replacements[col] = val;
+  }
+
+  const updatesSql = updateCols
+    .filter((col) => col in columnMap)
+    .map((col) => {
+      if (col === 'name' || col === 'kyc_status') {
+        return `\`${col}\` = COALESCE(VALUES(\`${col}\`), \`${col}\`)`;
+      }
+      return `\`${col}\` = VALUES(\`${col}\`)`;
+    })
+    .join(', ');
+
+  const sql = updatesSql
+    ? `INSERT INTO \`${tableName}\` (${colsSql}) VALUES (${valsSql}) ON DUPLICATE KEY UPDATE ${updatesSql}`
+    : `INSERT IGNORE INTO \`${tableName}\` (${colsSql}) VALUES (${valsSql})`;
+
+  return { sql, replacements };
+}
+
+async function runMonthEndClosingJob(targetOrOpts, options = {}) {
+  let rawMonthKey = null;
+  let mergedOpts = options && typeof options === 'object' ? { ...options } : {};
+
+  if (targetOrOpts && typeof targetOrOpts === 'object') {
+    mergedOpts = { ...targetOrOpts, ...mergedOpts };
+    rawMonthKey = targetOrOpts.monthKey || targetOrOpts.targetMonthKey || null;
+  } else if (targetOrOpts !== undefined && targetOrOpts !== null) {
+    rawMonthKey = targetOrOpts;
+  }
+
+  const monthKey = String(rawMonthKey || getCurrentMonthKey()).trim();
+  if (!/^\d{6}$/.test(monthKey)) {
+    throw new Error(`Invalid monthKey "${monthKey}". Expected YYYYMM format (e.g., 202611).`);
+  }
+
+  const reason = mergedOpts.reason || 'scheduled-closing';
+  logger.info({ monthKey, reason }, '🔒 [CLOSING-CRON] Starting Month-End Closing Snapshot...');
+
+  const { snapCols, histCols } = await ensureClosingTables();
+
+  const nodes = await withDbRetry(() =>
+    sequelize.query(
+      `SELECT
+          COALESCE(root_buyer_id, buyer_id) AS root_buyer_id,
+          buyer_id,
+          parent_id AS parent_node_id,
+          leg_type,
+          COALESCE(level, 0) AS level,
+          name,
+          COALESCE(status, 1) AS status,
+          kyc_status,
+          COALESCE(self_pv, current_pv, 0) AS self_pv,
+          COALESCE(total_group_pv, 0) AS group_pv,
+          COALESCE(repurchase_amt, 0) AS repurchase_amt
+       FROM rcm_downline_nodes
+       WHERE buyer_id IS NOT NULL`,
+      { type: sequelize.QueryTypes.SELECT }
+    )
+  );
+
+  let memberSnapshotsUpserted = 0;
+  const rootGroups = new Map();
+
+  for (const n of nodes) {
+    const buyerId = Number(n.buyer_id);
+    if (!Number.isFinite(buyerId) || buyerId <= 0) continue;
+
+    const rootBuyerId = Number(n.root_buyer_id) || buyerId;
+    const parentVal = n.parent_node_id ? Number(n.parent_node_id) : null;
+    const legType = n.leg_type ? String(n.leg_type).trim().toUpperCase() : null;
+    const level = Number(n.level) || 0;
+    const status = Number(n.status) === 0 ? 0 : 1;
+    const selfPv = Number(n.self_pv) || 0;
+    const groupPv = Number(n.group_pv) || 0;
+    const repurchaseAmt = Number(n.repurchase_amt) || 0;
+
+    const candidateSnap = {
+      root_buyer_id: snapCols.root_buyer_id ? rootBuyerId : undefined,
+      buyer_id: snapCols.buyer_id ? buyerId : undefined,
+      month_key: snapCols.month_key ? monthKey : undefined,
+      parent_id: snapCols.parent_id ? parentVal : undefined,
+      parent_id: snapCols.parent_id ? parentVal : undefined,
+      leg_type: snapCols.leg_type ? legType : undefined,
+      level: snapCols.level ? level : undefined,
+      name: snapCols.name ? (n.name || null) : undefined,
+      status: snapCols.status ? status : undefined,
+      kyc_status: snapCols.kyc_status ? (n.kyc_status || null) : undefined,
+      self_pv: snapCols.self_pv ? selfPv : undefined,
+      group_pv: snapCols.group_pv ? groupPv : undefined,
+      repurchase_amt: snapCols.repurchase_amt ? repurchaseAmt : undefined,
+      is_locked: snapCols.is_locked ? 1 : undefined,
+      locked_at: snapCols.locked_at ? new Date() : undefined,
+      created_at: snapCols.created_at ? new Date() : undefined,
+      updated_at: snapCols.updated_at ? new Date() : undefined
     };
-};
 
-/**
- * Detect whether existing TiDB snapshot rows use 'YYYY-MM' or 'YYYYMM'
- */
-const detectMonthKeyFormat = async () => {
-    try {
-        const [rows] = await withDbRetry(() =>
-            sequelize.query(`
-                SELECT month_key FROM rcm_member_monthly_snapshots
-                WHERE month_key IS NOT NULL AND month_key != ''
-                LIMIT 1
-            `)
-        );
-        if (rows && rows.length > 0 && String(rows[0].month_key).includes('-')) {
-            return 'DASHED';
-        }
+    const { sql, replacements } = buildDynamicUpsert(
+      'rcm_member_monthly_snapshots',
+      candidateSnap,
+      ['parent_id', 'parent_id', 'leg_type', 'level', 'name', 'status', 'kyc_status', 'self_pv', 'group_pv', 'repurchase_amt', 'is_locked', 'locked_at', 'updated_at']
+    );
 
-        const [histRows] = await withDbRetry(() =>
-            sequelize.query(`
-                SELECT year_month FROM rcm_monthly_turnover_history
-                WHERE year_month IS NOT NULL AND year_month != ''
-                LIMIT 1
-            `)
-        );
-        if (histRows && histRows.length > 0 && String(histRows[0].year_month).includes('-')) {
-            return 'DASHED';
-        }
-    } catch (_) {
-        // Fallback to compact YYYYMM
-    }
-    return 'COMPACT';
-};
+    await withDbRetry(() => sequelize.query(sql, { replacements }));
+    memberSnapshotsUpserted += 1;
 
-const normalizeTargetMonth = async (overrideMonthKey) => {
-    const ist = getIstParts();
-    const formatStyle = await detectMonthKeyFormat();
-
-    if (overrideMonthKey) {
-        const clean = String(overrideMonthKey).trim();
-        const digits = clean.replace(/[^0-9]/g, '');
-        if (digits.length === 6) {
-            const dashed = `${digits.slice(0, 4)}-${digits.slice(4, 6)}`;
-            return {
-                monthKey: formatStyle === 'DASHED' ? dashed : digits,
-                ymCompact: digits,
-                ymDashed: dashed,
-            };
-        }
-        return {
-            monthKey: clean,
-            ymCompact: digits || ist.ymCompact,
-            ymDashed: clean,
-        };
+    if (!rootGroups.has(rootBuyerId)) {
+      rootGroups.set(rootBuyerId, {
+        buyerId: rootBuyerId,
+        selfPv: 0,
+        legAPv: 0,
+        legBPv: 0,
+        totalGroupPv: 0,
+        selfRepurchaseAmt: 0,
+        totalRepurchaseAmt: 0,
+        totalMembers: 0,
+        activeMembers: 0,
+        inactiveMembers: 0
+      });
     }
 
-    return {
-        monthKey: formatStyle === 'DASHED' ? ist.ymDashed : ist.ymCompact,
-        ymCompact: ist.ymCompact,
-        ymDashed: ist.ymDashed,
+    const agg = rootGroups.get(rootBuyerId);
+    agg.totalMembers += 1;
+    agg.totalRepurchaseAmt += repurchaseAmt;
+
+    if (buyerId === rootBuyerId) {
+      agg.selfPv += selfPv;
+      agg.selfRepurchaseAmt += repurchaseAmt;
+      if (groupPv > 0) agg.totalGroupPv = Math.max(agg.totalGroupPv, groupPv);
+    }
+
+    if (level === 1) {
+      const legEffectivePv = groupPv > 0 ? groupPv : selfPv;
+      if (legType === 'A' || legType === 'LEGA') agg.legAPv += legEffectivePv;
+      else if (legType === 'B' || legType === 'LEGB') agg.legBPv += legEffectivePv;
+    }
+
+    if (status !== 0 && (selfPv > 0 || groupPv > 0)) {
+      agg.activeMembers += 1;
+    } else if (status !== 0) {
+      agg.inactiveMembers += 1;
+    }
+  }
+
+  let turnoverRecordsUpserted = 0;
+
+  for (const agg of rootGroups.values()) {
+    const computedGroupPv =
+      agg.totalGroupPv > 0
+        ? agg.totalGroupPv
+        : agg.selfPv + agg.legAPv + agg.legBPv;
+
+    const candidateHist = {
+      buyer_id: histCols.buyer_id ? agg.buyerId : undefined,
+      year_month: histCols.year_month ? monthKey : undefined,
+      self_pv: histCols.self_pv ? agg.selfPv : undefined,
+      leg_a_pv: histCols.leg_a_pv ? agg.legAPv : undefined,
+      leg_b_pv: histCols.leg_b_pv ? agg.legBPv : undefined,
+      total_group_pv: histCols.total_group_pv ? computedGroupPv : undefined,
+      self_repurchase_amt: histCols.self_repurchase_amt ? agg.selfRepurchaseAmt : undefined,
+      total_repurchase_amt: histCols.total_repurchase_amt ? agg.totalRepurchaseAmt : undefined,
+      total_members: histCols.total_members ? agg.totalMembers : undefined,
+      active_members: histCols.active_members ? agg.activeMembers : undefined,
+      inactive_members: histCols.inactive_members ? agg.inactiveMembers : undefined,
+      new_joinings_count: histCols.new_joinings_count ? 0 : undefined,
+      is_closed: histCols.is_closed ? 1 : undefined,
+      closed_at: histCols.closed_at ? new Date() : undefined,
+      created_at: histCols.created_at ? new Date() : undefined,
+      updated_at: histCols.updated_at ? new Date() : undefined
     };
-};
 
-/**
- * Optional lightweight delta refresh for READY leaders before locking snapshot
- */
-const refreshReadyRootsBeforeClosing = async () => {
-    try {
-        const scraper = require('./rcmGroupScraper');
-        const refreshFn =
-            scraper.syncDeltaForReadyRoots ||
-            scraper.refreshAllReadyTrees ||
-            scraper.runLightweightDeltaSync;
+    const { sql, replacements } = buildDynamicUpsert(
+      'rcm_monthly_turnover_history',
+      candidateHist,
+      ['self_pv', 'leg_a_pv', 'leg_b_pv', 'total_group_pv', 'self_repurchase_amt', 'total_repurchase_amt', 'total_members', 'active_members', 'inactive_members', 'is_closed', 'closed_at', 'updated_at']
+    );
 
-        if (typeof refreshFn === 'function') {
-            logger.info('[CLOSING-CRON] Running pre-closing live PV/joining delta refresh...');
-            await refreshFn();
-        }
-    } catch (err) {
-        logger.warn({ err: err.message }, '[CLOSING-CRON] Pre-closing live refresh skipped/partial');
-    }
-};
+    await withDbRetry(() => sequelize.query(sql, { replacements }));
+    turnoverRecordsUpserted += 1;
+  }
 
-/**
- * Core Zero-RAM Set-Based Month-End Snapshot Job
- */
-const runMonthEndClosingJob = async ({ monthKeyOverride = null, skipLiveRefresh = false, reason = 'scheduled' } = {}) => {
-    if (isJobRunning) {
-        logger.warn('[CLOSING-CRON] Snapshot job already in progress, skipping duplicate trigger.');
-        return { success: false, message: 'Snapshot job already running' };
-    }
+  const summary = {
+    monthKey,
+    reason,
+    memberSnapshotsUpserted,
+    turnoverRecordsUpserted,
+    completedAt: new Date().toISOString()
+  };
 
-    isJobRunning = true;
-    const startedAt = Date.now();
+  logger.info(summary, '✅ [CLOSING-CRON] Month-End Snapshot Locked Successfully');
+  return summary;
+}
 
-    try {
-        await ensureLifelineSchema();
-        const { monthKey, ymCompact, ymDashed } = await normalizeTargetMonth(monthKeyOverride);
+let schedulerTimer = null;
+const triggeredSlots = new Set();
 
-        logger.info({ monthKey, reason }, '🔒 [CLOSING-CRON] Starting Month-End Closing Snapshot...');
+function initClosingCronJobs() {
+  if (schedulerTimer) return;
 
-        if (!skipLiveRefresh) {
-            await refreshReadyRootsBeforeClosing();
-        }
+  schedulerTimer = setInterval(async () => {
+    const now = new Date();
+    const ist = getIstParts(now);
+    const dateStamp = `${ist.year}-${String(ist.month).padStart(2, '0')}-${String(ist.day).padStart(2, '0')}`;
 
-        // 1. Copy EVERY member from rcm_downline_nodes (+ rcm_identities) into rcm_member_monthly_snapshots
-        await withDbRetry(
-            () =>
-                sequelize.query(
-                    `
-                    INSERT INTO rcm_member_monthly_snapshots (
-                        buyer_id,
-                        month_key,
-                        parent_id,
-                        upline_id,
-                        name,
-                        level,
-                        self_pv,
-                        pv,
-                        total_group_pv,
-                        purchase_amt,
-                        self_repurchase_amt,
-                        repurchase_amt,
-                        leg_type,
-                        kyc_status,
-                        curr_pin,
-                        highest_pin,
-                        status,
-                        is_new_joining,
-                        snapshotted_at
-                    )
-                    SELECT
-                        n.buyer_id,
-                        :monthKey AS month_key,
-                        n.parent_id,
-                        n.upline_id,
-                        COALESCE(NULLIF(i.name, ''), n.name) AS name,
-                        COALESCE(n.level, 1) AS level,
-                        COALESCE(n.self_pv, 0.00) AS self_pv,
-                        COALESCE(n.current_pv, 0.00) AS pv,
-                        COALESCE(NULLIF(n.total_group_pv, 0), n.current_pv, 0.00) AS total_group_pv,
-                        COALESCE(n.purchase_amt, 0.00) AS purchase_amt,
-                        COALESCE(NULLIF(n.self_repurchase_amt, 0), n.purchase_amt, 0.00) AS self_repurchase_amt,
-                        COALESCE(n.repurchase_amt, 0.00) AS repurchase_amt,
-                        COALESCE(NULLIF(n.leg_type, ''), 'A') AS leg_type,
-                        COALESCE(NULLIF(i.kyc_status, ''), n.kyc_status, 'KYC OK') AS kyc_status,
-                        i.curr_pin,
-                        i.highest_pin,
-                        CASE WHEN n.status = 1 THEN 1 ELSE 0 END AS status,
-                        CASE
-                            WHEN n.is_baseline = 0
-                              OR DATE_FORMAT(i.join_date, '%Y%m') = :ymCompact
-                              OR DATE_FORMAT(i.join_date, '%Y-%m') = :ymDashed
-                            THEN 1
-                            ELSE 0
-                        END AS is_new_joining,
-                        NOW() AS snapshotted_at
-                    FROM rcm_downline_nodes n
-                    LEFT JOIN rcm_identities i ON i.buyer_id = n.buyer_id
-                    ON DUPLICATE KEY UPDATE
-                        parent_id = VALUES(parent_id),
-                        upline_id = VALUES(upline_id),
-                        name = VALUES(name),
-                        level = VALUES(level),
-                        self_pv = VALUES(self_pv),
-                        pv = VALUES(pv),
-                        total_group_pv = VALUES(total_group_pv),
-                        purchase_amt = VALUES(purchase_amt),
-                        self_repurchase_amt = VALUES(self_repurchase_amt),
-                        repurchase_amt = VALUES(repurchase_amt),
-                        leg_type = VALUES(leg_type),
-                        kyc_status = VALUES(kyc_status),
-                        curr_pin = VALUES(curr_pin),
-                        highest_pin = VALUES(highest_pin),
-                        status = VALUES(status),
-                        is_new_joining = VALUES(is_new_joining),
-                        snapshotted_at = NOW()
-                    `,
-                    {
-                        replacements: { monthKey, ymCompact, ymDashed },
-                    }
-                ),
-            3,
-            500
-        );
-
-        // 2. Count exact locked rows for this month_key
-        const [countRows] = await withDbRetry(() =>
-            sequelize.query(
-                `SELECT COUNT(*) AS total_snapshotted FROM rcm_member_monthly_snapshots WHERE month_key = :monthKey`,
-                { replacements: { monthKey } }
-            )
-        );
-        const totalSnapshotted = Number(countRows?.[0]?.total_snapshotted || 0);
-
-        // 3. Upsert Root-Level Monthly Turnover History for all READY leaders & top root IDs
-        const [rootRows] = await withDbRetry(() =>
-            sequelize.query(`
-                SELECT DISTINCT buyer_id FROM (
-                    SELECT buyer_id FROM lifeline_build_requests WHERE status = 'READY'
-                    UNION
-                    SELECT DISTINCT root_buyer_id AS buyer_id FROM rcm_downline_nodes WHERE root_buyer_id IS NOT NULL
-                    UNION
-                    SELECT buyer_id FROM rcm_downline_nodes WHERE parent_id IS NULL OR level <= 1
-                ) roots
-                WHERE buyer_id IS NOT NULL AND buyer_id > 0
-            `)
-        );
-
-        let rootsUpdated = 0;
-        for (const r of rootRows || []) {
-            const rootId = Number(r.buyer_id);
-            if (!rootId) continue;
-
-            const [rootNodeRows] = await withDbRetry(() =>
-                sequelize.query(
-                    `
-                    SELECT
-                        buyer_id,
-                        lft,
-                        rgt,
-                        COALESCE(self_pv, 0) AS self_pv,
-                        COALESCE(NULLIF(total_group_pv, 0), current_pv, 0) AS total_group_pv,
-                        COALESCE(NULLIF(self_repurchase_amt, 0), purchase_amt, 0) AS self_repurchase_amt,
-                        COALESCE(repurchase_amt, 0) AS total_repurchase_amt
-                    FROM rcm_downline_nodes
-                    WHERE buyer_id = :rootId
-                    LIMIT 1
-                    `,
-                    { replacements: { rootId } }
-                )
-            );
-
-            const rootNode = rootNodeRows?.[0];
-            if (!rootNode) continue;
-
-            // Direct children (Leg A / Leg B heads)
-            const [legRows] = await withDbRetry(() =>
-                sequelize.query(
-                    `
-                    SELECT
-                        COALESCE(NULLIF(leg_type, ''), 'A') AS leg_type,
-                        SUM(COALESCE(NULLIF(total_group_pv, 0), current_pv, 0)) AS leg_pv
-                    FROM rcm_downline_nodes
-                    WHERE parent_id = :rootId
-                    GROUP BY COALESCE(NULLIF(leg_type, ''), 'A')
-                    `,
-                    { replacements: { rootId } }
-                )
-            );
-
-            let legAPv = 0;
-            let legBPv = 0;
-            for (const lr of legRows || []) {
-                const lt = String(lr.leg_type || '').toUpperCase();
-                if (lt === 'B' || lt === '2' || lt === 'RIGHT') {
-                    legBPv += Number(lr.leg_pv || 0);
-                } else {
-                    legAPv += Number(lr.leg_pv || 0);
-                }
-            }
-
-            // Subtree counts (use Nested Set lft/rgt if populated, else root_buyer_id / lineage fallback)
-            const hasNestedSet = rootNode.lft != null && rootNode.rgt != null && Number(rootNode.rgt) > Number(rootNode.lft);
-            const scopeWhere = hasNestedSet
-                ? `n.lft > :lft AND n.rgt < :rgt`
-                : `(n.root_buyer_id = :rootId OR n.parent_id = :rootId OR FIND_IN_SET(:rootIdStr, REPLACE(COALESCE(n.lineage, ''), '>', ',')) > 0)`;
-
-            const [statsRows] = await withDbRetry(() =>
-                sequelize.query(
-                    `
-                    SELECT
-                        COUNT(*) AS total_members,
-                        SUM(CASE WHEN s.status = 1 THEN 1 ELSE 0 END) AS active_members,
-                        SUM(CASE WHEN s.status != 1 THEN 1 ELSE 0 END) AS inactive_members,
-                        SUM(CASE WHEN s.is_new_joining = 1 THEN 1 ELSE 0 END) AS new_joinings_count,
-                        SUM(COALESCE(s.self_repurchase_amt, 0)) AS sum_repurchase
-                    FROM rcm_downline_nodes n
-                    INNER JOIN rcm_member_monthly_snapshots s
-                        ON s.buyer_id = n.buyer_id AND s.month_key = :monthKey
-                    WHERE ${scopeWhere}
-                    `,
-                    {
-                        replacements: {
-                            monthKey,
-                            rootId,
-                            rootIdStr: String(rootId),
-                            lft: Number(rootNode.lft || 0),
-                            rgt: Number(rootNode.rgt || 0),
-                        },
-                    }
-                )
-            );
-
-            const st = statsRows?.[0] || {};
-            const totalGroupPv = Number(rootNode.total_group_pv || legAPv + legBPv + Number(rootNode.self_pv || 0));
-            const totalRepurchase = Number(rootNode.total_repurchase_amt || 0) || Number(st.sum_repurchase || 0);
-
-            await withDbRetry(() =>
-                sequelize.query(
-                    `
-                    INSERT INTO rcm_monthly_turnover_history (
-                        buyer_id,
-                        year_month,
-                        self_pv,
-                        leg_a_pv,
-                        leg_b_pv,
-                        total_group_pv,
-                        self_repurchase_amt,
-                        total_repurchase_amt,
-                        total_members,
-                        active_members,
-                        inactive_members,
-                        new_joinings_count,
-                        created_at,
-                        updated_at
-                    )
-                    VALUES (
-                        :rootId,
-                        :monthKey,
-                        :selfPv,
-                        :legAPv,
-                        :legBPv,
-                        :totalGroupPv,
-                        :selfRepurchaseAmt,
-                        :totalRepurchaseAmt,
-                        :totalMembers,
-                        :activeMembers,
-                        :inactiveMembers,
-                        :newJoiningsCount,
-                        NOW(),
-                        NOW()
-                    )
-                    ON DUPLICATE KEY UPDATE
-                        self_pv = VALUES(self_pv),
-                        leg_a_pv = VALUES(leg_a_pv),
-                        leg_b_pv = VALUES(leg_b_pv),
-                        total_group_pv = VALUES(total_group_pv),
-                        self_repurchase_amt = VALUES(self_repurchase_amt),
-                        total_repurchase_amt = VALUES(total_repurchase_amt),
-                        total_members = VALUES(total_members),
-                        active_members = VALUES(active_members),
-                        inactive_members = VALUES(inactive_members),
-                        new_joinings_count = VALUES(new_joinings_count),
-                        updated_at = NOW()
-                    `,
-                    {
-                        replacements: {
-                            rootId,
-                            monthKey,
-                            selfPv: Number(rootNode.self_pv || 0),
-                            legAPv,
-                            legBPv,
-                            totalGroupPv,
-                            selfRepurchaseAmt: Number(rootNode.self_repurchase_amt || 0),
-                            totalRepurchaseAmt: totalRepurchase,
-                            totalMembers: Number(st.total_members || 0),
-                            activeMembers: Number(st.active_members || 0),
-                            inactiveMembers: Number(st.inactive_members || 0),
-                            newJoiningsCount: Number(st.new_joinings_count || 0),
-                        },
-                    }
-                )
-            );
-            rootsUpdated += 1;
-        }
-
-        const durationMs = Date.now() - startedAt;
-        logger.info(
-            { monthKey, totalSnapshotted, rootsUpdated, durationMs, reason },
-            '✅ [CLOSING-CRON] Month-End Closing Snapshot Completed Successfully.'
-        );
-
-        return {
-            success: true,
-            monthKey,
-            totalSnapshotted,
-            rootsUpdated,
-            durationMs,
-        };
-    } catch (err) {
-        logger.error({ err: err.message, stack: err.stack }, '❌ [CLOSING-CRON] Month-End Snapshot Failed');
-        throw err;
-    } finally {
-        isJobRunning = false;
-    }
-};
-
-/**
- * Evaluate IST clock every 30s and trigger closing jobs reliably
- */
-const checkAndTriggerIstSchedule = async () => {
-    try {
-        const ist = getIstParts(new Date());
-
-        // 1. Month-End Last Day: 11:30 PM IST (pre-closing) & 11:58 PM IST (final closing)
-        if (ist.isLastDayOfMonth && ist.hour === 23 && (ist.minute === 30 || ist.minute === 58)) {
-            const runKey = `${ist.dateStamp}-${ist.hour}:${ist.minute}`;
-            if (!executedRunKeys.has(runKey)) {
-                executedRunKeys.add(runKey);
-                await runMonthEndClosingJob({
-                    reason: ist.minute === 58 ? 'auto-month-end-final-23:58-IST' : 'auto-month-end-pre-23:30-IST',
-                });
-            }
-        }
-
-        // 2. Next Month 1st Day: 06:00 AM IST reconciliation for previous closed month
-        if (ist.day === 1 && ist.hour === 6 && ist.minute === 0) {
-            const runKey = `${ist.dateStamp}-06:00-reconcile`;
-            if (!executedRunKeys.has(runKey)) {
-                executedRunKeys.add(runKey);
-                await runMonthEndClosingJob({
-                    monthKeyOverride: ist.prevYmCompact,
-                    skipLiveRefresh: true,
-                    reason: 'auto-post-closing-reconcile-06:00-IST',
-                });
-            }
-        }
-    } catch (err) {
-        logger.error({ err: err.message }, '[CLOSING-CRON] Scheduler tick error');
-    }
-};
-
-const initClosingCronJobs = () => {
-    if (cronStarted) return;
-    cronStarted = true;
-
-    try {
-        const cron = require('node-cron');
-        // Check on last-day window (days 28-31 at 23:30 and 23:58 IST) + 1st day 06:00 IST
-        const t1 = cron.schedule(
-            '30,58 23 28-31 * *',
-            () => {
-                checkAndTriggerIstSchedule();
-            },
-            { timezone: 'Asia/Kolkata' }
-        );
-        const t2 = cron.schedule(
-            '0 6 1 * *',
-            () => {
-                checkAndTriggerIstSchedule();
-            },
-            { timezone: 'Asia/Kolkata' }
-        );
-        nodeCronTasks.push(t1, t2);
-        logger.info('⏰ [CLOSING-CRON] node-cron initialized (23:30 & 23:58 IST month-end + 06:00 IST 1st-day reconcile).');
-    } catch (_) {
-        // Fallback built-in IST clock watcher (zero extra dependency needed)
-        fallbackInterval = setInterval(checkAndTriggerIstSchedule, 25 * 1000);
-        fallbackInterval.unref();
-        logger.info('⏰ [CLOSING-CRON] Built-in IST scheduler initialized (23:30 & 23:58 IST month-end + 06:00 IST reconcile).');
-    }
-};
-
-const stopClosingCronJobs = () => {
-    for (const task of nodeCronTasks) {
+    if (isLastDayOfMonthIst(now) && ist.hour === 23 && (ist.minute === 30 || ist.minute === 58)) {
+      const slotKey = `${dateStamp}-23:${ist.minute}`;
+      if (!triggeredSlots.has(slotKey)) {
+        triggeredSlots.add(slotKey);
+        const monthKey = getCurrentMonthKey(now);
         try {
-            task.stop();
-        } catch (_) {}
+          await runMonthEndClosingJob(monthKey, { reason: `month-end-23:${ist.minute}-ist` });
+        } catch (err) {
+          logger.error({ err: err.message, monthKey }, '❌ [CLOSING-CRON] Month-end job failed');
+        }
+      }
     }
-    nodeCronTasks = [];
-    if (fallbackInterval) {
-        clearInterval(fallbackInterval);
-        fallbackInterval = null;
+
+    if (ist.day === 1 && ist.hour === 6 && ist.minute === 0) {
+      const slotKey = `${dateStamp}-06:00`;
+      if (!triggeredSlots.has(slotKey)) {
+        triggeredSlots.add(slotKey);
+        const prevMonthKey = getPreviousMonthKey(now);
+        try {
+          await runMonthEndClosingJob(prevMonthKey, { reason: 'next-month-06:00-ist-reconcile' });
+        } catch (err) {
+          logger.error({ err: err.message, monthKey: prevMonthKey }, '❌ [CLOSING-CRON] 06:00 IST reconcile failed');
+        }
+      }
     }
-    cronStarted = false;
-};
+  }, 20 * 1000);
+
+  if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+  logger.info({}, '⏰ [CLOSING-CRON] Built-in IST scheduler initialized (23:30 & 23:58 IST month-end + 06:00 IST reconcile).');
+}
 
 module.exports = {
-    initClosingCronJobs,
-    stopClosingCronJobs,
-    runMonthEndClosingJob,
-    getIstParts,
+  initClosingCronJobs,
+  runMonthEndClosingJob,
+  getCurrentMonthKey,
+  getPreviousMonthKey
 };
