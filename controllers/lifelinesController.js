@@ -392,13 +392,13 @@ const select = (sql, replacements = {}) =>
 // ---------------------------------------------------------------------------
 // Cache configuration
 // ---------------------------------------------------------------------------
-const GRAPH_TTL_MS = 5 * 60 * 1000;          // global 65k-row graph: stale after 5 min (served stale + refreshed in background)
-const GRAPH_MIN_RELOAD_MS = 5 * 1000;        // never reload the graph more often than this
-const GRAPH_FAIL_BACKOFF_MS = 15 * 1000;     // back-off after a failed background refresh
-const TREE_TTL_MS = 3 * 60 * 1000;           // per-root subtree slice
-const PAST_TREE_TTL_MS = 3 * 60 * 1000;      // closed-month overlay trees
-const EMPTY_TREE_RECHECK_MS = 10 * 1000;     // how often an empty (not yet built) root is re-checked
-const FRESH_MISS_COOLDOWN_MS = 15 * 1000;    // forced reload on "member not in cached tree" (per root)
+const GRAPH_TTL_MS = 5 * 60 * 1000;
+const GRAPH_MIN_RELOAD_MS = 5 * 1000;
+const GRAPH_FAIL_BACKOFF_MS = 15 * 1000;
+const TREE_TTL_MS = 3 * 60 * 1000;
+const PAST_TREE_TTL_MS = 3 * 60 * 1000;
+const EMPTY_TREE_RECHECK_MS = 10 * 1000;
+const FRESH_MISS_COOLDOWN_MS = 15 * 1000;
 const MAX_CACHED_TREES = Math.min(Math.max(Math.floor(safeNumber(process.env.LIFELINES_MAX_CACHED_TREES, 5)), 2), 20);
 const MAX_CACHED_PAST_TREES = 4;
 
@@ -410,7 +410,7 @@ const RECENT_JOIN_TTL_MS = 60 * 1000;
 
 const IDENTITY_CACHE_TTL_MS = 2 * 60 * 1000;
 const IDENTITY_CACHE_MAX = 10000;
-const IDENTITY_BULK_THRESHOLD = 2000; // bulk loads bypass the identity cache so it is never thrashed
+const IDENTITY_BULK_THRESHOLD = 2000;
 
 // ---------------------------------------------------------------------------
 // Bounded response cache with single-flight de-duplication
@@ -458,7 +458,7 @@ function invalidateResponseCache(rootId) {
 }
 
 // ---------------------------------------------------------------------------
-// Identity loader (bounded TTL cache for small lookups)
+// Identity loader (bounded TTL cache for non-terminated lookups)
 // ---------------------------------------------------------------------------
 const IDENTITY_WANTED = [
   'buyer_id', 'name', 'custom_photo_url', 'profile_photo_url', 'photo_url',
@@ -518,7 +518,6 @@ async function loadIdentities(ids) {
   return map;
 }
 
-// Identities that joined in [cutoffDate, endDate). Shared + cached (callers must copy before mutating).
 async function loadRecentJoiningIdentities(cutoffDate, endDate = null) {
   if (!RcmIdentity || !RcmIdentity.rawAttributes || !RcmIdentity.rawAttributes.join_date) return new Map();
   const key = `global|recentJoins|${formatDateOnly(cutoffDate)}|${endDate ? formatDateOnly(endDate) : ''}`;
@@ -724,7 +723,7 @@ function getSnapshotDesc() {
   if (!snapDescPromise) {
     snapDescPromise = sequelize.getQueryInterface().describeTable('rcm_member_monthly_snapshots')
       .catch((err) => {
-        snapDescPromise = null; // do not cache failures
+        snapDescPromise = null;
         console.warn('[SNAPSHOT DESC NOTICE]:', err.message);
         return {};
       });
@@ -768,9 +767,11 @@ function normalizeNode(row, depth) {
   };
 }
 
-// --- Global graph: ONE shared 65k+ row load, single-flight, stale-while-revalidate ---
-let globalGraph = null;            // { value, at, seq }
-let globalGraphInflight = null;    // single-flight promise
+const isTerminatedNode = (n) => Boolean(n && Number(n.status) === 0);
+
+// --- Global graph: ONE shared load, single-flight, stale-while-revalidate ---
+let globalGraph = null;
+let globalGraphInflight = null;
 let graphRefreshTimer = null;
 let lastGraphRefreshFailure = 0;
 
@@ -779,7 +780,6 @@ async function buildGlobalGraph() {
   const rows = await select(`SELECT ${cols} FROM rcm_downline_nodes`);
   const nodeMap = new Map();
   const childrenMap = new Map();
-  // monthKey -> [buyer_id] of nodes whose (node join_date | discovered_at) falls in that month.
   const joinIndex = new Map();
 
   for (const row of rows) {
@@ -797,16 +797,19 @@ async function buildGlobalGraph() {
       list.push(node);
     }
 
-    let joined = node.join_date ? parseDateLoose(node.join_date) : null;
-    if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
-    if (joined) {
-      const mk = monthKeyOf(joined);
-      let bucket = joinIndex.get(mk);
-      if (!bucket) {
-        bucket = [];
-        joinIndex.set(mk, bucket);
+    // Skip join index work on terminated nodes so resources are not spent on them.
+    if (!isTerminatedNode(node)) {
+      let joined = node.join_date ? parseDateLoose(node.join_date) : null;
+      if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
+      if (joined) {
+        const mk = monthKeyOf(joined);
+        let bucket = joinIndex.get(mk);
+        if (!bucket) {
+          bucket = [];
+          joinIndex.set(mk, bucket);
+        }
+        bucket.push(node.buyer_id);
       }
-      bucket.push(node.buyer_id);
     }
   }
 
@@ -918,8 +921,8 @@ function sliceSubtreeFromGraph(graph, rootId) {
 }
 
 // --- Per-root subtree cache (SWR + single-flight, bounded) ---
-const treeCache = new Map();       // rootKey -> { at, value, building }
-const pastTreeCache = new Map();   // `${rootId}:${monthKey}` -> { at, value, baseBuiltAt, building }
+const treeCache = new Map();
+const pastTreeCache = new Map();
 const freshMissAt = new Map();
 
 function pruneTreeCache() {
@@ -991,7 +994,6 @@ async function loadTree(rootId, { fresh = false } = {}) {
       return startTreeBuild(key, rootId, true).catch(() => value);
     }
 
-    // Root was not in the graph last time: cheaply check whether it exists now (tree just got built).
     if (value.nodeMap.size === 0) {
       if (age >= EMPTY_TREE_RECHECK_MS && !entry.building) {
         entry.at = now;
@@ -1017,8 +1019,6 @@ function invalidateTree(rootId) {
   graphInvalidationSeq += 1;
   if (rootId !== undefined && rootId !== null) {
     invalidateResponseCache(rootId);
-    // Per-root slices and closed-month trees are kept and revalidated in the background
-    // as soon as the refreshed global graph lands (stale-while-revalidate).
   } else {
     treeCache.clear();
     pastTreeCache.clear();
@@ -1027,7 +1027,6 @@ function invalidateTree(rootId) {
   if (globalGraph) triggerBackgroundRefresh();
 }
 
-// Warm the global graph shortly after boot so the first user never pays the cold-load cost.
 if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test') {
   const warmTimer = setTimeout(() => {
     refreshGlobalGraph().catch((err) => console.warn('[GRAPH WARM NOTICE]:', err.message));
@@ -1264,7 +1263,6 @@ async function isInSubtree(rootId, memberId) {
   if (tree.nodeMap.has(String(m))) return true;
   if (tree.nodeMap.size === 0) return false;
 
-  // Cached tree may predate a new joiner: allow ONE forced reload per root per cooldown window.
   const now = Date.now();
   const last = freshMissAt.get(r) || 0;
   if (now - last < FRESH_MISS_COOLDOWN_MS) return false;
@@ -1276,7 +1274,7 @@ async function isInSubtree(rootId, memberId) {
 }
 
 function classifyNode(node) {
-  if (Number(node.status) === 0) return 'terminated';
+  if (isTerminatedNode(node)) return 'terminated';
   if (node.pv > 0 || node.repurchase_amt > 0) return 'active';
   return 'inactive';
 }
@@ -1310,7 +1308,6 @@ function assignLegLetters(heads, { useStoredLeg = true } = {}) {
     .sort((a, b) => (a.letter < b.letter ? -1 : a.letter > b.letter ? 1 : a.head.buyer_id - b.head.buyer_id));
 }
 
-// Fast O(depth) root-leg resolver (avoids scanning 65,000+ nodes per profile/search)
 function findRootLegLetter(tree, rootId, memberId, rootLegMap = null) {
   const rId = Number(rootId);
   const mId = Number(memberId);
@@ -1338,6 +1335,9 @@ function findRootLegLetter(tree, rootId, memberId, rootLegMap = null) {
   return match ? match.letter : (parseLegLetter(topUnderRoot.leg_type) || null);
 }
 
+// Terminated nodes are counted in `totals.terminated` / `leg.terminated`,
+// but skipped from active/inactive `members` lists to save memory & downstream work.
+// If a terminated ID later becomes active (status !== 0), the refreshed graph includes it automatically.
 function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
   const rootKey = String(rootId);
   const rootNode = tree.nodeMap.get(rootKey) || null;
@@ -1361,17 +1361,19 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
       const kind = classifyNode(node);
       leg.members += 1;
       leg[kind] += 1;
-      leg.pv += node.pv;
-      leg.repurchase += node.repurchase_amt;
-
       totals.members += 1;
       totals[kind] += 1;
-      totals.pv += node.pv;
-      totals.repurchase += node.repurchase_amt;
 
-      const member = { ...node, depth, leg_letter: leg.letter, leg_type: `Leg ${leg.letter}`, kind };
-      members.push(member);
-      memberById.set(node.buyer_id, member);
+      if (kind !== 'terminated') {
+        leg.pv += node.pv;
+        leg.repurchase += node.repurchase_amt;
+        totals.pv += node.pv;
+        totals.repurchase += node.repurchase_amt;
+
+        const member = { ...node, depth, leg_letter: leg.letter, leg_type: `Leg ${leg.letter}`, kind };
+        members.push(member);
+        memberById.set(node.buyer_id, member);
+      }
 
       const kids = tree.childrenMap.get(key);
       if (kids) {
@@ -1386,7 +1388,6 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
   return { rootNode, legs, members, memberById, totals };
 }
 
-// Analysis results are immutable per tree object, so they are memoised per tree (GC'd with the tree).
 const analysisCache = new WeakMap();
 function analyzeTreeCached(tree, rootId, opts = {}) {
   const useStored = opts.useStoredLegForHeads !== false;
@@ -1404,7 +1405,7 @@ function analyzeTreeCached(tree, rootId, opts = {}) {
   return result;
 }
 
-// Single-pass O(N) bottom-up subtree aggregation for fast Active Builders computation
+// Single-pass O(N) bottom-up subtree aggregation skipping terminated nodes
 function computeSubtreeStats(tree, rootId) {
   const rootKey = String(rootId);
   const visited = new Set([rootKey]);
@@ -1420,11 +1421,14 @@ function computeSubtreeStats(tree, rootId) {
       if (kids && kids.length > 0) {
         const owned = [];
         for (let i = 0; i < kids.length; i += 1) {
-          const kidId = String(kids[i].buyer_id);
+          const kid = kids[i];
+          const kidId = String(kid.buyer_id);
           if (!visited.has(kidId) && tree.nodeMap.has(kidId)) {
             visited.add(kidId);
-            owned.push(kidId);
-            queue.push(kidId);
+            if (!isTerminatedNode(kid)) {
+              owned.push(kidId);
+              queue.push(kidId);
+            }
           }
         }
         if (owned.length > 0) treeKids.set(id, owned);
@@ -1436,6 +1440,8 @@ function computeSubtreeStats(tree, rootId) {
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const id = order[i];
     const node = tree.nodeMap.get(id);
+    if (isTerminatedNode(node)) continue;
+
     const kind = classifyNode(node);
     let members = 1;
     let active = kind === 'active' ? 1 : 0;
@@ -1482,13 +1488,14 @@ function computeSubtreeStatsCached(tree, rootId) {
   return result;
 }
 
-// Pre-sorted search index (lowercased name/ID + compact name), built once per tree object.
+// Search index indexes ONLY non-terminated nodes so terminated IDs waste zero search RAM/CPU
 const searchIndexCache = new WeakMap();
 function getSearchIndex(tree) {
   let index = searchIndexCache.get(tree);
   if (index) return index;
   index = [];
   for (const node of tree.nodeMap.values()) {
+    if (isTerminatedNode(node)) continue;
     const nameLower = node.name ? String(node.name).toLowerCase() : '';
     index.push({
       node,
@@ -1501,7 +1508,6 @@ function getSearchIndex(tree) {
   return index;
 }
 
-// Builds analysis/search structures right after a tree is (re)built, off the request path.
 function prewarmTree(tree, rootId) {
   const steps = [
     () => getSearchIndex(tree),
@@ -1578,7 +1584,6 @@ async function buildSubtreeOverview({
 
   const { rootNode, legs, members, memberById, totals } = analyzeTreeCached(effectiveTree, focusNum, { useStoredLegForHeads: isRoot });
 
-  // Month window for joinings
   const now = new Date();
   let baseDate = now;
   if (/^\d{6}$/.test(cleanRequestedMonth)) {
@@ -1609,11 +1614,11 @@ async function buildSubtreeOverview({
 
   const selfRepurchaseAmt = isViewingPastMonth
     ? firstPositive(closedSummary?.self_repurchase_amt, rootNode?.repurchase_amt)
-    : (rootNode ? rootNode.repurchase_amt : 0);
+    : (rootNode && !isTerminatedNode(rootNode) ? rootNode.repurchase_amt : 0);
 
   const selfPv = isViewingPastMonth
     ? firstPositive(closedSummary?.self_pv, rootNode?.self_pv)
-    : firstPositive(turnoverCurrent?.self_pv, rootNode?.self_pv);
+    : firstPositive(turnoverCurrent?.self_pv, rootNode && !isTerminatedNode(rootNode) ? rootNode.self_pv : 0);
 
   const activeLive = (!isViewingPastMonth && isRoot && liveSummary?.exists) ? liveSummary : { exists: false };
 
@@ -1634,7 +1639,7 @@ async function buildSubtreeOverview({
         : round2(totals.repurchase + selfRepurchaseAmt));
 
   const rootIsActivePurchaser = Boolean(
-    rootNode && Number(rootNode.status) !== 0 && (rootNode.pv > 0 || rootNode.repurchase_amt > 0 || selfPv > 0)
+    rootNode && !isTerminatedNode(rootNode) && (rootNode.pv > 0 || rootNode.repurchase_amt > 0 || selfPv > 0)
   );
   const treeActivePurchasers = totals.active + (rootIsActivePurchaser ? 1 : 0);
 
@@ -1710,7 +1715,7 @@ async function buildSubtreeOverview({
     };
   });
 
-  // ---- Joinings: only evaluate candidate IDs (join index + recent identities), never all 65k nodes ----
+  // Only non-terminated members are in `memberById` / `members`
   const memberIdentities = new Map(recentJoinMap);
   const candidateIds = new Set();
   if (effectiveTree.joinIndex) {
@@ -1727,7 +1732,9 @@ async function buildSubtreeOverview({
   const discoveredIds = [];
   candidateIds.forEach((id) => {
     const n = memberById.get(id);
-    if (n && Number(n.is_baseline ?? 1) === 0 && n.discovered_at && !memberIdentities.has(id)) discoveredIds.push(id);
+    if (n && !isTerminatedNode(n) && Number(n.is_baseline ?? 1) === 0 && n.discovered_at && !memberIdentities.has(id)) {
+      discoveredIds.push(id);
+    }
   });
   if (discoveredIds.length > 0) {
     const extraDisc = await withTimeout(loadIdentities(discoveredIds), 4000, new Map());
@@ -1737,7 +1744,7 @@ async function buildSubtreeOverview({
   const joinRecords = [];
   candidateIds.forEach((id) => {
     const node = memberById.get(id);
-    if (!node) return;
+    if (!node || isTerminatedNode(node)) return;
     const mId = memberIdentities.get(node.buyer_id) || {};
     const joinInfo = resolveEffectiveJoinDate(mId, node);
     if (!joinInfo) return;
@@ -1857,7 +1864,7 @@ async function buildSubtreeOverview({
       max_pin: identity.max_pin || identity.highest_pin || null,
       highest_pin: officialPin,
       pinLevel: officialPin,
-      kyc_status: identity.kyc_status || rootNode?.kyc_status || (rootNode && rootNode.status === 0 ? 'Terminated' : null),
+      kyc_status: identity.kyc_status || rootNode?.kyc_status || (rootNode && isTerminatedNode(rootNode) ? 'Terminated' : null),
       photo_url: profilePic,
       photoUrl: profilePic,
       mobile: pickMobile(identity),
@@ -1902,12 +1909,18 @@ async function fetchChildrenRows(parentId, requestedMonthKey = '') {
   });
   let nodes = rows.map((r) => normalizeNode(r, 0));
 
-  if (isPastMonth && nodes.length > 0) {
-    const snapMap = await loadSnapshotMapForIds(nodes.map((n) => n.buyer_id), cleanKey);
-    nodes = nodes.map((n) => overlaySnapshot(n, snapMap.get(n.buyer_id) || null));
+  const nonTermIds = nodes.filter((n) => !isTerminatedNode(n)).map((n) => n.buyer_id);
+  if (isPastMonth && nonTermIds.length > 0) {
+    const snapMap = await loadSnapshotMapForIds(nonTermIds, cleanKey);
+    nodes = nodes.map((n) => (isTerminatedNode(n) ? n : overlaySnapshot(n, snapMap.get(n.buyer_id) || null)));
   }
 
-  nodes.sort((a, b) => b.self_pv - a.self_pv || b.total_group_pv - a.total_group_pv || a.buyer_id - b.buyer_id);
+  nodes.sort((a, b) => {
+    const aTerm = isTerminatedNode(a) ? 1 : 0;
+    const bTerm = isTerminatedNode(b) ? 1 : 0;
+    if (aTerm !== bTerm) return aTerm - bTerm;
+    return b.self_pv - a.self_pv || b.total_group_pv - a.total_group_pv || a.buyer_id - b.buyer_id;
+  });
 
   const childCounts = new Map();
   const ids = nodes.map((n) => n.buyer_id);
@@ -1933,31 +1946,32 @@ async function fetchChildrenRows(parentId, requestedMonthKey = '') {
 }
 
 function formatNode(node, identity = {}) {
+  const terminated = isTerminatedNode(node);
   return {
     id: node.buyer_id,
     buyer_id: node.buyer_id,
     parent_id: node.parent_id,
     name: identity.name || node.name,
-    photo_url: pickPhoto(identity),
-    curr_pin: identity.curr_pin || identity.pin || 'ASSOCIATE BUYER',
-    max_pin: identity.max_pin || identity.highest_pin || 'ASSOCIATE BUYER',
-    highest_pin: identity.highest_pin || 'ASSOCIATE BUYER',
-    kyc_status: node.kyc_status || identity.kyc_status || (Number(node.status) === 0 ? 'Terminated' : null),
-    join_date: identity.join_date || node.join_date || null,
-    mobile_no: pickMobile(identity) || null,
-    district: identity.district || null,
-    state: identity.state || null,
+    photo_url: terminated ? null : pickPhoto(identity),
+    curr_pin: terminated ? 'ASSOCIATE BUYER' : (identity.curr_pin || identity.pin || 'ASSOCIATE BUYER'),
+    max_pin: terminated ? 'ASSOCIATE BUYER' : (identity.max_pin || identity.highest_pin || 'ASSOCIATE BUYER'),
+    highest_pin: terminated ? 'ASSOCIATE BUYER' : (identity.highest_pin || 'ASSOCIATE BUYER'),
+    kyc_status: terminated ? 'Terminated' : (node.kyc_status || identity.kyc_status || null),
+    join_date: terminated ? null : (identity.join_date || node.join_date || null),
+    mobile_no: terminated ? null : (pickMobile(identity) || null),
+    district: terminated ? null : (identity.district || null),
+    state: terminated ? null : (identity.state || null),
     leg_type: node.leg_type || null,
-    sponsor_id: firstDefined(identity.sponsor_id, node.sponsor_id, node.parent_id) || null,
-    sponsor_name: firstDefined(identity.sponsor_name, node.sponsor_name) || null,
-    proposer_id: firstDefined(identity.proposer_id, node.proposer_id) || null,
-    proposer_name: firstDefined(identity.proposer_name, node.proposer_name) || null,
+    sponsor_id: terminated ? null : (firstDefined(identity.sponsor_id, node.sponsor_id, node.parent_id) || null),
+    sponsor_name: terminated ? null : (firstDefined(identity.sponsor_name, node.sponsor_name) || null),
+    proposer_id: terminated ? null : (firstDefined(identity.proposer_id, node.proposer_id) || null),
+    proposer_name: terminated ? null : (firstDefined(identity.proposer_name, node.proposer_name) || null),
     status: Number(node.status),
-    statusLabel: Number(node.status) === 1 ? 'ACTIVE' : 'TERMINATED',
-    self_pv: round2(node.self_pv),
-    current_pv: round2(node.self_pv),
-    repurchase_amt: round2(node.repurchase_amt),
-    total_group_pv: round2(node.total_group_pv),
+    statusLabel: terminated ? 'TERMINATED' : 'ACTIVE',
+    self_pv: terminated ? 0 : round2(node.self_pv),
+    current_pv: terminated ? 0 : round2(node.self_pv),
+    repurchase_amt: terminated ? 0 : round2(node.repurchase_amt),
+    total_group_pv: terminated ? 0 : round2(node.total_group_pv),
     children_count: node.children_count,
     direct_referrals: node.children_count,
     has_children: Boolean(node.has_children) || node.children_count > 0,
@@ -1998,7 +2012,7 @@ async function fetchTurnoverRows(buyerId, limit = 12) {
 }
 
 // ---------------------------------------------------------------------------
-// POST /sync (Live Credential Verify + Ready Tree Fast Sync OR 24h Queue)
+// POST /sync
 // ---------------------------------------------------------------------------
 exports.syncLifelines = async (req, res) => {
   try {
@@ -2088,9 +2102,6 @@ exports.syncLifelines = async (req, res) => {
         });
       }
     }
-
-    // NOTE: no pre-emptive cache invalidation here. The background crawl calls invalidateTree()
-    // when it finishes, so a plain login never forces a 65k-row graph reload.
 
     sendSafe(res, 200, {
       success: true,
@@ -2268,7 +2279,6 @@ exports.triggerClosingSnapshotAdmin = async (req, res) => {
       skipLiveRefresh: true,
       reason: 'admin-manual-trigger'
     });
-    // Closed-month data changed: drop every cached overlay/response so the new snapshot shows up.
     invalidateTree();
     return sendSafe(res, 200, { success: true, data: result });
   } catch (err) {
@@ -2376,8 +2386,6 @@ exports.liveCheckLifelines = async (req, res) => {
       }
     }
 
-    // The delta crawl invalidates the tree itself when it completes, so polling here
-    // never forces a graph reload.
     let deltaTriggered = false;
     if (pvChanged || hasGap) {
       deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: liveSelfPv });
@@ -2522,7 +2530,7 @@ exports.getMemberOverview = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /tree-children  |  GET /children/:buyerId  (Supports ?monthKey=YYYYMM)
+// GET /tree-children  |  GET /children/:buyerId
 // ---------------------------------------------------------------------------
 exports.getLifelinesChildren = async (req, res) => {
   try {
@@ -2556,8 +2564,10 @@ exports.getLifelinesChildren = async (req, res) => {
       }
     }
 
-    const identities = await loadIdentities(rows.map((n) => n.buyer_id));
-    const data = rows.map((node) => formatNode(node, identities.get(node.buyer_id)));
+    // Do not load identity profiles for terminated children; keep resources focused on active/inactive
+    const activeOrInactiveIds = rows.filter((n) => !isTerminatedNode(n)).map((n) => n.buyer_id);
+    const identities = await loadIdentities(activeOrInactiveIds);
+    const data = rows.map((node) => formatNode(node, isTerminatedNode(node) ? {} : identities.get(node.buyer_id)));
 
     if (hasSession === null) hasSession = Boolean(await retrieveSessionSafely(rootId));
 
@@ -2635,9 +2645,7 @@ const getNewJoinings = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /active-builders/:buyerId  (Fast O(N) + Root-Leg Grouped + Past Month History)
-// Strict Network Builder: Active (non-terminated), >= 2 legs, AND >= 2 legs with business (PV > 0)
-// Identities are loaded ONLY for the builders / leg heads that are actually returned.
+// GET /active-builders/:buyerId  (Non-terminated builders only)
 // ---------------------------------------------------------------------------
 async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
   const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
@@ -2647,10 +2655,10 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
   const rawBuilders = [];
   for (let i = 0; i < members.length; i += 1) {
     const node = members[i];
-    if (Number(node.status) === 0) continue;
+    if (isTerminatedNode(node)) continue;
     if (legFilter && node.leg_letter !== legFilter) continue;
 
-    const directKids = tree.childrenMap.get(String(node.buyer_id)) || [];
+    const directKids = (tree.childrenMap.get(String(node.buyer_id)) || []).filter((k) => !isTerminatedNode(k));
     if (directKids.length < 2) continue;
 
     const orderedLegs = assignLegLetters(directKids, { useStoredLeg: false });
@@ -2694,7 +2702,6 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     });
   }
 
-  // Sort BEFORE loading identities so we only ever load what is returned.
   rawBuilders.sort((a, b) =>
     b.totalPv - a.totalPv ||
     b.activeLegsCount - a.activeLegsCount ||
@@ -2821,23 +2828,21 @@ exports.getActiveBuilders = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /active-purchasers/:buyerId  (Total + Leg-wise Count & Full Buyers List)
-// Identities are loaded ONLY for the purchasers that are actually returned.
+// GET /active-purchasers/:buyerId  (Active purchasers only)
 // ---------------------------------------------------------------------------
 async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
   const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
   const { rootNode, legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
 
-  const rootSelfActive = Boolean(rootNode && classifyNode(rootNode) === 'active');
+  const rootSelfActive = Boolean(rootNode && !isTerminatedNode(rootNode) && classifyNode(rootNode) === 'active');
 
   const sortPurchasers = (a, b) =>
     b.self_pv - a.self_pv ||
     b.repurchase_amt - a.repurchase_amt ||
     a.buyer_id - b.buyer_id;
 
-  const allSorted = members.filter((m) => m.kind === 'active').sort(sortPurchasers);
+  const allSorted = members.filter((m) => !isTerminatedNode(m) && m.kind === 'active').sort(sortPurchasers);
 
-  // Walking the globally sorted list keeps every per-leg list sorted for free.
   const nodesByLeg = {};
   rootDirectLegs.forEach((rl) => { nodesByLeg[rl.letter] = []; });
   for (const node of allSorted) {
@@ -2965,7 +2970,7 @@ exports.getActivePurchasers = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /assistant-query
+// GET /assistant-query  (Excludes terminated nodes unless explicitly asked)
 // ---------------------------------------------------------------------------
 exports.getAssistantQuery = async (req, res) => {
   try {
@@ -2975,7 +2980,7 @@ exports.getAssistantQuery = async (req, res) => {
 
     const queryString = String(req.query.query || req.query.q || 'all').trim();
     const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 150), 1), 500);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
     const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
     const parsed = parseQuery(queryString) || {};
 
@@ -3012,11 +3017,12 @@ exports.getAssistantQuery = async (req, res) => {
       return sendSafe(res, 200, { success: true, months: monthLabels, monthKeys, count: 0, data: [] });
     }
 
-    const wantsTerminated = queryString.toLowerCase().includes('terminated');
+    const wantsTerminated = /\bterminated\b/i.test(queryString);
     const preFiltered = [];
     for (const node of members) {
+      if (isTerminatedNode(node) && !wantsTerminated) continue;
       if (legFilter && node.leg_letter !== legFilter) continue;
-      if (wantsTerminated && node.status !== 0) continue;
+      if (wantsTerminated && !isTerminatedNode(node)) continue;
       if (isSelectedCurrentMonth) {
         if (parsed.minPv !== null && parsed.minPv !== undefined && node.pv < parsed.minPv) continue;
         if (parsed.maxPv !== null && parsed.maxPv !== undefined && node.pv > parsed.maxPv) continue;
@@ -3027,15 +3033,15 @@ exports.getAssistantQuery = async (req, res) => {
 
     preFiltered.sort((a, b) => b.pv - a.pv || b.repurchase_amt - a.repurchase_amt || a.buyer_id - b.buyer_id);
 
-    const candidateCap = parsed.pureConsumers || !isSelectedCurrentMonth
-      ? Math.min(preFiltered.length, limit * 6)
-      : Math.min(preFiltered.length, Math.max(limit * 2, 300));
+    const candidateCap = parsed.pureConsumers || !isSelectedCurrentMonth || wantsTerminated
+      ? Math.min(preFiltered.length, limit)
+      : Math.min(preFiltered.length, limit);
     const candidates = preFiltered.slice(0, candidateCap);
     const candidateIds = candidates.map((n) => n.buyer_id);
     const snapshotMap = new Map();
 
     const loadSnapshots = async () => {
-      if (!MemberMonthlySnapshot) return;
+      if (!MemberMonthlySnapshot || candidateIds.length === 0) return;
       const parts = chunk(candidateIds, 1000);
       for (let i = 0; i < parts.length; i += 4) {
         const results = await Promise.all(
@@ -3102,7 +3108,7 @@ exports.getAssistantQuery = async (req, res) => {
         mobile_no: pickMobile(identity) || null,
         district: identity.district || null,
         state: identity.state || null,
-        display_wall: identity.highest_pin || (node.status === 0 ? 'TERMINATED' : 'ASSOCIATE BUYER'),
+        display_wall: identity.highest_pin || 'ASSOCIATE BUYER',
         leg_letter: node.leg_letter,
         leg_type: node.leg_type,
         current_month_pv: selectedMonthPv,
@@ -3125,7 +3131,7 @@ exports.getAssistantQuery = async (req, res) => {
       rootBuyerId: rootId,
       months: monthLabels,
       monthKeys,
-      count: parsed.pureConsumers || !isSelectedCurrentMonth ? rows.length : preFiltered.length,
+      count: parsed.pureConsumers || !isSelectedCurrentMonth || wantsTerminated ? rows.length : preFiltered.length,
       data: rows.slice(0, limit)
     });
   } catch (error) {
@@ -3135,8 +3141,7 @@ exports.getAssistantQuery = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /member/:buyerId  (Instant Profile — O(depth) leg resolution, no full-tree scan,
-// portal enrichment strictly in the background AFTER the response is sent)
+// GET /member/:buyerId
 // ---------------------------------------------------------------------------
 exports.getMemberFullProfile = async (req, res) => {
   try {
@@ -3156,8 +3161,6 @@ exports.getMemberFullProfile = async (req, res) => {
     const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
     const activeMonthKey = isPastMonth ? cleanKey : currentKey;
 
-    // Structure is month-independent: always use the cached base tree. Past-month PV values
-    // are overlaid for only the handful of nodes this profile needs.
     const tree = await loadTree(rootId);
     const targetNodeBase = tree.nodeMap.get(String(memberId)) || null;
     const isRootMember = Number(memberId) === Number(rootId);
@@ -3168,10 +3171,10 @@ exports.getMemberFullProfile = async (req, res) => {
     const monthStart = new Date(baseYear, baseMonthIdx, 1);
     const nextMonthStart = new Date(baseYear, baseMonthIdx + 1, 1);
 
-    const directKidsOfTarget = tree.childrenMap.get(String(memberId)) || [];
+    const directKidsOfTarget = (tree.childrenMap.get(String(memberId)) || []).filter((k) => !isTerminatedNode(k));
     const orderedLocalLegs = assignLegLetters(directKidsOfTarget, { useStoredLeg: isRootMember });
 
-    const legBuckets = new Map(); // head buyer_id -> bucket
+    const legBuckets = new Map();
     orderedLocalLegs.forEach(({ head: kid, letter: code }) => {
       legBuckets.set(kid.buyer_id, {
         legCode: code,
@@ -3183,7 +3186,6 @@ exports.getMemberFullProfile = async (req, res) => {
       });
     });
 
-    // Load target + parent + direct leg heads + recent-month joiners only.
     const coreIds = new Set([memberId]);
     if (targetNodeBase?.parent_id) coreIds.add(targetNodeBase.parent_id);
     directKidsOfTarget.forEach((k) => coreIds.add(k.buyer_id));
@@ -3200,8 +3202,6 @@ exports.getMemberFullProfile = async (req, res) => {
 
     const identity = identityMap.get(memberId) || {};
 
-    // Candidate joiners for this month (join index + identities) – resolved to their
-    // owning leg by walking ancestors: O(candidates × depth), never O(65k).
     const candidateIds = new Set(tree.joinIndex?.get(monthKeyOf(monthStart)) || []);
     recentJoinMap.forEach((_, id) => candidateIds.add(id));
 
@@ -3223,7 +3223,7 @@ exports.getMemberFullProfile = async (req, res) => {
         const ownerHead = resolveOwnerHead(descIdNum);
         if (ownerHead === null || !legBuckets.has(ownerHead)) continue;
         const descNode = tree.nodeMap.get(String(descIdNum));
-        if (!descNode) continue;
+        if (!descNode || isTerminatedNode(descNode)) continue;
         ownedDescendants.push({ descIdNum, ownerHead, descNode });
       }
     }
@@ -3239,6 +3239,7 @@ exports.getMemberFullProfile = async (req, res) => {
       return sendSafe(res, 404, { success: false, message: 'Member profile not found.' });
     }
 
+    const terminated = isTerminatedNode(nodeBase);
     const sponsorId = firstDefined(identity.sponsor_id, nodeBase?.sponsor_id, nodeBase?.parent_id) || null;
     const proposerId = firstDefined(identity.proposer_id, nodeBase?.proposer_id) || null;
 
@@ -3256,17 +3257,17 @@ exports.getMemberFullProfile = async (req, res) => {
       if (!identityMap.has(numId) && !tree.nodeMap.get(String(refId))?.name) extraLookupIds.push(numId);
     }
 
-    const snapshotIds = isPastMonth ? [memberId, ...ownedDescendants.map((d) => d.descIdNum)] : [];
+    const snapshotIds = isPastMonth && !terminated ? [memberId, ...ownedDescendants.map((d) => d.descIdNum)] : [];
 
     const [discMap, extraMap, snapMap] = await Promise.all([
       discoveredDescIds.length > 0 ? withTimeout(loadIdentities(discoveredDescIds), 2500, new Map()) : Promise.resolve(new Map()),
       extraLookupIds.length > 0 ? withTimeout(loadIdentities(extraLookupIds), 2000, new Map()) : Promise.resolve(new Map()),
-      isPastMonth ? withTimeout(loadSnapshotMapForIds(snapshotIds, activeMonthKey), 2500, new Map()) : Promise.resolve(new Map())
+      snapshotIds.length > 0 ? withTimeout(loadSnapshotMapForIds(snapshotIds, activeMonthKey), 2500, new Map()) : Promise.resolve(new Map())
     ]);
     discMap.forEach((v, k) => identityMap.set(k, v));
     extraMap.forEach((v, k) => identityMap.set(k, v));
 
-    const effective = (n) => (n && isPastMonth ? overlaySnapshot(n, snapMap.get(n.buyer_id) || null) : n);
+    const effective = (n) => (n && isPastMonth && !isTerminatedNode(n) ? overlaySnapshot(n, snapMap.get(n.buyer_id) || null) : n);
     const node = effective(nodeBase);
 
     const resolvePersonName = (id, explicitName) => {
@@ -3333,7 +3334,6 @@ exports.getMemberFullProfile = async (req, res) => {
     const legBCount = legsSummary.B?.new_joinings_count || 0;
 
     const name = identity.name || node?.name || `Associate #${memberId}`;
-    const terminated = node && node.status === 0;
     const actualDirectCount = Math.max(directKidsOfTarget.length, node ? node.children_count : 0);
 
     const sent = sendSafe(res, 200, {
@@ -3343,7 +3343,7 @@ exports.getMemberFullProfile = async (req, res) => {
         name,
         applicant_name: name,
         join_date: identity.join_date || node?.join_date || null,
-        kyc_status: node?.kyc_status || identity.kyc_status || (terminated ? 'Terminated' : null),
+        kyc_status: terminated ? 'Terminated' : (node?.kyc_status || identity.kyc_status || null),
         curr_pin: identity.curr_pin || null,
         max_pin: identity.max_pin || null,
         highest_pin: identity.highest_pin || identity.max_pin || 'ASSOCIATE BUYER',
@@ -3363,10 +3363,10 @@ exports.getMemberFullProfile = async (req, res) => {
         pincode: identity.pincode || null,
         mobile: pickMobile(identity),
         mobile_no: pickMobile(identity),
-        self_pv: node ? round2(node.self_pv) : 0,
-        current_pv: node ? round2(node.self_pv) : 0,
-        repurchase_amt: node ? round2(node.repurchase_amt) : 0,
-        total_group_pv: node ? round2(node.total_group_pv) : 0,
+        self_pv: terminated ? 0 : (node ? round2(node.self_pv) : 0),
+        current_pv: terminated ? 0 : (node ? round2(node.self_pv) : 0),
+        repurchase_amt: terminated ? 0 : (node ? round2(node.repurchase_amt) : 0),
+        total_group_pv: terminated ? 0 : (node ? round2(node.total_group_pv) : 0),
         children_count: actualDirectCount,
         direct_referrals: actualDirectCount,
         status: node ? node.status : 1,
@@ -3384,8 +3384,7 @@ exports.getMemberFullProfile = async (req, res) => {
       }
     });
 
-    // Portal enrichment runs strictly AFTER the response has been written.
-    if (!isPastMonth) scheduleMemberEnrichment(rootId, memberId, identity);
+    if (!isPastMonth && !terminated) scheduleMemberEnrichment(rootId, memberId, identity);
 
     return sent;
   } catch (error) {
@@ -3395,8 +3394,7 @@ exports.getMemberFullProfile = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /search  (Pure in-memory ranked search — zero full-table scans, zero 504s)
-// Rank: exact ID -> prefix ID -> exact name -> prefix name -> token match -> compact match
+// GET /search  (Searches non-terminated nodes only)
 // ---------------------------------------------------------------------------
 async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
   const tree = await loadTree(rootId);
@@ -3437,7 +3435,6 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
     if (rank !== -1) scored.push({ node: e.node, rank });
   }
 
-  // Lightweight indexed fallback: ONLY full-ish mobile numbers, ONLY when nothing matched.
   if (scored.length === 0 && digitsOnly.length >= 6 && RcmIdentity && RcmIdentity.rawAttributes) {
     const mobileAttr = RcmIdentity.rawAttributes.mobile_no
       ? 'mobile_no'
@@ -3459,7 +3456,7 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
         const id = Number(r.buyer_id);
         if (seenIds.has(id)) continue;
         const node = tree.nodeMap.get(String(id));
-        if (node) {
+        if (node && !isTerminatedNode(node)) {
           seenIds.add(id);
           scored.push({ node, rank: 4 });
         }
@@ -3480,7 +3477,6 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
   const { currentKey } = getCurrentAndClosedMonthKeys();
   const isPastMonth = Boolean(requestedMonthKey && requestedMonthKey !== currentKey);
 
-  // Identities ONLY for the final top matches (<= 30 rows); past-month PVs overlaid for them only.
   const [matchedIdentities, snapMap] = await Promise.all([
     withTimeout(loadIdentities(matchedIds), 2500, new Map()),
     isPastMonth ? withTimeout(loadSnapshotMapForIds(matchedIds, requestedMonthKey), 2500, new Map()) : Promise.resolve(new Map())
@@ -3514,7 +3510,7 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
       leg_type: legLetter && legLetter !== 'ROOT' ? `Leg ${legLetter}` : (node.leg_type || null),
       level: node.level ?? node.depth,
       status: node.status,
-      statusLabel: node.status === 1 ? 'ACTIVE' : 'TERMINATED',
+      statusLabel: 'ACTIVE',
       self_pv: round2(node.self_pv),
       current_pv: round2(node.self_pv),
       repurchase_amt: round2(node.repurchase_amt),
@@ -3594,12 +3590,12 @@ exports.getMemberPath = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /territory/:buyerId  (heavy aggregate: cached + single-flight)
+// GET /territory/:buyerId
 // ---------------------------------------------------------------------------
 async function computeTerritorySummary(rootId) {
   const tree = await loadTree(rootId);
   const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
-  const ids = [rootId, ...members.map((m) => m.buyer_id)];
+  const ids = [rootId, ...members.filter((m) => !isTerminatedNode(m)).map((m) => m.buyer_id)];
   const identityMap = await loadIdentities(ids);
   const pvMap = new Map(members.map((m) => [m.buyer_id, m.pv]));
   const identity = identityMap.get(rootId) || {};
@@ -3669,13 +3665,13 @@ exports.getTerritorySummary = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /followup/:buyerId  (cached + single-flight)
+// GET /followup/:buyerId  (Inactive 0-PV non-terminated members only)
 // ---------------------------------------------------------------------------
 async function computeFollowupList(rootId) {
   const tree = await loadTree(rootId);
   const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
   const inactive = members
-    .filter((m) => m.kind === 'inactive')
+    .filter((m) => !isTerminatedNode(m) && m.kind === 'inactive')
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
   const identityMap = await loadIdentities(inactive.map((m) => m.buyer_id));
