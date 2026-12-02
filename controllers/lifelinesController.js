@@ -27,6 +27,10 @@ const { runMonthEndClosingJob, syncSingleRootSnapshot } = require('../services/c
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
 
+if (!process.env.LIFELINE_CRED_KEY && !process.env.CREDENTIAL_ENCRYPTION_KEY && !process.env.JWT_SECRET) {
+  console.warn('[LIFELINES SECURITY NOTICE]: No credential encryption key configured; set LIFELINE_CRED_KEY in the environment.');
+}
+
 // ---------------------------------------------------------------------------
 // AES-256-GCM Credential Encryption + Mailer Helper (Self-contained & safe)
 // ---------------------------------------------------------------------------
@@ -103,14 +107,22 @@ async function persistSessionSafely(buyerId, session) {
 }
 
 async function retrieveSessionSafely(buyerId) {
-  if (typeof getSession === 'function') return await getSession(buyerId);
-  if (typeof rcmGroupScraper.getSession === 'function') return await rcmGroupScraper.getSession(buyerId);
+  try {
+    if (typeof getSession === 'function') return await getSession(buyerId);
+    if (typeof rcmGroupScraper.getSession === 'function') return await rcmGroupScraper.getSession(buyerId);
+  } catch (err) {
+    console.warn('[SESSION READ NOTICE]:', err.message);
+  }
   return null;
 }
 
 function removeSessionSafely(buyerId) {
-  if (typeof clearSession === 'function') return clearSession(buyerId);
-  if (typeof rcmGroupScraper.clearSession === 'function') return rcmGroupScraper.clearSession(buyerId);
+  try {
+    if (typeof clearSession === 'function') return clearSession(buyerId);
+    if (typeof rcmGroupScraper.clearSession === 'function') return rcmGroupScraper.clearSession(buyerId);
+  } catch (err) {
+    console.warn('[SESSION CLEAR NOTICE]:', err.message);
+  }
   return null;
 }
 
@@ -179,12 +191,14 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
       }
     } catch (err) {
       console.error('[BACKGROUND CRAWL ERROR]:', err.message);
-      emitProgress('LIFELINES_SYNC_PROGRESS', {
-        buyerId,
-        status: 'error',
-        isComplete: true,
-        message: 'Tree sync failed.'
-      });
+      try {
+        emitProgress('LIFELINES_SYNC_PROGRESS', {
+          buyerId,
+          status: 'error',
+          isComplete: true,
+          message: 'Tree sync failed.'
+        });
+      } catch { /* ignore socket errors */ }
     } finally {
       activeBackgroundCrawls.delete(crawlKey);
       invalidateTree(buyerId);
@@ -226,7 +240,9 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
 }
 
 function getCrawlStatusSafe(rootId) {
-  if (typeof rcmGroupScraper.getCrawlStatus === 'function') return rcmGroupScraper.getCrawlStatus(rootId);
+  try {
+    if (typeof rcmGroupScraper.getCrawlStatus === 'function') return rcmGroupScraper.getCrawlStatus(rootId);
+  } catch { /* ignore */ }
   return { running: false, count: 0 };
 }
 
@@ -277,6 +293,17 @@ function chunk(arr, size) {
   const out = [];
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
   return out;
+}
+
+// Resolves with `fallback` if the promise rejects or takes longer than `ms`.
+function withTimeout(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
 }
 
 const legLabel = (i) => (i < 26 ? String.fromCharCode(65 + i) : `L${i + 1}`);
@@ -363,7 +390,75 @@ const select = (sql, replacements = {}) =>
   sequelize.query(sql, { replacements, type: sequelize.QueryTypes.SELECT });
 
 // ---------------------------------------------------------------------------
-// Identity loader & on-demand live portal enrichment
+// Cache configuration
+// ---------------------------------------------------------------------------
+const GRAPH_TTL_MS = 5 * 60 * 1000;          // global 65k-row graph: stale after 5 min (served stale + refreshed in background)
+const GRAPH_MIN_RELOAD_MS = 5 * 1000;        // never reload the graph more often than this
+const GRAPH_FAIL_BACKOFF_MS = 15 * 1000;     // back-off after a failed background refresh
+const TREE_TTL_MS = 3 * 60 * 1000;           // per-root subtree slice
+const PAST_TREE_TTL_MS = 3 * 60 * 1000;      // closed-month overlay trees
+const EMPTY_TREE_RECHECK_MS = 10 * 1000;     // how often an empty (not yet built) root is re-checked
+const FRESH_MISS_COOLDOWN_MS = 15 * 1000;    // forced reload on "member not in cached tree" (per root)
+const MAX_CACHED_TREES = Math.min(Math.max(Math.floor(safeNumber(process.env.LIFELINES_MAX_CACHED_TREES, 5)), 2), 20);
+const MAX_CACHED_PAST_TREES = 4;
+
+const RESPONSE_CACHE_MAX = 300;
+const SEARCH_CACHE_TTL_MS = 15 * 1000;
+const LIST_CACHE_TTL_MS = 30 * 1000;
+const HEAVY_CACHE_TTL_MS = 3 * 60 * 1000;
+const RECENT_JOIN_TTL_MS = 60 * 1000;
+
+const IDENTITY_CACHE_TTL_MS = 2 * 60 * 1000;
+const IDENTITY_CACHE_MAX = 10000;
+const IDENTITY_BULK_THRESHOLD = 2000; // bulk loads bypass the identity cache so it is never thrashed
+
+// ---------------------------------------------------------------------------
+// Bounded response cache with single-flight de-duplication
+// ---------------------------------------------------------------------------
+const responseCache = new Map();
+const responseInflight = new Map();
+let graphInvalidationSeq = 0;
+
+async function cachedCompute(key, ttlMs, compute) {
+  const hit = responseCache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+
+  const inflight = responseInflight.get(key);
+  if (inflight) return inflight;
+
+  const seqAtStart = graphInvalidationSeq;
+  const p = Promise.resolve()
+    .then(compute)
+    .then((value) => {
+      if (seqAtStart === graphInvalidationSeq) {
+        responseCache.delete(key);
+        responseCache.set(key, { at: Date.now(), value });
+        while (responseCache.size > RESPONSE_CACHE_MAX) {
+          responseCache.delete(responseCache.keys().next().value);
+        }
+      }
+      return value;
+    })
+    .finally(() => {
+      if (responseInflight.get(key) === p) responseInflight.delete(key);
+    });
+  responseInflight.set(key, p);
+  return p;
+}
+
+function invalidateResponseCache(rootId) {
+  if (rootId === undefined || rootId === null) {
+    responseCache.clear();
+    return;
+  }
+  const prefix = `${rootId}|`;
+  for (const k of responseCache.keys()) {
+    if (k.startsWith(prefix)) responseCache.delete(k);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity loader (bounded TTL cache for small lookups)
 // ---------------------------------------------------------------------------
 const IDENTITY_WANTED = [
   'buyer_id', 'name', 'custom_photo_url', 'profile_photo_url', 'photo_url',
@@ -372,42 +467,85 @@ const IDENTITY_WANTED = [
   'post_village', 'pincode', 'address', 'sponsor_id', 'sponsor_name', 'proposer_id', 'proposer_name'
 ];
 
+const identityCache = new Map();
+
+function cacheIdentityRow(row) {
+  const id = Number(row.buyer_id);
+  identityCache.delete(id);
+  identityCache.set(id, { at: Date.now(), row });
+  while (identityCache.size > IDENTITY_CACHE_MAX) {
+    identityCache.delete(identityCache.keys().next().value);
+  }
+}
+
+function dropIdentityCache(id) {
+  identityCache.delete(Number(id));
+}
+
 async function loadIdentities(ids) {
   const map = new Map();
   if (!ids || ids.length === 0 || !RcmIdentity || !RcmIdentity.rawAttributes) return map;
   const cleanIds = [...new Set(ids.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))];
   if (cleanIds.length === 0) return map;
 
+  const useCache = cleanIds.length <= IDENTITY_BULK_THRESHOLD;
+  let missing = cleanIds;
+  if (useCache) {
+    missing = [];
+    const now = Date.now();
+    for (const id of cleanIds) {
+      const hit = identityCache.get(id);
+      if (hit && now - hit.at < IDENTITY_CACHE_TTL_MS) map.set(id, hit.row);
+      else missing.push(id);
+    }
+    if (missing.length === 0) return map;
+  }
+
   const attributes = IDENTITY_WANTED.filter((a) => RcmIdentity.rawAttributes[a]);
-  const parts = chunk(cleanIds, 2000);
+  const parts = chunk(missing, 2000);
   for (let i = 0; i < parts.length; i += 4) {
     const batch = parts.slice(i, i + 4);
     const results = await Promise.all(
       batch.map((part) => RcmIdentity.findAll({ where: { buyer_id: part }, attributes, raw: true }).catch(() => []))
     );
     for (const rows of results) {
-      rows.forEach((r) => map.set(Number(r.buyer_id), r));
+      rows.forEach((r) => {
+        map.set(Number(r.buyer_id), r);
+        if (useCache) cacheIdentityRow(r);
+      });
     }
   }
   return map;
 }
 
-async function loadRecentJoiningIdentities(cutoffDate) {
-  const map = new Map();
-  if (!RcmIdentity || !RcmIdentity.rawAttributes || !RcmIdentity.rawAttributes.join_date) return map;
-  const wanted = [
-    'buyer_id', 'name', 'join_date',
-    'sponsor_id', 'sponsor_name', 'proposer_id', 'proposer_name',
-    'mobile_no', 'mobile'
-  ];
-  const attributes = wanted.filter((a) => RcmIdentity.rawAttributes[a]);
-  const rows = await RcmIdentity.findAll({
-    where: { join_date: { [Op.gte]: cutoffDate } },
-    attributes,
-    raw: true
-  }).catch(() => []);
-  rows.forEach((r) => map.set(Number(r.buyer_id), r));
-  return map;
+// Identities that joined in [cutoffDate, endDate). Shared + cached (callers must copy before mutating).
+async function loadRecentJoiningIdentities(cutoffDate, endDate = null) {
+  if (!RcmIdentity || !RcmIdentity.rawAttributes || !RcmIdentity.rawAttributes.join_date) return new Map();
+  const key = `global|recentJoins|${formatDateOnly(cutoffDate)}|${endDate ? formatDateOnly(endDate) : ''}`;
+  try {
+    return await cachedCompute(key, RECENT_JOIN_TTL_MS, async () => {
+      const wanted = [
+        'buyer_id', 'name', 'join_date',
+        'sponsor_id', 'sponsor_name', 'proposer_id', 'proposer_name',
+        'mobile_no', 'mobile'
+      ];
+      const attributes = wanted.filter((a) => RcmIdentity.rawAttributes[a]);
+      const range = { [Op.gte]: cutoffDate };
+      if (endDate) range[Op.lt] = endDate;
+      const rows = await RcmIdentity.findAll({
+        where: { join_date: range },
+        attributes,
+        limit: 60000,
+        raw: true
+      });
+      const map = new Map();
+      rows.forEach((r) => map.set(Number(r.buyer_id), r));
+      return map;
+    });
+  } catch (err) {
+    console.warn('[RECENT JOINS NOTICE]:', err.message);
+    return new Map();
+  }
 }
 
 const pickPhoto = (identity = {}) =>
@@ -427,6 +565,9 @@ function pickFieldFromSources(sources, keys) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Live portal enrichment (ALWAYS run in the background, never in the request path)
+// ---------------------------------------------------------------------------
 const memberEnrichCooldown = new Map();
 const ENRICH_COOLDOWN_MS = 10 * 60 * 1000;
 
@@ -526,6 +667,7 @@ async function enrichMemberIdentityFromPortal(rootId, memberId, existing = {}) {
 
       if (Object.keys(upsertPayload).length > 1) {
         await RcmIdentity.upsert(upsertPayload).catch((err) => console.warn('[ENRICH UPSERT WARN]:', err.message));
+        dropIdentityCache(memberId);
       }
     }
 
@@ -535,8 +677,16 @@ async function enrichMemberIdentityFromPortal(rootId, memberId, existing = {}) {
   }
 }
 
+function scheduleMemberEnrichment(rootId, memberId, identity) {
+  setImmediate(() => {
+    Promise.resolve()
+      .then(() => enrichMemberIdentityFromPortal(rootId, memberId, identity))
+      .catch(() => {});
+  });
+}
+
 // ---------------------------------------------------------------------------
-// TREE ENGINE: Memory-Safe In-Memory Graph + Historical Month Overlay
+// TREE ENGINE: Stale-While-Revalidate Graph + Single-Flight + Historical Overlay
 // ---------------------------------------------------------------------------
 const NODE_COLUMN_CANDIDATES = [
   'buyer_id', 'parent_id', 'name', 'status', 'kyc_status', 'leg_type', 'level',
@@ -550,12 +700,6 @@ const SNAPSHOT_COLUMN_CANDIDATES = [
   'total_group_pv', 'group_pv', 'total_pv',
   'status', 'root_buyer_id'
 ];
-
-const GRAPH_TTL_MS = 45 * 1000;
-const GRAPH_MIN_RELOAD_MS = 5 * 1000;
-const TREE_TTL_MS = 20 * 1000;
-const PAST_TREE_TTL_MS = 60 * 1000;
-const MAX_CACHED_TREES = 5;
 
 let nodeDescPromise = null;
 function getNodeDesc() {
@@ -579,7 +723,11 @@ let snapDescPromise = null;
 function getSnapshotDesc() {
   if (!snapDescPromise) {
     snapDescPromise = sequelize.getQueryInterface().describeTable('rcm_member_monthly_snapshots')
-      .catch(() => ({}));
+      .catch((err) => {
+        snapDescPromise = null; // do not cache failures
+        console.warn('[SNAPSHOT DESC NOTICE]:', err.message);
+        return {};
+      });
   }
   return snapDescPromise;
 }
@@ -620,50 +768,120 @@ function normalizeNode(row, depth) {
   };
 }
 
-let globalGraphEntry = null;
+// --- Global graph: ONE shared 65k+ row load, single-flight, stale-while-revalidate ---
+let globalGraph = null;            // { value, at, seq }
+let globalGraphInflight = null;    // single-flight promise
+let graphRefreshTimer = null;
+let lastGraphRefreshFailure = 0;
 
-function loadGlobalGraph({ fresh = false } = {}) {
-  const now = Date.now();
-  const age = globalGraphEntry ? now - globalGraphEntry.at : Infinity;
-  if (globalGraphEntry && (fresh ? age < GRAPH_MIN_RELOAD_MS : age < GRAPH_TTL_MS)) {
-    return globalGraphEntry.promise;
-  }
+async function buildGlobalGraph() {
+  const cols = columnSql(await getNodeColumns());
+  const rows = await select(`SELECT ${cols} FROM rcm_downline_nodes`);
+  const nodeMap = new Map();
+  const childrenMap = new Map();
+  // monthKey -> [buyer_id] of nodes whose (node join_date | discovered_at) falls in that month.
+  const joinIndex = new Map();
 
-  const promise = (async () => {
-    const cols = columnSql(await getNodeColumns());
-    const rows = await select(`SELECT ${cols} FROM rcm_downline_nodes`);
-    const nodeMap = new Map();
-    const childrenMap = new Map();
+  for (const row of rows) {
+    const key = String(row.buyer_id);
+    const node = normalizeNode(row, 0);
+    nodeMap.set(key, node);
 
-    for (const row of rows) {
-      const key = String(row.buyer_id);
-      const node = normalizeNode(row, 0);
-      nodeMap.set(key, node);
-      if (node.parent_id !== null && node.parent_id !== node.buyer_id) {
-        const parentKey = String(node.parent_id);
-        let list = childrenMap.get(parentKey);
-        if (!list) {
-          list = [];
-          childrenMap.set(parentKey, list);
-        }
-        list.push(node);
+    if (node.parent_id !== null && node.parent_id !== node.buyer_id) {
+      const parentKey = String(node.parent_id);
+      let list = childrenMap.get(parentKey);
+      if (!list) {
+        list = [];
+        childrenMap.set(parentKey, list);
       }
+      list.push(node);
     }
 
-    return { nodeMap, childrenMap, builtAt: Date.now() };
-  })().catch((err) => {
-    if (globalGraphEntry && globalGraphEntry.promise === promise) globalGraphEntry = null;
-    throw err;
-  });
+    let joined = node.join_date ? parseDateLoose(node.join_date) : null;
+    if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
+    if (joined) {
+      const mk = monthKeyOf(joined);
+      let bucket = joinIndex.get(mk);
+      if (!bucket) {
+        bucket = [];
+        joinIndex.set(mk, bucket);
+      }
+      bucket.push(node.buyer_id);
+    }
+  }
 
-  globalGraphEntry = { at: now, promise };
-  return promise;
+  return { nodeMap, childrenMap, joinIndex, builtAt: Date.now() };
+}
+
+function refreshGlobalGraph() {
+  if (globalGraphInflight) return globalGraphInflight;
+  const seqAtStart = graphInvalidationSeq;
+  const p = buildGlobalGraph()
+    .then((value) => {
+      globalGraph = { value, at: Date.now(), seq: seqAtStart };
+      return value;
+    })
+    .finally(() => {
+      if (globalGraphInflight === p) globalGraphInflight = null;
+    });
+  globalGraphInflight = p;
+  return p;
+}
+
+function isGraphStale(entry) {
+  return entry.seq !== graphInvalidationSeq || Date.now() - entry.at >= GRAPH_TTL_MS;
+}
+
+function triggerBackgroundRefresh() {
+  if (globalGraphInflight || graphRefreshTimer) return;
+  const now = Date.now();
+  const sinceBuild = globalGraph ? now - globalGraph.at : Infinity;
+  const sinceFail = now - lastGraphRefreshFailure;
+  const wait = Math.max(0, GRAPH_MIN_RELOAD_MS - sinceBuild, GRAPH_FAIL_BACKOFF_MS - sinceFail);
+
+  const run = () => {
+    graphRefreshTimer = null;
+    refreshGlobalGraph().catch((err) => {
+      lastGraphRefreshFailure = Date.now();
+      console.warn('[GRAPH REFRESH NOTICE]:', err.message);
+    });
+  };
+
+  if (wait <= 0) {
+    run();
+  } else {
+    graphRefreshTimer = setTimeout(run, wait);
+    if (typeof graphRefreshTimer.unref === 'function') graphRefreshTimer.unref();
+  }
+}
+
+function loadGlobalGraph({ fresh = false } = {}) {
+  if (!globalGraph) return refreshGlobalGraph();
+
+  const age = Date.now() - globalGraph.at;
+  if (fresh && age >= GRAPH_MIN_RELOAD_MS) {
+    const staleValue = globalGraph.value;
+    return refreshGlobalGraph().catch((err) => {
+      lastGraphRefreshFailure = Date.now();
+      console.warn('[GRAPH FORCED REFRESH NOTICE]:', err.message);
+      return staleValue;
+    });
+  }
+
+  if (isGraphStale(globalGraph)) triggerBackgroundRefresh();
+  return Promise.resolve(globalGraph.value);
 }
 
 function sliceSubtreeFromGraph(graph, rootId) {
   const rootKey = String(rootId);
   if (!graph.nodeMap.has(rootKey)) {
-    return { nodeMap: new Map(), childrenMap: new Map(), builtAt: graph.builtAt, truncated: false };
+    return {
+      nodeMap: new Map(),
+      childrenMap: new Map(),
+      joinIndex: graph.joinIndex,
+      builtAt: graph.builtAt,
+      truncated: false
+    };
   }
 
   const subtreeNodeMap = new Map();
@@ -690,49 +908,131 @@ function sliceSubtreeFromGraph(graph, rootId) {
     }
   }
 
-  return { nodeMap: subtreeNodeMap, childrenMap: subtreeChildrenMap, builtAt: graph.builtAt, truncated: false };
+  return {
+    nodeMap: subtreeNodeMap,
+    childrenMap: subtreeChildrenMap,
+    joinIndex: graph.joinIndex,
+    builtAt: graph.builtAt,
+    truncated: false
+  };
 }
 
-const treeCache = new Map();
-const pastTreeCache = new Map();
+// --- Per-root subtree cache (SWR + single-flight, bounded) ---
+const treeCache = new Map();       // rootKey -> { at, value, building }
+const pastTreeCache = new Map();   // `${rootId}:${monthKey}` -> { at, value, baseBuiltAt, building }
+const freshMissAt = new Map();
+
+function pruneTreeCache() {
+  while (treeCache.size >= MAX_CACHED_TREES) {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [k, v] of treeCache) {
+      if (v.building && !v.value) continue;
+      if (v.at < oldestAt) {
+        oldestAt = v.at;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey === null) break;
+    treeCache.delete(oldestKey);
+  }
+}
+
+function startTreeBuild(key, rootId, fresh) {
+  let entry = treeCache.get(key);
+  if (entry && entry.building) return entry.building;
+  if (!entry) {
+    pruneTreeCache();
+    entry = { at: Date.now(), value: null, building: null };
+    treeCache.set(key, entry);
+  }
+  const ref = entry;
+
+  const building = loadGlobalGraph({ fresh })
+    .then((graph) => {
+      let value = ref.value;
+      if (!value || value.builtAt !== graph.builtAt) {
+        value = sliceSubtreeFromGraph(graph, rootId);
+        ref.value = value;
+        if (value.nodeMap.size > 0) prewarmTree(value, rootId);
+      }
+      ref.at = Date.now();
+      return value;
+    })
+    .finally(() => {
+      if (ref.building === building) ref.building = null;
+      if (!ref.value && treeCache.get(key) === ref) treeCache.delete(key);
+    });
+
+  ref.building = building;
+  return building;
+}
+
+async function rootExistsInDb(rootId) {
+  try {
+    const rows = await select('SELECT 1 AS ok FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1', { id: Number(rootId) });
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function loadTree(rootId, { fresh = false } = {}) {
+  const key = String(rootId);
+  const entry = treeCache.get(key);
+  const now = Date.now();
+
+  if (entry && entry.value) {
+    const value = entry.value;
+    const age = now - entry.at;
+
+    if (fresh) {
+      if (age < GRAPH_MIN_RELOAD_MS) return value;
+      return startTreeBuild(key, rootId, true).catch(() => value);
+    }
+
+    // Root was not in the graph last time: cheaply check whether it exists now (tree just got built).
+    if (value.nodeMap.size === 0) {
+      if (age >= EMPTY_TREE_RECHECK_MS && !entry.building) {
+        entry.at = now;
+        if (await rootExistsInDb(rootId)) {
+          return startTreeBuild(key, rootId, true).catch(() => value);
+        }
+      }
+      return value;
+    }
+
+    const graphMoved = Boolean(globalGraph && value.builtAt !== globalGraph.value.builtAt);
+    if ((graphMoved || age >= TREE_TTL_MS) && !entry.building) {
+      startTreeBuild(key, rootId, false).catch((err) => console.warn('[TREE REVALIDATE NOTICE]:', err.message));
+    }
+    return value;
+  }
+
+  if (entry && entry.building) return entry.building;
+  return startTreeBuild(key, rootId, false);
+}
 
 function invalidateTree(rootId) {
+  graphInvalidationSeq += 1;
   if (rootId !== undefined && rootId !== null) {
-    treeCache.delete(String(rootId));
-    for (const k of pastTreeCache.keys()) {
-      if (k.startsWith(`${rootId}:`)) pastTreeCache.delete(k);
-    }
+    invalidateResponseCache(rootId);
+    // Per-root slices and closed-month trees are kept and revalidated in the background
+    // as soon as the refreshed global graph lands (stale-while-revalidate).
   } else {
     treeCache.clear();
     pastTreeCache.clear();
+    invalidateResponseCache();
   }
-  if (globalGraphEntry && Date.now() - globalGraphEntry.at >= GRAPH_MIN_RELOAD_MS) {
-    globalGraphEntry = null;
-  }
+  if (globalGraph) triggerBackgroundRefresh();
 }
 
-function loadTree(rootId, { fresh = false } = {}) {
-  const key = String(rootId);
-  const hit = treeCache.get(key);
-  const age = hit ? Date.now() - hit.at : Infinity;
-  if (hit && (fresh ? age < GRAPH_MIN_RELOAD_MS : age < TREE_TTL_MS)) return hit.promise;
-
-  if (treeCache.size >= MAX_CACHED_TREES) {
-    for (const [k, v] of treeCache) {
-      if (Date.now() - v.at >= TREE_TTL_MS) treeCache.delete(k);
-    }
-    if (treeCache.size >= MAX_CACHED_TREES) treeCache.delete(treeCache.keys().next().value);
-  }
-
-  const promise = loadGlobalGraph({ fresh })
-    .then((graph) => sliceSubtreeFromGraph(graph, rootId))
-    .catch((err) => {
-      treeCache.delete(key);
-      throw err;
-    });
-
-  treeCache.set(key, { at: Date.now(), promise });
-  return promise;
+// Warm the global graph shortly after boot so the first user never pays the cold-load cost.
+if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test') {
+  const warmTimer = setTimeout(() => {
+    refreshGlobalGraph().catch((err) => console.warn('[GRAPH WARM NOTICE]:', err.message));
+  }, 3000);
+  if (typeof warmTimer.unref === 'function') warmTimer.unref();
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +1048,17 @@ function normalizeSnapshotRow(s) {
     repurchase_amt: repurchaseAmt,
     total_group_pv: totalGroupPv,
     status: s.status !== undefined && s.status !== null ? Number(s.status) : null
+  };
+}
+
+function overlaySnapshot(node, snap) {
+  return {
+    ...node,
+    self_pv: snap ? snap.self_pv : 0,
+    pv: snap ? snap.pv : 0,
+    repurchase_amt: snap ? snap.repurchase_amt : 0,
+    total_group_pv: snap ? snap.total_group_pv : 0,
+    status: snap && snap.status !== null ? snap.status : node.status
   };
 }
 
@@ -786,22 +1097,7 @@ async function loadSnapshotMapForIds(buyerIds, monthKey) {
   return map;
 }
 
-async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
-  const { currentKey } = getCurrentAndClosedMonthKeys();
-  const cleanKey = cleanMonthKey(requestedMonthKey);
-  const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
-  const baseTree = await loadTree(rootId);
-
-  if (!isPastMonth) {
-    return { tree: baseTree, isPastMonth: false, monthKey: currentKey, hasSnapshotData: true };
-  }
-
-  const cacheKey = `${rootId}:${cleanKey}`;
-  const hit = pastTreeCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < PAST_TREE_TTL_MS) {
-    return hit.value;
-  }
-
+async function buildPastTree(baseTree, cleanKey) {
   const desc = await getSnapshotDesc();
   const cols = SNAPSHOT_COLUMN_CANDIDATES.filter((c) => desc[c]);
   const snapMap = new Map();
@@ -824,15 +1120,7 @@ async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
   const childrenMap = new Map();
 
   for (const [key, src] of baseTree.nodeMap.entries()) {
-    const snap = snapMap.get(src.buyer_id) || null;
-    nodeMap.set(key, {
-      ...src,
-      self_pv: snap ? snap.self_pv : 0,
-      pv: snap ? snap.pv : 0,
-      repurchase_amt: snap ? snap.repurchase_amt : 0,
-      total_group_pv: snap ? snap.total_group_pv : 0,
-      status: snap && snap.status !== null ? snap.status : src.status
-    });
+    nodeMap.set(key, overlaySnapshot(src, snapMap.get(src.buyer_id) || null));
   }
 
   for (const [parentKey, kids] of baseTree.childrenMap.entries()) {
@@ -842,22 +1130,91 @@ async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
     );
   }
 
-  const value = {
-    tree: { nodeMap, childrenMap, builtAt: Date.now(), truncated: baseTree.truncated },
+  return {
+    tree: {
+      nodeMap,
+      childrenMap,
+      joinIndex: baseTree.joinIndex,
+      builtAt: Date.now(),
+      truncated: baseTree.truncated
+    },
     isPastMonth: true,
     monthKey: cleanKey,
     hasSnapshotData
   };
-
-  if (pastTreeCache.size >= 4) {
-    pastTreeCache.delete(pastTreeCache.keys().next().value);
-  }
-  pastTreeCache.set(cacheKey, { at: Date.now(), value });
-  return value;
 }
 
+function startPastTreeBuild(cacheKey, cleanKey, baseTree) {
+  let entry = pastTreeCache.get(cacheKey);
+  if (entry && entry.building) return entry.building;
+  if (!entry) {
+    while (pastTreeCache.size >= MAX_CACHED_PAST_TREES) {
+      let oldestKey = null;
+      let oldestAt = Infinity;
+      for (const [k, v] of pastTreeCache) {
+        if (v.building && !v.value) continue;
+        if (v.at < oldestAt) {
+          oldestAt = v.at;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === null) break;
+      pastTreeCache.delete(oldestKey);
+    }
+    entry = { at: Date.now(), value: null, baseBuiltAt: 0, building: null };
+    pastTreeCache.set(cacheKey, entry);
+  }
+  const ref = entry;
+
+  const building = buildPastTree(baseTree, cleanKey)
+    .then((value) => {
+      ref.value = value;
+      ref.at = Date.now();
+      ref.baseBuiltAt = baseTree.builtAt;
+      return value;
+    })
+    .finally(() => {
+      if (ref.building === building) ref.building = null;
+      if (!ref.value && pastTreeCache.get(cacheKey) === ref) pastTreeCache.delete(cacheKey);
+    });
+
+  ref.building = building;
+  return building;
+}
+
+async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
+  const { currentKey } = getCurrentAndClosedMonthKeys();
+  const cleanKey = cleanMonthKey(requestedMonthKey);
+  const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
+  const baseTree = await loadTree(rootId);
+
+  if (!isPastMonth) {
+    return { tree: baseTree, isPastMonth: false, monthKey: currentKey, hasSnapshotData: true };
+  }
+
+  const cacheKey = `${rootId}:${cleanKey}`;
+  const hit = pastTreeCache.get(cacheKey);
+
+  if (hit && hit.value) {
+    const outdated = Date.now() - hit.at >= PAST_TREE_TTL_MS || hit.baseBuiltAt !== baseTree.builtAt;
+    if (outdated && !hit.building) {
+      startPastTreeBuild(cacheKey, cleanKey, baseTree).catch((err) => console.warn('[PAST TREE REVALIDATE NOTICE]:', err.message));
+    }
+    return hit.value;
+  }
+  if (hit && hit.building) return hit.building;
+  return startPastTreeBuild(cacheKey, cleanKey, baseTree);
+}
+
+// ---------------------------------------------------------------------------
+// Tree analysis helpers
+// ---------------------------------------------------------------------------
 async function buildAncestorPath(rootId, targetId, requestedMonthKey = '') {
-  const { tree } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
+  const tree = await loadTree(rootId);
+  const { currentKey } = getCurrentAndClosedMonthKeys();
+  const cleanKey = cleanMonthKey(requestedMonthKey);
+  const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
+
   const chain = [];
   const visited = new Set();
   let curr = String(targetId);
@@ -872,10 +1229,15 @@ async function buildAncestorPath(rootId, targetId, requestedMonthKey = '') {
     curr = String(node.parent_id);
   }
 
-  const identities = await loadIdentities(chain.map((n) => n.buyer_id));
+  const chainIds = chain.map((n) => n.buyer_id);
+  const [identities, snapMap] = await Promise.all([
+    withTimeout(loadIdentities(chainIds), 2500, new Map()),
+    isPastMonth ? withTimeout(loadSnapshotMapForIds(chainIds, cleanKey), 2500, new Map()) : Promise.resolve(new Map())
+  ]);
+
   const path = [];
   for (let i = chain.length - 1; i >= 0; i -= 1) {
-    const n = chain[i];
+    const n = isPastMonth ? overlaySnapshot(chain[i], snapMap.get(chain[i].buyer_id) || null) : chain[i];
     const idRow = identities.get(n.buyer_id) || {};
     path.push({
       buyer_id: n.buyer_id,
@@ -898,10 +1260,19 @@ async function isInSubtree(rootId, memberId) {
   if (!r || !m) return false;
   if (r === m) return true;
 
-  let tree = await loadTree(r);
+  const tree = await loadTree(r);
   if (tree.nodeMap.has(String(m))) return true;
-  tree = await loadTree(r, { fresh: true });
-  return tree.nodeMap.has(String(m));
+  if (tree.nodeMap.size === 0) return false;
+
+  // Cached tree may predate a new joiner: allow ONE forced reload per root per cooldown window.
+  const now = Date.now();
+  const last = freshMissAt.get(r) || 0;
+  if (now - last < FRESH_MISS_COOLDOWN_MS) return false;
+  freshMissAt.set(r, now);
+  if (freshMissAt.size > 500) freshMissAt.clear();
+
+  const fresh = await loadTree(r, { fresh: true });
+  return fresh.nodeMap.has(String(m));
 }
 
 function classifyNode(node) {
@@ -939,6 +1310,34 @@ function assignLegLetters(heads, { useStoredLeg = true } = {}) {
     .sort((a, b) => (a.letter < b.letter ? -1 : a.letter > b.letter ? 1 : a.head.buyer_id - b.head.buyer_id));
 }
 
+// Fast O(depth) root-leg resolver (avoids scanning 65,000+ nodes per profile/search)
+function findRootLegLetter(tree, rootId, memberId, rootLegMap = null) {
+  const rId = Number(rootId);
+  const mId = Number(memberId);
+  if (rId === mId) return 'ROOT';
+  let cur = tree.nodeMap.get(String(mId));
+  let topUnderRoot = null;
+  const seen = new Set();
+  for (let hop = 0; hop < 150 && cur && cur.parent_id; hop += 1) {
+    const idStr = String(cur.buyer_id);
+    if (seen.has(idStr)) break;
+    seen.add(idStr);
+    if (Number(cur.parent_id) === rId) {
+      topUnderRoot = cur;
+      break;
+    }
+    cur = tree.nodeMap.get(String(cur.parent_id));
+  }
+  if (!topUnderRoot) return null;
+  if (rootLegMap && rootLegMap.has(Number(topUnderRoot.buyer_id))) {
+    return rootLegMap.get(Number(topUnderRoot.buyer_id));
+  }
+  const heads = tree.childrenMap.get(String(rId)) || [];
+  const ordered = assignLegLetters(heads, { useStoredLeg: true });
+  const match = ordered.find((h) => Number(h.head.buyer_id) === Number(topUnderRoot.buyer_id));
+  return match ? match.letter : (parseLegLetter(topUnderRoot.leg_type) || null);
+}
+
 function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
   const rootKey = String(rootId);
   const rootNode = tree.nodeMap.get(rootKey) || null;
@@ -947,6 +1346,7 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
 
   const totals = { members: 0, active: 0, inactive: 0, terminated: 0, pv: 0, repurchase: 0 };
   const members = [];
+  const memberById = new Map();
   const visited = new Set([rootKey]);
 
   const legs = orderedHeads.map(({ head, letter }) => {
@@ -969,7 +1369,9 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
       totals.pv += node.pv;
       totals.repurchase += node.repurchase_amt;
 
-      members.push({ ...node, depth, leg_letter: leg.letter, leg_type: `Leg ${leg.letter}`, kind });
+      const member = { ...node, depth, leg_letter: leg.letter, leg_type: `Leg ${leg.letter}`, kind };
+      members.push(member);
+      memberById.set(node.buyer_id, member);
 
       const kids = tree.childrenMap.get(key);
       if (kids) {
@@ -981,7 +1383,25 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
     return leg;
   });
 
-  return { rootNode, legs, members, totals };
+  return { rootNode, legs, members, memberById, totals };
+}
+
+// Analysis results are immutable per tree object, so they are memoised per tree (GC'd with the tree).
+const analysisCache = new WeakMap();
+function analyzeTreeCached(tree, rootId, opts = {}) {
+  const useStored = opts.useStoredLegForHeads !== false;
+  const key = `${rootId}:${useStored ? 1 : 0}`;
+  let bucket = analysisCache.get(tree);
+  if (!bucket) {
+    bucket = new Map();
+    analysisCache.set(tree, bucket);
+  }
+  const hit = bucket.get(key);
+  if (hit) return hit;
+  const result = analyzeTree(tree, rootId, { useStoredLegForHeads: useStored });
+  if (bucket.size >= 4) bucket.delete(bucket.keys().next().value);
+  bucket.set(key, result);
+  return result;
 }
 
 // Single-pass O(N) bottom-up subtree aggregation for fast Active Builders computation
@@ -1046,6 +1466,62 @@ function computeSubtreeStats(tree, rootId) {
   return stats;
 }
 
+const statsCache = new WeakMap();
+function computeSubtreeStatsCached(tree, rootId) {
+  let bucket = statsCache.get(tree);
+  if (!bucket) {
+    bucket = new Map();
+    statsCache.set(tree, bucket);
+  }
+  const key = String(rootId);
+  const hit = bucket.get(key);
+  if (hit) return hit;
+  const result = computeSubtreeStats(tree, rootId);
+  if (bucket.size >= 3) bucket.delete(bucket.keys().next().value);
+  bucket.set(key, result);
+  return result;
+}
+
+// Pre-sorted search index (lowercased name/ID + compact name), built once per tree object.
+const searchIndexCache = new WeakMap();
+function getSearchIndex(tree) {
+  let index = searchIndexCache.get(tree);
+  if (index) return index;
+  index = [];
+  for (const node of tree.nodeMap.values()) {
+    const nameLower = node.name ? String(node.name).toLowerCase() : '';
+    index.push({
+      node,
+      id: String(node.buyer_id),
+      nameLower,
+      compactName: nameLower ? nameLower.replace(/[^a-z0-9]/g, '') : ''
+    });
+  }
+  searchIndexCache.set(tree, index);
+  return index;
+}
+
+// Builds analysis/search structures right after a tree is (re)built, off the request path.
+function prewarmTree(tree, rootId) {
+  const steps = [
+    () => getSearchIndex(tree),
+    () => analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true }),
+    () => computeSubtreeStatsCached(tree, rootId)
+  ];
+  const run = (i) => {
+    if (i >= steps.length) return;
+    setImmediate(() => {
+      try {
+        steps[i]();
+      } catch (err) {
+        console.warn('[TREE PREWARM NOTICE]:', err.message);
+      }
+      run(i + 1);
+    });
+  };
+  run(0);
+}
+
 // ---------------------------------------------------------------------------
 // Historical Snapshot Reader (Closed / Past Months)
 // ---------------------------------------------------------------------------
@@ -1100,19 +1576,35 @@ async function buildSubtreeOverview({
     ? (await loadMonthAdjustedTree(rootId, cleanRequestedMonth)).tree
     : tree;
 
-  const { rootNode, legs, members, totals } = analyzeTree(effectiveTree, focusNum, { useStoredLegForHeads: isRoot });
+  const { rootNode, legs, members, memberById, totals } = analyzeTreeCached(effectiveTree, focusNum, { useStoredLegForHeads: isRoot });
 
-  let historyRows = [];
-  if (isRoot) {
-    historyRows = await fetchTurnoverRows(focusNum, Math.max(historyMonths, 12)).catch(() => []);
+  // Month window for joinings
+  const now = new Date();
+  let baseDate = now;
+  if (/^\d{6}$/.test(cleanRequestedMonth)) {
+    const y = parseInt(cleanRequestedMonth.slice(0, 4), 10);
+    const m = parseInt(cleanRequestedMonth.slice(4, 6), 10);
+    if (m >= 1 && m <= 12) baseDate = new Date(y, m - 1, 1);
   }
+  const joinMonthsWindow = Math.max(historyMonths, 6);
+  const joinCutoff = new Date(baseDate.getFullYear(), baseDate.getMonth() - (joinMonthsWindow - 1), 1);
+  const joinEnd = new Date(baseDate.getFullYear(), baseDate.getMonth() + 1, 1);
+
+  const headIds = legs.map((l) => l.head.buyer_id);
+
+  const [historyRows, historicalSnapshot, identityMap, recentJoinMap] = await Promise.all([
+    isRoot
+      ? fetchTurnoverRows(focusNum, Math.max(historyMonths, 12)).catch(() => [])
+      : Promise.resolve([]),
+    isViewingPastMonth && isRoot
+      ? loadHistoricalMonthData(rootId, cleanRequestedMonth).catch(() => null)
+      : Promise.resolve(null),
+    loadIdentities([focusNum, ...headIds]),
+    loadRecentJoiningIdentities(joinCutoff, joinEnd)
+  ]);
 
   const turnoverCurrent = isRoot ? (historyRows.find((h) => rowMonthKey(h) === currentKey) || null) : null;
   const turnoverClosed = isRoot ? (historyRows.find((h) => rowMonthKey(h) === closedKey) || null) : null;
-
-  const historicalSnapshot = (isViewingPastMonth && isRoot)
-    ? await loadHistoricalMonthData(rootId, cleanRequestedMonth)
-    : null;
   const closedSummary = historicalSnapshot?.summaryRow || null;
 
   const selfRepurchaseAmt = isViewingPastMonth
@@ -1169,8 +1661,6 @@ async function buildSubtreeOverview({
     ? Math.max(0, effectiveTotalTeam - effectiveTerminated - effectiveActive)
     : (isViewingPastMonth ? safeNumber(closedSummary?.inactive_members, 0) : (totals.inactive || 0));
 
-  const headIds = legs.map((l) => l.head.buyer_id);
-  const identityMap = await loadIdentities([focusNum, ...headIds]);
   const identity = identityMap.get(focusNum) || {};
 
   const directLegs = legs.map((leg, idx) => {
@@ -1188,6 +1678,9 @@ async function buildSubtreeOverview({
     const legRepurchase = isViewingPastMonth
       ? round2(leg.repurchase)
       : (liveLeg && liveLeg.amt > 0 ? round2(liveLeg.amt) : round2(leg.repurchase));
+    const legActivePurchasers = isViewingPastMonth
+      ? leg.active
+      : firstPositive(liveLeg?.activeBuyers, liveLeg?.buyers, liveLeg?.active_members, leg.active);
     const name = legIdentity.name || head.name || `Associate #${head.buyer_id}`;
 
     return {
@@ -1208,7 +1701,8 @@ async function buildSubtreeOverview({
       total_leg_repurchase_amt: legRepurchase,
       subtree_repurchase_amt: legRepurchase,
       total_members: leg.members,
-      active_members: leg.active,
+      active_members: legActivePurchasers,
+      active_purchasers: legActivePurchasers,
       inactive_members: leg.inactive,
       terminated_members: leg.terminated,
       status: head.status,
@@ -1216,32 +1710,37 @@ async function buildSubtreeOverview({
     };
   });
 
-  const joiningHistoryByMonth = [];
-  const now = new Date();
-  let baseDate = now;
-  if (/^\d{6}$/.test(cleanRequestedMonth)) {
-    const y = parseInt(cleanRequestedMonth.slice(0, 4), 10);
-    const m = parseInt(cleanRequestedMonth.slice(4, 6), 10);
-    if (m >= 1 && m <= 12) baseDate = new Date(y, m - 1, 1);
+  // ---- Joinings: only evaluate candidate IDs (join index + recent identities), never all 65k nodes ----
+  const memberIdentities = new Map(recentJoinMap);
+  const candidateIds = new Set();
+  if (effectiveTree.joinIndex) {
+    for (let i = 0; i < joinMonthsWindow; i += 1) {
+      const d = new Date(baseDate.getFullYear(), baseDate.getMonth() - i, 1);
+      const ids = effectiveTree.joinIndex.get(monthKeyOf(d));
+      if (ids) for (const id of ids) candidateIds.add(id);
+    }
+    memberIdentities.forEach((_, id) => candidateIds.add(id));
+  } else {
+    members.forEach((m) => candidateIds.add(m.buyer_id));
   }
 
-  // Fast join-date identity lookup (loads only recent joiners instead of 56,000+ rows)
-  const joinMonthsWindow = Math.max(historyMonths, 6);
-  const joinCutoff = new Date(baseDate.getFullYear(), baseDate.getMonth() - (joinMonthsWindow - 1), 1);
-  const memberIdentities = await loadRecentJoiningIdentities(joinCutoff);
-  const discoveredIds = members
-    .filter((m) => Number(m.is_baseline ?? 1) === 0 && m.discovered_at && !memberIdentities.has(m.buyer_id))
-    .map((m) => m.buyer_id);
+  const discoveredIds = [];
+  candidateIds.forEach((id) => {
+    const n = memberById.get(id);
+    if (n && Number(n.is_baseline ?? 1) === 0 && n.discovered_at && !memberIdentities.has(id)) discoveredIds.push(id);
+  });
   if (discoveredIds.length > 0) {
-    const extraDisc = await loadIdentities(discoveredIds);
+    const extraDisc = await withTimeout(loadIdentities(discoveredIds), 4000, new Map());
     extraDisc.forEach((v, k) => memberIdentities.set(k, v));
   }
 
   const joinRecords = [];
-  for (const node of members) {
+  candidateIds.forEach((id) => {
+    const node = memberById.get(id);
+    if (!node) return;
     const mId = memberIdentities.get(node.buyer_id) || {};
     const joinInfo = resolveEffectiveJoinDate(mId, node);
-    if (!joinInfo) continue;
+    if (!joinInfo) return;
     joinRecords.push({
       buyer_id: node.buyer_id,
       name: mId.name || node.name || `Associate #${node.buyer_id}`,
@@ -1258,8 +1757,11 @@ async function buildSubtreeOverview({
       repurchase_amt: node.repurchase_amt,
       status: node.status
     });
-  }
+  });
 
+  joinRecords.sort((a, b) => String(b.join_date).localeCompare(String(a.join_date)) || b.buyer_id - a.buyer_id);
+
+  const joiningHistoryByMonth = [];
   for (let i = 0; i < joinMonthsWindow; i += 1) {
     const d = new Date(baseDate.getFullYear(), baseDate.getMonth() - i, 1);
     const key = monthKeyOf(d);
@@ -1336,6 +1838,15 @@ async function buildSubtreeOverview({
     closed_self_pv: turnoverClosed ? safeNumber(turnoverClosed.self_pv) : null,
     total_team: effectiveTotalTeam,
     active_purchasers: effectiveActive,
+    self_purchased: rootIsActivePurchaser,
+    active_purchasers_by_leg: directLegs.map((l) => ({
+      leg: l.leg,
+      leg_type: l.leg_type,
+      head_id: l.head_id,
+      head_name: l.head_name,
+      active_purchasers: l.active_purchasers ?? l.active_members ?? 0,
+      pv: l.pv
+    })),
     inactive_members: effectiveInactive,
     terminated_members: effectiveTerminated,
     new_joinings_count: joiningHistoryByMonth[0]?.totalJoinings || 0,
@@ -1393,29 +1904,26 @@ async function fetchChildrenRows(parentId, requestedMonthKey = '') {
 
   if (isPastMonth && nodes.length > 0) {
     const snapMap = await loadSnapshotMapForIds(nodes.map((n) => n.buyer_id), cleanKey);
-    nodes = nodes.map((n) => {
-      const snap = snapMap.get(n.buyer_id) || null;
-      return {
-        ...n,
-        self_pv: snap ? snap.self_pv : 0,
-        pv: snap ? snap.pv : 0,
-        repurchase_amt: snap ? snap.repurchase_amt : 0,
-        total_group_pv: snap ? snap.total_group_pv : 0,
-        status: snap && snap.status !== null ? snap.status : n.status
-      };
-    });
+    nodes = nodes.map((n) => overlaySnapshot(n, snapMap.get(n.buyer_id) || null));
   }
 
   nodes.sort((a, b) => b.self_pv - a.self_pv || b.total_group_pv - a.total_group_pv || a.buyer_id - b.buyer_id);
 
   const childCounts = new Map();
   const ids = nodes.map((n) => n.buyer_id);
-  for (const part of chunk(ids, 500)) {
-    const kidRows = await select(
-      'SELECT parent_id, COUNT(*) AS cnt FROM rcm_downline_nodes WHERE parent_id IN (:ids) GROUP BY parent_id',
-      { ids: part.map(String) }
+  const idParts = chunk(ids, 500);
+  for (let i = 0; i < idParts.length; i += 4) {
+    const results = await Promise.all(
+      idParts.slice(i, i + 4).map((part) =>
+        select(
+          'SELECT parent_id, COUNT(*) AS cnt FROM rcm_downline_nodes WHERE parent_id IN (:ids) GROUP BY parent_id',
+          { ids: part.map(String) }
+        )
+      )
     );
-    kidRows.forEach((r) => childCounts.set(Number(r.parent_id), Number(r.cnt) || 0));
+    for (const kidRows of results) {
+      kidRows.forEach((r) => childCounts.set(Number(r.parent_id), Number(r.cnt) || 0));
+    }
   }
 
   return nodes.map((n) => {
@@ -1517,7 +2025,7 @@ exports.syncLifelines = async (req, res) => {
 
     emitProgress('LIFELINES_SYNC_PROGRESS', {
       buyerId, status: 'starting', percent: 15, isComplete: false,
-      message: 'Connecting to RCM Portal and fetching live metrics...'
+      message: 'Connecting and fetching live metrics...'
     });
 
     try {
@@ -1528,7 +2036,7 @@ exports.syncLifelines = async (req, res) => {
       emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'error', isComplete: true, message: 'Login failed.' });
       return sendSafe(res, isCredentialError ? 401 : 502, {
         success: false,
-        message: isCredentialError ? 'Invalid RCM ID or password.' : 'RCM portal is not reachable right now. Please retry.'
+        message: isCredentialError ? 'Invalid Buyer ID or password.' : 'Portal is not reachable right now. Please retry.'
       });
     }
 
@@ -1581,7 +2089,8 @@ exports.syncLifelines = async (req, res) => {
       }
     }
 
-    invalidateTree(buyerId);
+    // NOTE: no pre-emptive cache invalidation here. The background crawl calls invalidateTree()
+    // when it finishes, so a plain login never forces a 65k-row graph reload.
 
     sendSafe(res, 200, {
       success: true,
@@ -1628,7 +2137,7 @@ exports.requestLifelineBuild = async (req, res) => {
     const password = req.body?.password || '';
 
     if (!/^\d{6,10}$/.test(String(buyerId))) {
-      return sendSafe(res, 400, { success: false, message: 'Valid RCM buyerId is required.' });
+      return sendSafe(res, 400, { success: false, message: 'Valid buyerId is required.' });
     }
     if (!email) {
       return sendSafe(res, 400, { success: false, message: 'Email address is required for notification.' });
@@ -1759,6 +2268,8 @@ exports.triggerClosingSnapshotAdmin = async (req, res) => {
       skipLiveRefresh: true,
       reason: 'admin-manual-trigger'
     });
+    // Closed-month data changed: drop every cached overlay/response so the new snapshot shows up.
+    invalidateTree();
     return sendSafe(res, 200, { success: true, data: result });
   } catch (err) {
     return sendSafe(res, 500, { success: false, message: 'Closing snapshot failed.' });
@@ -1789,7 +2300,7 @@ exports.liveCheckLifelines = async (req, res) => {
 
     if (typeof session.isAuthenticated === 'function') {
       const authed = await Promise.race([
-        session.isAuthenticated(),
+        Promise.resolve(session.isAuthenticated()).catch(() => true),
         new Promise((resolve) => setTimeout(() => resolve(true), 2500))
       ]);
       if (!authed) {
@@ -1803,7 +2314,7 @@ exports.liveCheckLifelines = async (req, res) => {
     let pvSnap = { ok: false };
     if (typeof rcmGroupScraper.fetchPvOnlyFull === 'function') {
       pvSnap = await Promise.race([
-        rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year),
+        Promise.resolve(rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year)).catch(() => ({ ok: false })),
         new Promise((resolve) => setTimeout(() => resolve({ ok: false, timeout: true }), 4500))
       ]);
     }
@@ -1865,9 +2376,10 @@ exports.liveCheckLifelines = async (req, res) => {
       }
     }
 
+    // The delta crawl invalidates the tree itself when it completes, so polling here
+    // never forces a graph reload.
     let deltaTriggered = false;
     if (pvChanged || hasGap) {
-      invalidateTree(rootId);
       deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: liveSelfPv });
     }
 
@@ -1891,26 +2403,35 @@ exports.liveCheckLifelines = async (req, res) => {
 };
 
 exports.logoutLifelines = async (req, res) => {
-  setNoStore(res);
-  if (req.lifelinesRoot) {
-    removeSessionSafely(req.lifelinesRoot);
-    treeCache.delete(String(req.lifelinesRoot));
+  try {
+    setNoStore(res);
+    if (req.lifelinesRoot) {
+      removeSessionSafely(req.lifelinesRoot);
+      treeCache.delete(String(req.lifelinesRoot));
+      invalidateResponseCache(req.lifelinesRoot);
+    }
+    revokeToken(req.lifelinesToken);
+  } catch (err) {
+    console.warn('Error in logoutLifelines:', err.message);
   }
-  revokeToken(req.lifelinesToken);
   return sendSafe(res, 200, { success: true });
 };
 
 exports.getSyncStatus = async (req, res) => {
-  setNoStore(res);
-  const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
-  if (!rootId) return undefined;
-  return sendSafe(res, 200, {
-    success: true,
-    data: {
-      crawl: getCrawlStatusSafe(rootId),
-      hasSession: Boolean(await retrieveSessionSafely(rootId))
-    }
-  });
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
+    if (!rootId) return undefined;
+    return sendSafe(res, 200, {
+      success: true,
+      data: {
+        crawl: getCrawlStatusSafe(rootId),
+        hasSession: Boolean(await retrieveSessionSafely(rootId))
+      }
+    });
+  } catch (err) {
+    return sendSafe(res, 200, { success: true, data: { crawl: { running: false, count: 0 }, hasSession: false } });
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -1936,7 +2457,7 @@ exports.getLifelinesOverview = async (req, res) => {
         if (isPastReq) return { exists: false };
         try {
           if (activeView && typeof activeView.getSummary === 'function') {
-            return await activeView.getSummary(rootId, currentKey);
+            return await withTimeout(activeView.getSummary(rootId, currentKey), 4000, { exists: false });
           }
         } catch (err) {
           console.warn('[ACTIVE VIEW LOAD NOTICE]:', err.message);
@@ -2018,21 +2539,27 @@ exports.getLifelinesChildren = async (req, res) => {
     }
 
     let rows = await fetchChildrenRows(parentId, requestedMonthKey);
-    if (!isViewingPastMonth && rows.length === 0 && (await retrieveSessionSafely(rootId))) {
-      try {
-        const result = await Promise.race([
-          fetchChildrenOnDemandSafe(rootId, parentId),
-          new Promise((resolve) => setTimeout(() => resolve({ fetched: false, count: 0 }), 5500))
-        ]);
-        if (result?.fetched && result.count > 0) {
-          rows = await fetchChildrenRows(parentId, requestedMonthKey);
-          invalidateTree(rootId);
-        }
-      } catch { /* ignore slow portal */ }
+    let hasSession = null;
+    if (!isViewingPastMonth && rows.length === 0) {
+      hasSession = Boolean(await retrieveSessionSafely(rootId));
+      if (hasSession) {
+        try {
+          const result = await Promise.race([
+            fetchChildrenOnDemandSafe(rootId, parentId),
+            new Promise((resolve) => setTimeout(() => resolve({ fetched: false, count: 0 }), 5500))
+          ]);
+          if (result?.fetched && result.count > 0) {
+            rows = await fetchChildrenRows(parentId, requestedMonthKey);
+            invalidateTree(rootId);
+          }
+        } catch { /* ignore slow portal */ }
+      }
     }
 
     const identities = await loadIdentities(rows.map((n) => n.buyer_id));
     const data = rows.map((node) => formatNode(node, identities.get(node.buyer_id)));
+
+    if (hasSession === null) hasSession = Boolean(await retrieveSessionSafely(rootId));
 
     return sendSafe(res, 200, {
       success: true,
@@ -2042,7 +2569,7 @@ exports.getLifelinesChildren = async (req, res) => {
         selectedMonthKey: isViewingPastMonth ? requestedMonthKey : currentKey,
         isViewingPastMonth,
         crawlRunning: Boolean(getCrawlStatusSafe(rootId)?.running),
-        hasSession: Boolean(await retrieveSessionSafely(rootId))
+        hasSession
       }
     });
   } catch (error) {
@@ -2067,7 +2594,7 @@ const getNewJoinings = async (req, res) => {
 
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
     const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 5000);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
 
     const tree = await loadTree(rootId);
     const overview = await buildSubtreeOverview({
@@ -2110,7 +2637,167 @@ const getNewJoinings = async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /active-builders/:buyerId  (Fast O(N) + Root-Leg Grouped + Past Month History)
 // Strict Network Builder: Active (non-terminated), >= 2 legs, AND >= 2 legs with business (PV > 0)
+// Identities are loaded ONLY for the builders / leg heads that are actually returned.
 // ---------------------------------------------------------------------------
+async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
+  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
+  const { legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
+  const subtreeStats = computeSubtreeStatsCached(tree, rootId);
+
+  const rawBuilders = [];
+  for (let i = 0; i < members.length; i += 1) {
+    const node = members[i];
+    if (Number(node.status) === 0) continue;
+    if (legFilter && node.leg_letter !== legFilter) continue;
+
+    const directKids = tree.childrenMap.get(String(node.buyer_id)) || [];
+    if (directKids.length < 2) continue;
+
+    const orderedLegs = assignLegLetters(directKids, { useStoredLeg: false });
+    const legStats = orderedLegs.map(({ head, letter }) => {
+      const st = subtreeStats.get(String(head.buyer_id)) || { members: 1, active: 0, pv: 0, repurchase: 0 };
+      const effectivePv = round2(Math.max(safeNumber(head.total_group_pv), st.pv));
+      const effectiveRep = round2(st.repurchase);
+      return {
+        leg: letter,
+        leg_type: `Leg ${letter}`,
+        head_id: head.buyer_id,
+        head_name: head.name || `Associate #${head.buyer_id}`,
+        members: st.members,
+        total_members: st.members,
+        active_members: st.active,
+        pv: effectivePv,
+        total_pv: effectivePv,
+        repurchase_amt: effectiveRep,
+        has_business: effectivePv > 0 || effectiveRep > 0
+      };
+    });
+
+    const legsWithBusiness = legStats.filter((l) => l.members > 0 && l.has_business);
+    if (legsWithBusiness.length < 2) continue;
+
+    const legA = legStats.find((l) => l.leg === 'A') || legStats[0];
+    const legB = legStats.find((l) => l.leg === 'B') || legStats[1];
+    const combinedLegPv = round2(legStats.reduce((sum, l) => sum + l.pv, 0));
+    const selfPv = round2(node.self_pv);
+    const totalPv = round2(Math.max(safeNumber(node.total_group_pv), round2(combinedLegPv + selfPv)));
+
+    rawBuilders.push({
+      node,
+      directCount: directKids.length,
+      selfPv,
+      totalPv,
+      activeLegsCount: legsWithBusiness.length,
+      legA,
+      legB,
+      legStats
+    });
+  }
+
+  // Sort BEFORE loading identities so we only ever load what is returned.
+  rawBuilders.sort((a, b) =>
+    b.totalPv - a.totalPv ||
+    b.activeLegsCount - a.activeLegsCount ||
+    a.node.buyer_id - b.node.buyer_id
+  );
+
+  const rawByLeg = {};
+  rootDirectLegs.forEach((rl) => { rawByLeg[rl.letter] = []; });
+  for (const rb of rawBuilders) {
+    if (!rawByLeg[rb.node.leg_letter]) rawByLeg[rb.node.leg_letter] = [];
+    rawByLeg[rb.node.leg_letter].push(rb);
+  }
+
+  const perLegSlices = {};
+  Object.keys(rawByLeg).forEach((k) => { perLegSlices[k] = rawByLeg[k].slice(0, limitPerLeg); });
+
+  const dataRaw = legFilter
+    ? (perLegSlices[legFilter] || [])
+    : rawBuilders.slice(0, limitPerLeg * Math.max(1, rootDirectLegs.length));
+
+  const neededIdentityIds = new Set();
+  rootDirectLegs.forEach((rl) => neededIdentityIds.add(rl.head.buyer_id));
+  const includeNeeded = (rb) => {
+    neededIdentityIds.add(rb.node.buyer_id);
+    if (rb.legA) neededIdentityIds.add(rb.legA.head_id);
+    if (rb.legB) neededIdentityIds.add(rb.legB.head_id);
+  };
+  Object.values(perLegSlices).forEach((list) => list.forEach(includeNeeded));
+  dataRaw.forEach(includeNeeded);
+
+  const identityMap = await loadIdentities([...neededIdentityIds]);
+
+  const formatted = new Map();
+  const toBuilder = (rb) => {
+    const cached = formatted.get(rb.node.buyer_id);
+    if (cached) return cached;
+
+    const { node, directCount, selfPv, totalPv, activeLegsCount, legA, legB, legStats } = rb;
+    const idRow = identityMap.get(node.buyer_id) || {};
+    const enrichedLegs = legStats.map((ls) => ({
+      ...ls,
+      head_name: identityMap.get(ls.head_id)?.name || ls.head_name
+    }));
+    const enrichedA = enrichedLegs.find((l) => l.leg === (legA?.leg || 'A')) || enrichedLegs[0];
+    const enrichedB = enrichedLegs.find((l) => l.leg === (legB?.leg || 'B')) || enrichedLegs[1];
+
+    const builder = {
+      buyer_id: node.buyer_id,
+      parent_id: node.parent_id,
+      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      mobile_no: pickMobile(idRow) || null,
+      district: idRow.district || null,
+      state: idRow.state || null,
+      highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
+      photo_url: pickPhoto(idRow),
+      root_leg: node.leg_letter,
+      root_leg_type: node.leg_type,
+      self_pv: selfPv,
+      total_pv: totalPv,
+      total_group_pv: totalPv,
+      leg_a_pv: enrichedA ? enrichedA.pv : 0,
+      leg_b_pv: enrichedB ? enrichedB.pv : 0,
+      leg_a_members: enrichedA ? enrichedA.members : 0,
+      leg_b_members: enrichedB ? enrichedB.members : 0,
+      active_legs_count: activeLegsCount,
+      total_legs_count: enrichedLegs.length,
+      children_count: directCount,
+      legA: enrichedA,
+      legB: enrichedB,
+      legs: enrichedLegs
+    };
+    formatted.set(node.buyer_id, builder);
+    return builder;
+  };
+
+  const buildersByLeg = {};
+  const rootLegsMeta = rootDirectLegs.map((rl) => {
+    const headIdentity = identityMap.get(rl.head.buyer_id) || {};
+    const legPv = round2(Math.max(safeNumber(rl.head.total_group_pv), round2(rl.pv)));
+    buildersByLeg[rl.letter] = (perLegSlices[rl.letter] || []).map(toBuilder);
+    return {
+      leg: rl.letter,
+      leg_type: `Leg ${rl.letter}`,
+      head_id: rl.head.buyer_id,
+      head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
+      total_pv: legPv,
+      total_members: rl.members,
+      builders_count: (rawByLeg[rl.letter] || []).length
+    };
+  });
+
+  return {
+    success: true,
+    selectedMonthKey: monthKey,
+    isViewingPastMonth: isPastMonth,
+    hasSnapshotData,
+    rootLegs: rootLegsMeta,
+    byLeg: buildersByLeg,
+    count: rawBuilders.length,
+    data: dataRaw.map(toBuilder)
+  };
+}
+
 exports.getActiveBuilders = async (req, res) => {
   try {
     setNoStore(res);
@@ -2121,152 +2808,159 @@ exports.getActiveBuilders = async (req, res) => {
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
     const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
 
-    const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
-    const { legs: rootDirectLegs, members } = analyzeTree(tree, rootId, { useStoredLegForHeads: true });
-    const subtreeStats = computeSubtreeStats(tree, rootId);
+    const cacheKey = `${rootId}|builders|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
+    const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
+      computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+    );
 
-    const rawBuilders = [];
-    const neededIdentityIds = new Set();
-    rootDirectLegs.forEach((rl) => neededIdentityIds.add(rl.head.buyer_id));
-
-    for (let i = 0; i < members.length; i += 1) {
-      const node = members[i];
-      if (Number(node.status) === 0) continue;
-      if (legFilter && node.leg_letter !== legFilter) continue;
-
-      const directKids = tree.childrenMap.get(String(node.buyer_id)) || [];
-      if (directKids.length < 2) continue;
-
-      const orderedLegs = assignLegLetters(directKids, { useStoredLeg: false });
-      const legStats = orderedLegs.map(({ head, letter }) => {
-        const st = subtreeStats.get(String(head.buyer_id)) || { members: 1, active: 0, pv: 0, repurchase: 0 };
-        const effectivePv = round2(Math.max(safeNumber(head.total_group_pv), st.pv));
-        const effectiveRep = round2(st.repurchase);
-        return {
-          leg: letter,
-          leg_type: `Leg ${letter}`,
-          head_id: head.buyer_id,
-          head_name: head.name || `Associate #${head.buyer_id}`,
-          members: st.members,
-          total_members: st.members,
-          active_members: st.active,
-          pv: effectivePv,
-          total_pv: effectivePv,
-          repurchase_amt: effectiveRep,
-          has_business: effectivePv > 0 || effectiveRep > 0
-        };
-      });
-
-      const legsWithBusiness = legStats.filter((l) => l.members > 0 && l.has_business);
-      if (legsWithBusiness.length < 2) continue;
-
-      const legA = legStats.find((l) => l.leg === 'A') || legStats[0];
-      const legB = legStats.find((l) => l.leg === 'B') || legStats[1];
-      const combinedLegPv = round2(legStats.reduce((sum, l) => sum + l.pv, 0));
-      const selfPv = round2(node.self_pv);
-      const totalPv = round2(Math.max(safeNumber(node.total_group_pv), round2(combinedLegPv + selfPv)));
-
-      neededIdentityIds.add(node.buyer_id);
-      if (legA) neededIdentityIds.add(legA.head_id);
-      if (legB) neededIdentityIds.add(legB.head_id);
-
-      rawBuilders.push({
-        node,
-        directCount: directKids.length,
-        selfPv,
-        totalPv,
-        activeLegsCount: legsWithBusiness.length,
-        legA,
-        legB,
-        legStats
-      });
-    }
-
-    // Load identities ONLY for qualifying builders & leg heads (hundreds, not 56,000+)
-    const identityMap = await loadIdentities([...neededIdentityIds]);
-
-    const buildersByLeg = {};
-    const rootLegsMeta = rootDirectLegs.map((rl) => {
-      buildersByLeg[rl.letter] = [];
-      const headIdentity = identityMap.get(rl.head.buyer_id) || {};
-      const legPv = round2(Math.max(safeNumber(rl.head.total_group_pv), round2(rl.pv)));
-      return {
-        leg: rl.letter,
-        leg_type: `Leg ${rl.letter}`,
-        head_id: rl.head.buyer_id,
-        head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
-        total_pv: legPv,
-        total_members: rl.members,
-        builders_count: 0
-      };
-    });
-
-    const allBuilders = rawBuilders.map(({ node, directCount, selfPv, totalPv, activeLegsCount, legA, legB, legStats }) => {
-      const idRow = identityMap.get(node.buyer_id) || {};
-      const enrichedLegs = legStats.map((ls) => ({
-        ...ls,
-        head_name: identityMap.get(ls.head_id)?.name || ls.head_name
-      }));
-      const enrichedA = enrichedLegs.find((l) => l.leg === (legA?.leg || 'A')) || enrichedLegs[0];
-      const enrichedB = enrichedLegs.find((l) => l.leg === (legB?.leg || 'B')) || enrichedLegs[1];
-
-      const builder = {
-        buyer_id: node.buyer_id,
-        parent_id: node.parent_id,
-        name: idRow.name || node.name || `Associate #${node.buyer_id}`,
-        mobile_no: pickMobile(idRow) || null,
-        district: idRow.district || null,
-        state: idRow.state || null,
-        highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
-        photo_url: pickPhoto(idRow),
-        root_leg: node.leg_letter,
-        root_leg_type: node.leg_type,
-        self_pv: selfPv,
-        total_pv: totalPv,
-        total_group_pv: totalPv,
-        leg_a_pv: enrichedA ? enrichedA.pv : 0,
-        leg_b_pv: enrichedB ? enrichedB.pv : 0,
-        leg_a_members: enrichedA ? enrichedA.members : 0,
-        leg_b_members: enrichedB ? enrichedB.members : 0,
-        active_legs_count: activeLegsCount,
-        total_legs_count: enrichedLegs.length,
-        children_count: directCount,
-        legA: enrichedA,
-        legB: enrichedB,
-        legs: enrichedLegs
-      };
-
-      if (!buildersByLeg[node.leg_letter]) buildersByLeg[node.leg_letter] = [];
-      buildersByLeg[node.leg_letter].push(builder);
-      return builder;
-    });
-
-    const sortBuilders = (a, b) =>
-      b.total_pv - a.total_pv ||
-      b.active_legs_count - a.active_legs_count ||
-      a.buyer_id - b.buyer_id;
-
-    allBuilders.sort(sortBuilders);
-    for (const rl of rootLegsMeta) {
-      const list = buildersByLeg[rl.leg] || [];
-      list.sort(sortBuilders);
-      rl.builders_count = list.length;
-      buildersByLeg[rl.leg] = list.slice(0, limitPerLeg);
-    }
-
-    return sendSafe(res, 200, {
-      success: true,
-      selectedMonthKey: monthKey,
-      isViewingPastMonth: isPastMonth,
-      hasSnapshotData,
-      rootLegs: rootLegsMeta,
-      byLeg: buildersByLeg,
-      count: allBuilders.length,
-      data: legFilter ? (buildersByLeg[legFilter] || []) : allBuilders.slice(0, limitPerLeg * Math.max(1, rootLegsMeta.length))
-    });
+    return sendSafe(res, 200, payload);
   } catch (error) {
     console.error('Error in getActiveBuilders:', error.message);
     return sendSafe(res, 500, { success: false, message: 'Failed to load active network builders.' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /active-purchasers/:buyerId  (Total + Leg-wise Count & Full Buyers List)
+// Identities are loaded ONLY for the purchasers that are actually returned.
+// ---------------------------------------------------------------------------
+async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
+  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
+  const { rootNode, legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
+
+  const rootSelfActive = Boolean(rootNode && classifyNode(rootNode) === 'active');
+
+  const sortPurchasers = (a, b) =>
+    b.self_pv - a.self_pv ||
+    b.repurchase_amt - a.repurchase_amt ||
+    a.buyer_id - b.buyer_id;
+
+  const allSorted = members.filter((m) => m.kind === 'active').sort(sortPurchasers);
+
+  // Walking the globally sorted list keeps every per-leg list sorted for free.
+  const nodesByLeg = {};
+  rootDirectLegs.forEach((rl) => { nodesByLeg[rl.letter] = []; });
+  for (const node of allSorted) {
+    if (!nodesByLeg[node.leg_letter]) nodesByLeg[node.leg_letter] = [];
+    nodesByLeg[node.leg_letter].push(node);
+  }
+
+  const legSlices = {};
+  Object.keys(nodesByLeg).forEach((k) => { legSlices[k] = nodesByLeg[k].slice(0, limitPerLeg); });
+
+  let responseNodes;
+  let responseIsSelfOnly = false;
+  if (legFilter === 'SELF') {
+    responseNodes = [];
+    responseIsSelfOnly = true;
+  } else if (legFilter && legFilter !== 'ALL') {
+    responseNodes = legSlices[legFilter] || [];
+  } else {
+    responseNodes = allSorted.slice(0, rootSelfActive ? Math.max(limitPerLeg - 1, 0) : limitPerLeg);
+  }
+
+  const neededIds = new Set();
+  if (rootSelfActive) neededIds.add(rootNode.buyer_id);
+  rootDirectLegs.forEach((rl) => neededIds.add(rl.head.buyer_id));
+  Object.values(legSlices).forEach((list) => list.forEach((n) => neededIds.add(n.buyer_id)));
+  responseNodes.forEach((n) => neededIds.add(n.buyer_id));
+
+  const identityMap = await loadIdentities([...neededIds]);
+
+  const formatPurchaser = (node, legLetter, legLabelText) => {
+    const idRow = identityMap.get(node.buyer_id) || {};
+    const kidsCount = Math.max((tree.childrenMap.get(String(node.buyer_id)) || []).length, node.children_count || 0);
+    return {
+      buyer_id: node.buyer_id,
+      parent_id: node.parent_id,
+      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      mobile_no: pickMobile(idRow) || null,
+      district: idRow.district || null,
+      state: idRow.state || null,
+      highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
+      photo_url: pickPhoto(idRow),
+      root_leg: legLetter,
+      leg_type: legLabelText,
+      self_pv: round2(node.self_pv),
+      current_pv: round2(node.self_pv),
+      repurchase_amt: round2(node.repurchase_amt),
+      children_count: kidsCount,
+      status: node.status
+    };
+  };
+
+  const formatted = new Map();
+  const formatMember = (node) => {
+    let item = formatted.get(node.buyer_id);
+    if (!item) {
+      item = formatPurchaser(node, node.leg_letter, node.leg_type);
+      formatted.set(node.buyer_id, item);
+    }
+    return item;
+  };
+
+  const byLeg = {};
+  const rootLegsMeta = rootDirectLegs.map((rl) => {
+    const headIdentity = identityMap.get(rl.head.buyer_id) || {};
+    const legPv = round2(Math.max(safeNumber(rl.head.total_group_pv), round2(rl.pv)));
+    byLeg[rl.letter] = (legSlices[rl.letter] || []).map(formatMember);
+    return {
+      leg: rl.letter,
+      leg_type: `Leg ${rl.letter}`,
+      head_id: rl.head.buyer_id,
+      head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
+      total_pv: legPv,
+      total_members: rl.members,
+      active_purchasers: (nodesByLeg[rl.letter] || []).length
+    };
+  });
+
+  const selfPurchaser = rootSelfActive ? formatPurchaser(rootNode, 'SELF', 'Self') : null;
+
+  let responseData;
+  if (responseIsSelfOnly) {
+    responseData = selfPurchaser ? [selfPurchaser] : [];
+  } else if (legFilter && legFilter !== 'ALL') {
+    responseData = responseNodes.map(formatMember);
+  } else {
+    const downline = responseNodes.map(formatMember);
+    responseData = selfPurchaser ? [selfPurchaser, ...downline] : downline;
+  }
+
+  return {
+    success: true,
+    selectedMonthKey: monthKey,
+    isViewingPastMonth: isPastMonth,
+    hasSnapshotData,
+    totalActivePurchasers: allSorted.length + (rootSelfActive ? 1 : 0),
+    downlineActivePurchasers: allSorted.length,
+    selfPurchased: rootSelfActive,
+    selfPurchaser,
+    rootLegs: rootLegsMeta,
+    byLeg,
+    data: responseData.slice(0, limitPerLeg)
+  };
+}
+
+exports.getActivePurchasers = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
+    if (!rootId) return undefined;
+
+    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
+    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 3000);
+
+    const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
+    const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
+      computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+    );
+
+    return sendSafe(res, 200, payload);
+  } catch (error) {
+    console.error('Error in getActivePurchasers:', error.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to load active purchasers.' });
   }
 };
 
@@ -2313,7 +3007,7 @@ exports.getAssistantQuery = async (req, res) => {
     const tree = await loadTree(rootId);
     if (res.headersSent || res.writableEnded) return undefined;
 
-    const { members } = analyzeTree(tree, rootId);
+    const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
     if (members.length === 0) {
       return sendSafe(res, 200, { success: true, months: monthLabels, monthKeys, count: 0, data: [] });
     }
@@ -2340,14 +3034,19 @@ exports.getAssistantQuery = async (req, res) => {
     const candidateIds = candidates.map((n) => n.buyer_id);
     const snapshotMap = new Map();
 
-    const [identityMap] = await Promise.all([
-      loadIdentities(candidateIds),
-      (async () => {
-        for (const part of chunk(candidateIds, 1000)) {
-          const snaps = await MemberMonthlySnapshot.findAll({
-            where: { buyer_id: part, month_key: monthKeys },
-            raw: true
-          }).catch(() => []);
+    const loadSnapshots = async () => {
+      if (!MemberMonthlySnapshot) return;
+      const parts = chunk(candidateIds, 1000);
+      for (let i = 0; i < parts.length; i += 4) {
+        const results = await Promise.all(
+          parts.slice(i, i + 4).map((part) =>
+            MemberMonthlySnapshot.findAll({
+              where: { buyer_id: part, month_key: monthKeys },
+              raw: true
+            }).catch(() => [])
+          )
+        );
+        for (const snaps of results) {
           snaps.forEach((s) => {
             const id = Number(s.buyer_id);
             if (!snapshotMap.has(id)) snapshotMap.set(id, {});
@@ -2357,7 +3056,12 @@ exports.getAssistantQuery = async (req, res) => {
             };
           });
         }
-      })()
+      }
+    };
+
+    const [identityMap] = await Promise.all([
+      loadIdentities(candidateIds),
+      loadSnapshots()
     ]);
 
     if (res.headersSent || res.writableEnded) return undefined;
@@ -2431,7 +3135,8 @@ exports.getAssistantQuery = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /member/:buyerId  (Supports ?monthKey=YYYYMM)
+// GET /member/:buyerId  (Instant Profile — O(depth) leg resolution, no full-tree scan,
+// portal enrichment strictly in the background AFTER the response is sent)
 // ---------------------------------------------------------------------------
 exports.getMemberFullProfile = async (req, res) => {
   try {
@@ -2446,130 +3151,123 @@ exports.getMemberFullProfile = async (req, res) => {
       return sendSafe(res, 404, { success: false, message: 'Member not found in your tree.' });
     }
 
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
-    const { tree, isPastMonth, monthKey: activeMonthKey } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
-    const { members } = analyzeTree(tree, rootId);
-    const targetNode = tree.nodeMap.get(String(memberId)) || null;
-    const memberMeta = members.find((m) => Number(m.buyer_id) === Number(memberId)) || null;
+    const { currentKey } = getCurrentAndClosedMonthKeys();
+    const cleanKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
+    const activeMonthKey = isPastMonth ? cleanKey : currentKey;
 
-    const now = new Date();
-    const baseYear = isPastMonth ? parseInt(activeMonthKey.slice(0, 4), 10) : now.getFullYear();
-    const baseMonthIdx = isPastMonth ? parseInt(activeMonthKey.slice(4, 6), 10) - 1 : now.getMonth();
+    // Structure is month-independent: always use the cached base tree. Past-month PV values
+    // are overlaid for only the handful of nodes this profile needs.
+    const tree = await loadTree(rootId);
+    const targetNodeBase = tree.nodeMap.get(String(memberId)) || null;
+    const isRootMember = Number(memberId) === Number(rootId);
+    const legLetter = findRootLegLetter(tree, rootId, memberId);
+
+    const baseYear = isPastMonth ? parseInt(activeMonthKey.slice(0, 4), 10) : new Date().getFullYear();
+    const baseMonthIdx = isPastMonth ? parseInt(activeMonthKey.slice(4, 6), 10) - 1 : new Date().getMonth();
     const monthStart = new Date(baseYear, baseMonthIdx, 1);
     const nextMonthStart = new Date(baseYear, baseMonthIdx + 1, 1);
 
     const directKidsOfTarget = tree.childrenMap.get(String(memberId)) || [];
-    const isRootMember = Number(memberId) === Number(rootId);
     const orderedLocalLegs = assignLegLetters(directKidsOfTarget, { useStoredLeg: isRootMember });
 
-    const legBuckets = new Map();
-    const childOwnership = new Map();
-
+    const legBuckets = new Map(); // head buyer_id -> bucket
     orderedLocalLegs.forEach(({ head: kid, letter: code }) => {
-      const bucket = {
+      legBuckets.set(kid.buyer_id, {
         legCode: code,
         legLabel: `Leg ${code}`,
         headId: kid.buyer_id,
         headName: kid.name || `Associate #${kid.buyer_id}`,
         count: 0,
         joinings: []
-      };
-      legBuckets.set(String(kid.buyer_id), bucket);
-
-      const q = [String(kid.buyer_id)];
-      const seen = new Set([String(memberId)]);
-      for (let qi = 0; qi < q.length; qi += 1) {
-        const currId = q[qi];
-        if (seen.has(currId)) continue;
-        seen.add(currId);
-        childOwnership.set(currId, String(kid.buyer_id));
-
-        const subKids = tree.childrenMap.get(currId) || [];
-        for (const sk of subKids) {
-          const skId = String(sk.buyer_id);
-          if (!seen.has(skId)) q.push(skId);
-        }
-      }
+      });
     });
 
-    // Load target + parent + direct leg heads + recent month joiners (avoids loading 56k identities)
+    // Load target + parent + direct leg heads + recent-month joiners only.
     const coreIds = new Set([memberId]);
-    if (targetNode?.parent_id) coreIds.add(targetNode.parent_id);
+    if (targetNodeBase?.parent_id) coreIds.add(targetNodeBase.parent_id);
     directKidsOfTarget.forEach((k) => coreIds.add(k.buyer_id));
 
-    const [identityMap, recentJoinIdentities] = await Promise.all([
-      loadIdentities([...coreIds]),
-      loadRecentJoiningIdentities(monthStart)
+    const [coreMap, recentJoinMap] = await Promise.all([
+      withTimeout(loadIdentities([...coreIds]), 2500, new Map()),
+      loadRecentJoiningIdentities(monthStart, nextMonthStart)
     ]);
-    recentJoinIdentities.forEach((v, k) => {
+
+    const identityMap = new Map(coreMap);
+    recentJoinMap.forEach((v, k) => {
       if (!identityMap.has(k)) identityMap.set(k, v);
     });
 
-    const discoveredDescIds = [];
-    for (const descId of childOwnership.keys()) {
-      const dn = tree.nodeMap.get(descId);
-      if (dn && Number(dn.is_baseline ?? 1) === 0 && dn.discovered_at && !identityMap.has(dn.buyer_id)) {
-        discoveredDescIds.push(dn.buyer_id);
+    const identity = identityMap.get(memberId) || {};
+
+    // Candidate joiners for this month (join index + identities) – resolved to their
+    // owning leg by walking ancestors: O(candidates × depth), never O(65k).
+    const candidateIds = new Set(tree.joinIndex?.get(monthKeyOf(monthStart)) || []);
+    recentJoinMap.forEach((_, id) => candidateIds.add(id));
+
+    const resolveOwnerHead = (descId) => {
+      let cur = tree.nodeMap.get(String(descId));
+      for (let hop = 0; hop < 150 && cur; hop += 1) {
+        if (cur.parent_id === null || cur.parent_id === undefined) return null;
+        if (Number(cur.parent_id) === memberId) return cur.buyer_id;
+        cur = tree.nodeMap.get(String(cur.parent_id));
       }
-    }
-    if (discoveredDescIds.length > 0) {
-      const discMap = await loadIdentities(discoveredDescIds);
-      discMap.forEach((v, k) => identityMap.set(k, v));
-    }
+      return null;
+    };
 
-    let identity = identityMap.get(memberId) || {};
-
-    const enriched = !isPastMonth ? await enrichMemberIdentityFromPortal(rootId, memberId, identity) : null;
-    if (enriched) {
-      identity = {
-        ...identity,
-        name: identity.name || enriched.name,
-        proposer_id: identity.proposer_id || enriched.proposer_id,
-        proposer_name: identity.proposer_name || enriched.proposer_name,
-        sponsor_id: identity.sponsor_id || enriched.sponsor_id,
-        sponsor_name: identity.sponsor_name || enriched.sponsor_name,
-        mobile_no: pickMobile(identity) || enriched.mobile_no,
-        mobile: pickMobile(identity) || enriched.mobile_no,
-        district: identity.district || enriched.district,
-        state: identity.state || enriched.state,
-        tehsil: identity.tehsil || enriched.tehsil,
-        post_village: identity.post_village || enriched.post_village,
-        pincode: identity.pincode || enriched.pincode,
-        address: identity.address || enriched.address,
-        curr_pin: identity.curr_pin || enriched.curr_pin,
-        max_pin: identity.max_pin || enriched.max_pin,
-        highest_pin: identity.highest_pin || enriched.max_pin,
-        kyc_status: identity.kyc_status || enriched.kyc_status,
-        photo_url: pickPhoto(identity) || enriched.photo_url,
-        join_date: identity.join_date || enriched.join_date
-      };
+    const ownedDescendants = [];
+    if (legBuckets.size > 0) {
+      for (const descId of candidateIds) {
+        const descIdNum = Number(descId);
+        if (descIdNum === memberId) continue;
+        const ownerHead = resolveOwnerHead(descIdNum);
+        if (ownerHead === null || !legBuckets.has(ownerHead)) continue;
+        const descNode = tree.nodeMap.get(String(descIdNum));
+        if (!descNode) continue;
+        ownedDescendants.push({ descIdNum, ownerHead, descNode });
+      }
     }
 
     let raw = null;
-    if (!targetNode) {
-      const nodeRows = await select('SELECT * FROM rcm_downline_nodes WHERE buyer_id = :memberId LIMIT 1', { memberId });
+    if (!targetNodeBase) {
+      const nodeRows = await select('SELECT * FROM rcm_downline_nodes WHERE buyer_id = :memberId LIMIT 1', { memberId }).catch(() => []);
       raw = nodeRows[0] || null;
     }
-    const node = targetNode || (raw ? normalizeNode(raw, 0) : null);
+    const nodeBase = targetNodeBase || (raw ? normalizeNode(raw, 0) : null);
 
-    if (!identity.buyer_id && !identity.name && !node) {
+    if (!identity.buyer_id && !identity.name && !nodeBase) {
       return sendSafe(res, 404, { success: false, message: 'Member profile not found.' });
     }
 
-    const sponsorId = firstDefined(identity.sponsor_id, node?.sponsor_id, node?.parent_id) || null;
-    const proposerId = firstDefined(identity.proposer_id, node?.proposer_id) || null;
+    const sponsorId = firstDefined(identity.sponsor_id, nodeBase?.sponsor_id, nodeBase?.parent_id) || null;
+    const proposerId = firstDefined(identity.proposer_id, nodeBase?.proposer_id) || null;
+
+    const discoveredDescIds = [];
+    for (const { descIdNum, descNode } of ownedDescendants) {
+      if (Number(descNode.is_baseline ?? 1) === 0 && descNode.discovered_at && !identityMap.has(descIdNum)) {
+        discoveredDescIds.push(descIdNum);
+      }
+    }
 
     const extraLookupIds = [];
-    if (sponsorId && !identityMap.has(Number(sponsorId)) && !tree.nodeMap.has(String(sponsorId))) {
-      extraLookupIds.push(Number(sponsorId));
+    for (const refId of [sponsorId, proposerId]) {
+      if (!refId) continue;
+      const numId = Number(refId);
+      if (!identityMap.has(numId) && !tree.nodeMap.get(String(refId))?.name) extraLookupIds.push(numId);
     }
-    if (proposerId && !identityMap.has(Number(proposerId)) && !tree.nodeMap.has(String(proposerId))) {
-      extraLookupIds.push(Number(proposerId));
-    }
-    if (extraLookupIds.length > 0) {
-      const extraMap = await loadIdentities(extraLookupIds);
-      extraMap.forEach((v, k) => identityMap.set(k, v));
-    }
+
+    const snapshotIds = isPastMonth ? [memberId, ...ownedDescendants.map((d) => d.descIdNum)] : [];
+
+    const [discMap, extraMap, snapMap] = await Promise.all([
+      discoveredDescIds.length > 0 ? withTimeout(loadIdentities(discoveredDescIds), 2500, new Map()) : Promise.resolve(new Map()),
+      extraLookupIds.length > 0 ? withTimeout(loadIdentities(extraLookupIds), 2000, new Map()) : Promise.resolve(new Map()),
+      isPastMonth ? withTimeout(loadSnapshotMapForIds(snapshotIds, activeMonthKey), 2500, new Map()) : Promise.resolve(new Map())
+    ]);
+    discMap.forEach((v, k) => identityMap.set(k, v));
+    extraMap.forEach((v, k) => identityMap.set(k, v));
+
+    const effective = (n) => (n && isPastMonth ? overlaySnapshot(n, snapMap.get(n.buyer_id) || null) : n);
+    const node = effective(nodeBase);
 
     const resolvePersonName = (id, explicitName) => {
       if (explicitName) return explicitName;
@@ -2578,23 +3276,21 @@ exports.getMemberFullProfile = async (req, res) => {
       return identityMap.get(numId)?.name || tree.nodeMap.get(String(id))?.name || null;
     };
 
-    const sponsorName = resolvePersonName(sponsorId, firstDefined(identity.sponsor_name, node?.sponsor_name));
-    const proposerName = resolvePersonName(proposerId, firstDefined(identity.proposer_name, node?.proposer_name));
+    const sponsorName = resolvePersonName(sponsorId, firstDefined(identity.sponsor_name, nodeBase?.sponsor_name));
+    const proposerName = resolvePersonName(proposerId, firstDefined(identity.proposer_name, nodeBase?.proposer_name));
 
-    for (const [descId, ownerChildId] of childOwnership.entries()) {
-      const descIdNum = Number(descId);
+    for (const { descIdNum, ownerHead, descNode: descNodeBase } of ownedDescendants) {
       const descIdentity = identityMap.get(descIdNum) || {};
-      const descNode = tree.nodeMap.get(descId);
-
-      const joinInfo = resolveEffectiveJoinDate(descIdentity, descNode);
+      const joinInfo = resolveEffectiveJoinDate(descIdentity, descNodeBase);
       if (!joinInfo) continue;
 
       const joined = joinInfo.date;
       if (joined < monthStart || joined >= nextMonthStart) continue;
 
-      const bucket = legBuckets.get(ownerChildId);
+      const bucket = legBuckets.get(ownerHead);
       if (!bucket) continue;
 
+      const descNode = effective(descNodeBase);
       const descSponsorId = firstDefined(descIdentity.sponsor_id, descNode?.sponsor_id, descNode?.parent_id) || null;
       const descProposerId = firstDefined(descIdentity.proposer_id, descNode?.proposer_id) || null;
 
@@ -2638,10 +3334,9 @@ exports.getMemberFullProfile = async (req, res) => {
 
     const name = identity.name || node?.name || `Associate #${memberId}`;
     const terminated = node && node.status === 0;
-    const legLetter = memberMeta?.leg_letter || (isRootMember ? 'ROOT' : null);
     const actualDirectCount = Math.max(directKidsOfTarget.length, node ? node.children_count : 0);
 
-    return sendSafe(res, 200, {
+    const sent = sendSafe(res, 200, {
       success: true,
       data: {
         buyer_id: memberId,
@@ -2688,6 +3383,11 @@ exports.getMemberFullProfile = async (req, res) => {
         }
       }
     });
+
+    // Portal enrichment runs strictly AFTER the response has been written.
+    if (!isPastMonth) scheduleMemberEnrichment(rootId, memberId, identity);
+
+    return sent;
   } catch (error) {
     console.error('Error in getMemberFullProfile:', error.message);
     return sendSafe(res, 500, { success: false, message: 'Failed to load member profile.' });
@@ -2695,148 +3395,179 @@ exports.getMemberFullProfile = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /search  (Supports ?monthKey=YYYYMM)
+// GET /search  (Pure in-memory ranked search — zero full-table scans, zero 504s)
+// Rank: exact ID -> prefix ID -> exact name -> prefix name -> token match -> compact match
 // ---------------------------------------------------------------------------
-exports.searchLifelines = async (req, res) => {
-  setNoStore(res);
-  const rootId = resolveRoot(req, res, req.query.rootBuyerId || req.query.rootBuyerID || req.query.buyerId);
-  if (!rootId) return undefined;
+async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
+  const tree = await loadTree(rootId);
+  const index = getSearchIndex(tree);
 
-  const rawQ = String(req.query.q || req.query.search || req.query.query || '').trim();
-  if (!rawQ) return sendSafe(res, 400, { success: false, message: 'Search query is required.' });
-
-  const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
-  const limit = Math.min(Math.max(safeNumber(req.query.limit, 20), 1), 50);
-  const compactQ = rawQ.toLowerCase().replace(/[^a-z0-9]/g, '');
   const qLower = rawQ.toLowerCase();
+  const compactQ = qLower.replace(/[^a-z0-9]/g, '');
   const qTokens = qLower.split(/\s+/).filter(Boolean);
   const digitsOnly = rawQ.replace(/\D/g, '');
+  const isNumericQuery = /^\d+$/.test(rawQ);
 
+  const scored = [];
+  for (let i = 0; i < index.length; i += 1) {
+    const e = index[i];
+    let rank = -1;
+
+    if (e.id === qLower) {
+      rank = 0;
+    } else if (isNumericQuery && e.id.startsWith(qLower)) {
+      rank = 1;
+    } else if (e.nameLower && e.nameLower === qLower) {
+      rank = 2;
+    } else if (e.nameLower && (e.nameLower.startsWith(qLower) || (compactQ && e.compactName.startsWith(compactQ)))) {
+      rank = 3;
+    } else {
+      let allTokens = qTokens.length > 0;
+      for (let t = 0; t < qTokens.length; t += 1) {
+        const tok = qTokens[t];
+        if (!(e.nameLower.includes(tok) || e.id.includes(tok))) {
+          allTokens = false;
+          break;
+        }
+      }
+      if (allTokens) rank = 4;
+      else if (compactQ && e.compactName.includes(compactQ)) rank = 5;
+    }
+
+    if (rank !== -1) scored.push({ node: e.node, rank });
+  }
+
+  // Lightweight indexed fallback: ONLY full-ish mobile numbers, ONLY when nothing matched.
+  if (scored.length === 0 && digitsOnly.length >= 6 && RcmIdentity && RcmIdentity.rawAttributes) {
+    const mobileAttr = RcmIdentity.rawAttributes.mobile_no
+      ? 'mobile_no'
+      : (RcmIdentity.rawAttributes.mobile ? 'mobile' : null);
+    if (mobileAttr) {
+      const mobileKey = digitsOnly.length > 10 ? digitsOnly.slice(-10) : digitsOnly;
+      const extraRows = await withTimeout(
+        RcmIdentity.findAll({
+          where: { [mobileAttr]: { [Op.like]: `${mobileKey}%` } },
+          attributes: ['buyer_id'],
+          limit: 20,
+          raw: true
+        }),
+        1500,
+        []
+      );
+      const seenIds = new Set();
+      for (const r of extraRows) {
+        const id = Number(r.buyer_id);
+        if (seenIds.has(id)) continue;
+        const node = tree.nodeMap.get(String(id));
+        if (node) {
+          seenIds.add(id);
+          scored.push({ node, rank: 4 });
+        }
+      }
+    }
+  }
+
+  scored.sort((a, b) =>
+    a.rank - b.rank ||
+    b.node.self_pv - a.node.self_pv ||
+    b.node.total_group_pv - a.node.total_group_pv ||
+    a.node.buyer_id - b.node.buyer_id
+  );
+
+  const baseMatched = scored.slice(0, limit).map((s) => s.node);
+  const matchedIds = baseMatched.map((n) => n.buyer_id);
+
+  const { currentKey } = getCurrentAndClosedMonthKeys();
+  const isPastMonth = Boolean(requestedMonthKey && requestedMonthKey !== currentKey);
+
+  // Identities ONLY for the final top matches (<= 30 rows); past-month PVs overlaid for them only.
+  const [matchedIdentities, snapMap] = await Promise.all([
+    withTimeout(loadIdentities(matchedIds), 2500, new Map()),
+    isPastMonth ? withTimeout(loadSnapshotMapForIds(matchedIds, requestedMonthKey), 2500, new Map()) : Promise.resolve(new Map())
+  ]);
+
+  const rootHeads = tree.childrenMap.get(String(rootId)) || [];
+  const rootLegMap = new Map(
+    assignLegLetters(rootHeads, { useStoredLeg: true }).map((h) => [Number(h.head.buyer_id), h.letter])
+  );
+
+  const filtered = baseMatched.map((baseNode) => {
+    const node = isPastMonth ? overlaySnapshot(baseNode, snapMap.get(baseNode.buyer_id) || null) : baseNode;
+    const idRow = matchedIdentities.get(node.buyer_id) || {};
+    const pin = pickPin(idRow) || 'ASSOCIATE BUYER';
+    const actualKids = Math.max((tree.childrenMap.get(String(node.buyer_id)) || []).length, node.children_count || 0);
+    const legLetter = findRootLegLetter(tree, rootId, node.buyer_id, rootLegMap);
+
+    return {
+      id: node.buyer_id,
+      buyer_id: node.buyer_id,
+      parent_id: node.parent_id,
+      depth: node.depth,
+      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      highest_pin: pin,
+      curr_pin: idRow.curr_pin || pin,
+      max_pin: idRow.max_pin || pin,
+      mobile_no: pickMobile(idRow) || null,
+      district: idRow.district || null,
+      state: idRow.state || null,
+      leg_letter: legLetter,
+      leg_type: legLetter && legLetter !== 'ROOT' ? `Leg ${legLetter}` : (node.leg_type || null),
+      level: node.level ?? node.depth,
+      status: node.status,
+      statusLabel: node.status === 1 ? 'ACTIVE' : 'TERMINATED',
+      self_pv: round2(node.self_pv),
+      current_pv: round2(node.self_pv),
+      repurchase_amt: round2(node.repurchase_amt),
+      total_group_pv: round2(node.total_group_pv),
+      children_count: actualKids,
+      direct_referrals: actualKids,
+      has_children: actualKids > 0,
+      photo_url: pickPhoto(idRow)
+    };
+  });
+
+  let selectedPath = null;
+  if (filtered.length === 1 && digitsOnly && String(filtered[0].buyer_id) === digitsOnly) {
+    try {
+      selectedPath = await buildAncestorPath(rootId, filtered[0].buyer_id, requestedMonthKey);
+    } catch {
+      selectedPath = null;
+    }
+  }
+
+  return { success: true, data: filtered, selectedPath };
+}
+
+exports.searchLifelines = async (req, res) => {
+  setNoStore(res);
+  let rootId = null;
+  let rawQ = '';
+  let limit = 20;
   try {
-    const { tree, monthKey: activeMonthKey } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
-    if (res.headersSent || res.writableEnded) return undefined;
+    rootId = resolveRoot(req, res, req.query.rootBuyerId || req.query.rootBuyerID || req.query.buyerId);
+    if (!rootId) return undefined;
 
-    const { members } = analyzeTree(tree, rootId);
-    const legMap = new Map(members.map((m) => [m.buyer_id, m.leg_type]));
+    rawQ = String(req.query.q || req.query.search || req.query.query || '').trim().slice(0, 64);
+    if (!rawQ) return sendSafe(res, 400, { success: false, message: 'Search query is required.' });
 
-    const allNodes = [tree.nodeMap.get(String(rootId)), ...members].filter(Boolean);
-    const preIdentities = await loadIdentities(allNodes.map((n) => n.buyer_id));
+    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    limit = Math.min(Math.max(Math.floor(safeNumber(req.query.limit, 20)), 1), 30);
 
-    const scored = [];
-    for (const node of allNodes) {
-      const idRow = preIdentities.get(node.buyer_id) || {};
-      const idStr = String(node.buyer_id);
-      const nameStr = String(idRow.name || node.name || '');
-      const nameLower = nameStr.toLowerCase();
-      const compactName = nameLower.replace(/[^a-z0-9]/g, '');
-      const mobileStr = String(pickMobile(idRow) || '').replace(/\D/g, '');
-      const districtLower = String(idRow.district || '').toLowerCase();
-      const combinedLower = `${idStr} ${nameLower} ${districtLower}`;
-
-      let rank = -1;
-      if (digitsOnly && digitsOnly === rawQ) {
-        if (idStr === digitsOnly) rank = 0;
-        else if (idStr.startsWith(digitsOnly)) rank = 1;
-        else if (idStr.includes(digitsOnly)) rank = 2;
-        else if (mobileStr && mobileStr.includes(digitsOnly)) rank = 3;
-      }
-
-      if (rank === -1) {
-        if (nameLower === qLower || idStr === qLower) rank = 0;
-        else if (nameLower.startsWith(qLower) || (compactQ && compactName.startsWith(compactQ))) rank = 1;
-        else if (qTokens.length > 0 && qTokens.every((t) => combinedLower.includes(t))) rank = 2;
-        else if (compactQ && compactName.includes(compactQ)) rank = 3;
-        else if (digitsOnly && (idStr.includes(digitsOnly) || (mobileStr && mobileStr.includes(digitsOnly)))) rank = 4;
-      }
-
-      if (rank !== -1) {
-        scored.push({ node, rank });
-      }
-    }
-
-    scored.sort((a, b) =>
-      a.rank - b.rank ||
-      b.node.total_group_pv - a.node.total_group_pv ||
-      b.node.pv - a.node.pv ||
-      a.node.buyer_id - b.node.buyer_id
+    const cacheKey = `${rootId}|search|${requestedMonthKey || 'live'}|${limit}|${rawQ.toLowerCase()}`;
+    const payload = await cachedCompute(cacheKey, SEARCH_CACHE_TTL_MS, () =>
+      runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey })
     );
 
-    const matchedNodes = scored.slice(0, limit).map((s) => s.node);
-
-    const filtered = await Promise.all(
-      matchedNodes.map(async (node) => {
-        const idRow = preIdentities.get(node.buyer_id) || {};
-        const pin = pickPin(idRow) || 'ASSOCIATE BUYER';
-        const actualKids = Math.max((tree.childrenMap.get(String(node.buyer_id)) || []).length, node.children_count || 0);
-
-        const sub = analyzeTree(tree, node.buyer_id, { useStoredLegForHeads: Number(node.buyer_id) === Number(rootId) });
-        const subLegs = sub.legs.map((l) => ({
-          leg: l.letter,
-          leg_type: `Leg ${l.letter}`,
-          head_id: l.head.buyer_id,
-          head_name: preIdentities.get(l.head.buyer_id)?.name || l.head.name || `Associate #${l.head.buyer_id}`,
-          pv: round2(Math.max(safeNumber(l.head.total_group_pv), round2(l.pv))),
-          repurchase_amt: round2(l.repurchase),
-          members: l.members,
-          active_members: l.active
-        }));
-
-        const subJoinings = sub.members.filter((m) => {
-          const jd = resolveEffectiveJoinDate(preIdentities.get(m.buyer_id) || {}, m);
-          return jd && monthKeyOf(jd.date) === activeMonthKey;
-        }).length;
-
-        return {
-          id: node.buyer_id,
-          buyer_id: node.buyer_id,
-          parent_id: node.parent_id,
-          depth: node.depth,
-          name: idRow.name || node.name || `Associate #${node.buyer_id}`,
-          highest_pin: pin,
-          curr_pin: idRow.curr_pin || pin,
-          max_pin: idRow.max_pin || pin,
-          mobile_no: pickMobile(idRow) || null,
-          district: idRow.district || null,
-          state: idRow.state || null,
-          leg_type: legMap.get(node.buyer_id) || node.leg_type || null,
-          level: node.level ?? node.depth,
-          status: node.status,
-          statusLabel: node.status === 1 ? 'ACTIVE' : 'TERMINATED',
-          self_pv: round2(node.self_pv),
-          current_pv: round2(node.self_pv),
-          repurchase_amt: round2(node.repurchase_amt),
-          total_group_pv: round2(Math.max(safeNumber(node.total_group_pv), round2(sub.totals.pv + node.self_pv))),
-          total_team: sub.totals.members,
-          active_members: sub.totals.active,
-          current_month_new_joinings: subJoinings,
-          legs: subLegs,
-          legA: subLegs[0] || null,
-          legB: subLegs[1] || null,
-          children_count: actualKids,
-          direct_referrals: actualKids,
-          has_children: actualKids > 0,
-          photo_url: pickPhoto(idRow)
-        };
-      })
-    );
-
-    if (res.headersSent || res.writableEnded) return undefined;
-
-    let selectedPath = null;
-    if (filtered.length === 1 && digitsOnly && String(filtered[0].buyer_id) === digitsOnly) {
-      try {
-        selectedPath = await buildAncestorPath(rootId, filtered[0].buyer_id, requestedMonthKey);
-      } catch {
-        selectedPath = null;
-      }
-    }
-
-    return sendSafe(res, 200, { success: true, data: filtered, selectedPath });
+    return sendSafe(res, 200, payload);
   } catch (error) {
     if (res.headersSent || res.writableEnded) return undefined;
     console.warn('Search fallback triggered:', error.message);
     try {
-      const helperRes = await searchLifelineMembers({ rootBuyerId: rootId, searchQuery: rawQ, limit });
+      const helperRes = await withTimeout(
+        searchLifelineMembers({ rootBuyerId: rootId, searchQuery: rawQ, limit }),
+        3000,
+        []
+      );
       return sendSafe(res, 200, { success: true, data: Array.isArray(helperRes) ? helperRes : [], selectedPath: null });
     } catch {
       return sendSafe(res, 200, { success: true, data: [], selectedPath: null });
@@ -2863,69 +3594,74 @@ exports.getMemberPath = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /territory/:buyerId
+// GET /territory/:buyerId  (heavy aggregate: cached + single-flight)
 // ---------------------------------------------------------------------------
+async function computeTerritorySummary(rootId) {
+  const tree = await loadTree(rootId);
+  const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
+  const ids = [rootId, ...members.map((m) => m.buyer_id)];
+  const identityMap = await loadIdentities(ids);
+  const pvMap = new Map(members.map((m) => [m.buyer_id, m.pv]));
+  const identity = identityMap.get(rootId) || {};
+
+  const territoriesMap = {};
+  let defaultLocalFocus = null;
+
+  identityMap.forEach((row) => {
+    const state = normalizeValue(row.state) || 'Unknown';
+    const district = normalizeValue(row.district) || 'Unknown';
+    const tehsil = normalizeValue(row.tehsil) || 'Unknown';
+    const postVillage = normalizeValue(row.post_village) || 'Unknown';
+    const key = `${state}|${district}|${tehsil}|${postVillage}`;
+
+    if (!territoriesMap[key]) {
+      territoriesMap[key] = { state, district, tehsil, post_village: postVillage, count: 0, total_pv: 0, members: [] };
+    }
+    const memberPv = pvMap.get(Number(row.buyer_id)) || 0;
+    territoriesMap[key].count += 1;
+    territoriesMap[key].total_pv += memberPv;
+    territoriesMap[key].members.push({
+      buyer_id: row.buyer_id, name: row.name, mobile_no: pickMobile(row) || null, pv: memberPv
+    });
+
+    if (identity.district && String(identity.district).toLowerCase() === district.toLowerCase()) {
+      if (!defaultLocalFocus || (identity.post_village && String(identity.post_village).toLowerCase() === postVillage.toLowerCase())) {
+        defaultLocalFocus = { state, district, tehsil, post_village: postVillage };
+      }
+    }
+  });
+
+  const territoryList = Object.values(territoriesMap)
+    .map((entry) => ({
+      ...entry,
+      priority: entry.post_village === identity.post_village ? 1 : entry.district === identity.district ? 2 : 3
+    }))
+    .sort((a, b) => a.priority - b.priority || b.total_pv - a.total_pv || b.count - a.count);
+
+  if (!defaultLocalFocus && territoryList.length > 0) defaultLocalFocus = territoryList[0];
+
+  const rows = [...identityMap.values()];
+  return {
+    success: true,
+    data: {
+      buyerId: rootId,
+      scopedRoot: rootId,
+      default_local_focus: defaultLocalFocus,
+      territories: territoryList,
+      uniqueStates: [...new Set(rows.map((r) => normalizeValue(r.state)).filter(Boolean))],
+      uniqueDistricts: [...new Set(rows.map((r) => normalizeValue(r.district)).filter(Boolean))]
+    }
+  };
+}
+
 exports.getTerritorySummary = async (req, res) => {
   try {
     setNoStore(res);
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const tree = await loadTree(rootId);
-    const { members } = analyzeTree(tree, rootId);
-    const ids = [rootId, ...members.map((m) => m.buyer_id)];
-    const identityMap = await loadIdentities(ids);
-    const pvMap = new Map(members.map((m) => [m.buyer_id, m.pv]));
-    const identity = identityMap.get(rootId) || {};
-
-    const territoriesMap = {};
-    let defaultLocalFocus = null;
-
-    identityMap.forEach((row) => {
-      const state = normalizeValue(row.state) || 'Unknown';
-      const district = normalizeValue(row.district) || 'Unknown';
-      const tehsil = normalizeValue(row.tehsil) || 'Unknown';
-      const postVillage = normalizeValue(row.post_village) || 'Unknown';
-      const key = `${state}|${district}|${tehsil}|${postVillage}`;
-
-      if (!territoriesMap[key]) {
-        territoriesMap[key] = { state, district, tehsil, post_village: postVillage, count: 0, total_pv: 0, members: [] };
-      }
-      const memberPv = pvMap.get(Number(row.buyer_id)) || 0;
-      territoriesMap[key].count += 1;
-      territoriesMap[key].total_pv += memberPv;
-      territoriesMap[key].members.push({
-        buyer_id: row.buyer_id, name: row.name, mobile_no: pickMobile(row) || null, pv: memberPv
-      });
-
-      if (identity.district && String(identity.district).toLowerCase() === district.toLowerCase()) {
-        if (!defaultLocalFocus || (identity.post_village && String(identity.post_village).toLowerCase() === postVillage.toLowerCase())) {
-          defaultLocalFocus = { state, district, tehsil, post_village: postVillage };
-        }
-      }
-    });
-
-    const territoryList = Object.values(territoriesMap)
-      .map((entry) => ({
-        ...entry,
-        priority: entry.post_village === identity.post_village ? 1 : entry.district === identity.district ? 2 : 3
-      }))
-      .sort((a, b) => a.priority - b.priority || b.total_pv - a.total_pv || b.count - a.count);
-
-    if (!defaultLocalFocus && territoryList.length > 0) defaultLocalFocus = territoryList[0];
-
-    const rows = [...identityMap.values()];
-    return sendSafe(res, 200, {
-      success: true,
-      data: {
-        buyerId: rootId,
-        scopedRoot: rootId,
-        default_local_focus: defaultLocalFocus,
-        territories: territoryList,
-        uniqueStates: [...new Set(rows.map((r) => normalizeValue(r.state)).filter(Boolean))],
-        uniqueDistricts: [...new Set(rows.map((r) => normalizeValue(r.district)).filter(Boolean))]
-      }
-    });
+    const payload = await cachedCompute(`${rootId}|territory`, HEAVY_CACHE_TTL_MS, () => computeTerritorySummary(rootId));
+    return sendSafe(res, 200, payload);
   } catch (error) {
     console.error('Error in getTerritorySummary:', error.message);
     return sendSafe(res, 500, { success: false, message: 'Failed to fetch territory summary.' });
@@ -2933,45 +3669,50 @@ exports.getTerritorySummary = async (req, res) => {
 };
 
 // ---------------------------------------------------------------------------
-// GET /followup/:buyerId
+// GET /followup/:buyerId  (cached + single-flight)
 // ---------------------------------------------------------------------------
+async function computeFollowupList(rootId) {
+  const tree = await loadTree(rootId);
+  const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
+  const inactive = members
+    .filter((m) => m.kind === 'inactive')
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+  const identityMap = await loadIdentities(inactive.map((m) => m.buyer_id));
+
+  const data = inactive.map((node) => {
+    const identity = identityMap.get(node.buyer_id) || {};
+    return {
+      buyer_id: node.buyer_id,
+      parent_id: node.parent_id,
+      depth: node.depth,
+      leg_type: node.leg_type,
+      status: node.status,
+      name: identity.name || node.name,
+      self_pv: node.self_pv,
+      current_pv: node.self_pv,
+      repurchase_amt: node.repurchase_amt,
+      mobile_no: pickMobile(identity) || null,
+      district: identity.district || null,
+      state: identity.state || null,
+      post_village: identity.post_village || null,
+      curr_pin: identity.curr_pin || null,
+      max_pin: identity.max_pin || null,
+      highest_pin: identity.highest_pin || 'ASSOCIATE BUYER',
+      photo_url: pickPhoto(identity)
+    };
+  });
+  return { success: true, data };
+}
+
 exports.getFollowupList = async (req, res) => {
   try {
     setNoStore(res);
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const tree = await loadTree(rootId);
-    const { members } = analyzeTree(tree, rootId);
-    const inactive = members
-      .filter((m) => m.kind === 'inactive')
-      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
-
-    const identityMap = await loadIdentities(inactive.map((m) => m.buyer_id));
-
-    const data = inactive.map((node) => {
-      const identity = identityMap.get(node.buyer_id) || {};
-      return {
-        buyer_id: node.buyer_id,
-        parent_id: node.parent_id,
-        depth: node.depth,
-        leg_type: node.leg_type,
-        status: node.status,
-        name: identity.name || node.name,
-        self_pv: node.self_pv,
-        current_pv: node.self_pv,
-        repurchase_amt: node.repurchase_amt,
-        mobile_no: pickMobile(identity) || null,
-        district: identity.district || null,
-        state: identity.state || null,
-        post_village: identity.post_village || null,
-        curr_pin: identity.curr_pin || null,
-        max_pin: identity.max_pin || null,
-        highest_pin: identity.highest_pin || 'ASSOCIATE BUYER',
-        photo_url: pickPhoto(identity)
-      };
-    });
-    return sendSafe(res, 200, { success: true, data });
+    const payload = await cachedCompute(`${rootId}|followup`, LIST_CACHE_TTL_MS * 2, () => computeFollowupList(rootId));
+    return sendSafe(res, 200, payload);
   } catch (error) {
     console.error('Error in getFollowupList:', error.message);
     return sendSafe(res, 200, { success: true, data: [] });
@@ -3020,6 +3761,9 @@ exports.updateCustomPhoto = async (req, res) => {
     member.updated_at = new Date();
     await member.save();
 
+    dropIdentityCache(targetId);
+    invalidateResponseCache(rootId);
+
     return sendSafe(res, 200, {
       success: true,
       message: 'Custom photo updated.',
@@ -3037,6 +3781,7 @@ exports.getOverview = exports.getLifelinesOverview;
 exports.getTreeChildren = exports.getLifelinesChildren;
 exports.getMemberDetail = exports.getMemberFullProfile;
 exports.assistantQuery = exports.getAssistantQuery;
+exports.activePurchasers = exports.getActivePurchasers;
 exports.getNewJoinings = getNewJoinings;
 exports.newJoinings = getNewJoinings;
 exports.getNewJoiningsList = getNewJoinings;
