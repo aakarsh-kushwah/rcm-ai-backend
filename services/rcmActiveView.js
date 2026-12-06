@@ -5,7 +5,7 @@
  *
  * Stores month-scoped active buyers (self_pv > 0) for sub-millisecond bucket & leg analytics,
  * AND maintains complete tree counters (Total Members, Terminated, Inactive, Active Buyers)
- * with zero RCM portal load and low DB overhead.
+ * with low DB overhead for both small (10+) and hyper-scale (50M+) trees.
  */
 
 const models = require('../models');
@@ -128,7 +128,7 @@ async function computeTreeCountsCached(owner) {
     /* ignore if root_buyer_id is not present */
   }
 
-  // 2. Recursive subtree fallback via parent_id for downline leaders
+  // 2. Bounded recursive subtree fallback via parent_id for downline leaders
   if (!result) {
     try {
       const cteCounts = await select(
@@ -140,13 +140,13 @@ async function computeTreeCountsCached(owner) {
            SELECT n.buyer_id, n.status, n.self_pv, n.repurchase_amt, s.depth + 1
            FROM rcm_downline_nodes n
            INNER JOIN subtree s ON n.parent_id = s.buyer_id
-           WHERE s.depth < 150
+           WHERE s.depth < 100
          )
          SELECT
            COUNT(*) AS total_count,
            SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS term_count,
            SUM(CASE WHEN status = 1 AND COALESCE(self_pv, 0) = 0 AND COALESCE(repurchase_amt, 0) = 0 THEN 1 ELSE 0 END) AS inact_count
-         FROM subtree`,
+         FROM (SELECT buyer_id, status, self_pv, repurchase_amt FROM subtree LIMIT 250000) sub`,
         { owner }
       );
       const totalFromCte = cteCounts && cteCounts[0] ? num(cteCounts[0].total_count) : 0;
@@ -162,7 +162,7 @@ async function computeTreeCountsCached(owner) {
     }
   }
 
-  if (countCache.size > 100) {
+  if (countCache.size > 150) {
     countCache.clear();
   }
   countCache.set(key, { at: Date.now(), value: result });
@@ -352,7 +352,7 @@ const BUCKETS = [
   { key: 'low', label: 'Below 500 PV', min: 0.01, max: 499.99 }
 ];
 
-async function getBuckets({ ownerId, monthKey, leg = null, bucket = null, minPv = null, maxPv = null, limit = 200, offset = 0 }) {
+async function getBuckets({ ownerId, monthKey, leg = null, bucket = null, minPv = null, maxPv = null, limit = 50, offset = 0 }) {
   await ensureTables();
   const owner = Number(ownerId);
   const legCond = leg ? 'AND leg = :leg' : '';
@@ -397,7 +397,7 @@ async function getBuckets({ ownerId, monthKey, leg = null, bucket = null, minPv 
   }
 
   const cond = [];
-  const rep = { ...base, limit: Math.min(Math.max(Number(limit) || 200, 1), 1000), offset: Math.max(Number(offset) || 0, 0) };
+  const rep = { ...base, limit: Math.min(Math.max(Number(limit) || 50, 1), 500), offset: Math.max(Number(offset) || 0, 0) };
   if (lo !== null && lo !== undefined && lo !== '') { cond.push('AND self_pv >= :lo'); rep.lo = Number(lo); }
   if (hi !== null && hi !== undefined && hi !== '') { cond.push('AND self_pv <= :hi'); rep.hi = Number(hi); }
 

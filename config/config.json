@@ -1,11 +1,18 @@
 {
   "development": {
-    "username": "2ZwsbT1UEAt2BGT.root",
-    "password": "6SKhRoczjqK8ICaC",
-    "database": "rcm_ai",
-    "host": "gateway01.ap-southeast-1.prod.aws.tidbcloud.com",
+    "username": "process.env.DB_USER",
+    "password": "process.env.DB_PASSWORD",
+    "database": "process.env.DB_NAME",
+    "host": "process.env.DB_HOST",
     "port": 4000,
     "dialect": "mysql",
+    "pool": {
+      "max": 10,
+      "min": 1,
+      "acquire": 60000,
+      "idle": 10000,
+      "evict": 15000
+    },
     "dialectOptions": {
       "ssl": {
         "require": true,
@@ -13,23 +20,39 @@
         "minVersion": "TLSv1.2"
       },
       "enableKeepAlive": true,
-      "connectTimeout": 60000
+      "keepAliveInitialDelay": 10000,
+      "connectTimeout": 60000,
+      "readTimeout": 60000
     }
   },
   "test": {
-    "username": "root",
-    "password": "password",
-    "database": "rcm_ai_db_test",
-    "host": "localhost",
-    "dialect": "mysql"
+    "username": "process.env.TEST_DB_USER",
+    "password": "process.env.TEST_DB_PASSWORD",
+    "database": "process.env.TEST_DB_NAME",
+    "host": "127.0.0.1",
+    "port": 3306,
+    "dialect": "mysql",
+    "pool": {
+      "max": 5,
+      "min": 0,
+      "acquire": 30000,
+      "idle": 10000
+    }
   },
   "production": {
-    "username": "2ZwsbT1UEAt2BGT.root",
-    "password": "6SKhRoczjqK8ICaC",
-    "database": "rcm_ai",
-    "host": "gateway01.ap-southeast-1.prod.aws.tidbcloud.com",
+    "username": "process.env.DB_USER",
+    "password": "process.env.DB_PASSWORD",
+    "database": "process.env.DB_NAME",
+    "host": "process.env.DB_HOST",
     "port": 4000,
     "dialect": "mysql",
+    "pool": {
+      "max": 20,
+      "min": 2,
+      "acquire": 60000,
+      "idle": 10000,
+      "evict": 15000
+    },
     "dialectOptions": {
       "ssl": {
         "require": true,
@@ -37,7 +60,9 @@
         "minVersion": "TLSv1.2"
       },
       "enableKeepAlive": true,
-      "connectTimeout": 60000
+      "keepAliveInitialDelay": 10000,
+      "connectTimeout": 60000,
+      "readTimeout": 60000
     }
   }
 }

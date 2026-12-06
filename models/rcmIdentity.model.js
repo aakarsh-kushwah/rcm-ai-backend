@@ -5,7 +5,7 @@ module.exports = (sequelize, DataTypes) => {
     'RcmIdentity',
     {
       buyer_id: {
-        type: DataTypes.BIGINT,
+        type: DataTypes.BIGINT.UNSIGNED,
         primaryKey: true,
         allowNull: false
       },
@@ -71,7 +71,7 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: null
       },
       sponsor_id: {
-        type: DataTypes.BIGINT,
+        type: DataTypes.BIGINT.UNSIGNED,
         allowNull: true,
         defaultValue: null
       },
@@ -81,7 +81,7 @@ module.exports = (sequelize, DataTypes) => {
         defaultValue: null
       },
       proposer_id: {
-        type: DataTypes.BIGINT,
+        type: DataTypes.BIGINT.UNSIGNED,
         allowNull: true,
         defaultValue: null
       },
@@ -131,7 +131,7 @@ module.exports = (sequelize, DataTypes) => {
       }
     },
     {
-      tableName: 'rcm_identities',
+      tableName: process.env.RCM_IDENTITIES_TABLE || 'rcm_identities',
       timestamps: false,
       charset: 'utf8mb4',
       collate: 'utf8mb4_unicode_ci',
@@ -145,6 +145,11 @@ module.exports = (sequelize, DataTypes) => {
           unique: false,
           name: 'idx_identity_sponsor',
           fields: ['sponsor_id']
+        },
+        {
+          unique: false,
+          name: 'idx_identity_proposer',
+          fields: ['proposer_id']
         },
         {
           unique: false,

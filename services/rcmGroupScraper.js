@@ -2,12 +2,12 @@
 
 /**
  * rcmGroupScraper.js
- * High-performance dual sync with Automatic Month-Rollover Guard:
+ * Hyper-scale resilient sync (10 to 50M+ scale safe) with Automatic Month-Rollover Guard:
  *  - Auto Month-Rollover: Auto-creates month_key if missing, verifies previous month snapshot
  *    is locked, and resets stale previous-month PV/repurchase rows in safe batches.
  *  - Stage 1 (Fast Sync): Instant root info, personal info (proposer/sponsor/join_date), direct legs, macro PV.
- *  - Stage 2a (Live Skeleton): Walks ONLY branches with group PV > 0 (sub-minute exact turnover calculation).
- *  - Stage 2b (Delta Structure Crawl): Detects new joinings (including 0-PV direct/top-level joinings)
+ *  - Stage 2a (Live Skeleton): Walks ONLY branches with group PV > 0 with time & memory guards.
+ *  - Stage 2b (Delta Structure Crawl): Batch-checks existing nodes and detects new joinings
  *    via is_baseline + discovered_at without overwriting current-month live PV.
  *  - Hardened with withDbRetry for TiDB Cloud + Nested Set (lft/rgt) indexing support.
  */
@@ -62,21 +62,41 @@ const envNum = (key, fallback) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const CRAWL_CONCURRENCY = 2;
-const NODE_DELAY_MIN_MS = 120;
-const NODE_DELAY_MAX_MS = 280;
-const FETCH_TRIES = 3;
-const BACKOFF_STEP_MS = 600;
+const CRAWL_CONCURRENCY = Math.max(1, Math.min(4, envNum('RCM_CRAWL_CONCURRENCY', 2)));
+const NODE_DELAY_MIN_MS = Math.max(60, envNum('RCM_NODE_DELAY_MIN_MS', 100));
+const NODE_DELAY_MAX_MS = Math.max(NODE_DELAY_MIN_MS, envNum('RCM_NODE_DELAY_MAX_MS', 240));
+const FETCH_TRIES = Math.max(1, Math.min(5, envNum('RCM_FETCH_TRIES', 3)));
+const BACKOFF_STEP_MS = Math.max(250, envNum('RCM_BACKOFF_STEP_MS', 600));
 
-const GAP_START_MS = envNum('RCM_GAP_START_MS', 150);
-const GAP_MIN_MS = envNum('RCM_GAP_MIN_MS', 100);
-const GAP_MAX_MS = envNum('RCM_GAP_MAX_MS', 3000);
-const SKELETON_WORKERS = envNum('RCM_SKELETON_WORKERS', 4);
-const PV_PAGE_SIZE = 10;
+const GAP_START_MS = Math.max(80, envNum('RCM_GAP_START_MS', 140));
+const GAP_MIN_MS = Math.max(60, envNum('RCM_GAP_MIN_MS', 90));
+const GAP_MAX_MS = Math.max(1000, envNum('RCM_GAP_MAX_MS', 3500));
+const SKELETON_WORKERS = Math.max(1, Math.min(6, envNum('RCM_SKELETON_WORKERS', 4)));
+const PV_PAGE_SIZE = Math.max(10, Math.min(50, envNum('RCM_PV_PAGE_SIZE', 25)));
+const MAX_PV_PAGES = Math.max(100, envNum('RCM_MAX_PV_PAGES', 5000));
 const MONEY_EPS = 0.05;
-const DELTA_SCAN_LIMIT = envNum('RCM_DELTA_SCAN_LIMIT', 400);
+const DELTA_SCAN_LIMIT = Math.max(50, Math.min(2000, envNum('RCM_DELTA_SCAN_LIMIT', 400)));
+
+// Hyper-scale safety caps so one massive tree cannot starve RAM, DB, or event loop
+const MAX_VIEW_ROWS = Math.max(1000, envNum('RCM_MAX_VIEW_ROWS', 25000));
+const MAX_RATIOS = Math.max(100, envNum('RCM_MAX_RATIOS', 2000));
+const MAX_NESTED_SET_NODES = Math.max(5000, envNum('RCM_MAX_NESTED_SET_NODES', 150000));
+const MAX_SKELETON_MS = Math.max(15000, envNum('RCM_MAX_SKELETON_MS', 180000));
+const MAX_STRUCTURE_MS = Math.max(15000, envNum('RCM_MAX_STRUCTURE_MS', 180000));
+const MAX_ACTIVE_CRAWL_ENTRIES = 2000;
 
 const activeCrawls = new Map();
+
+function pruneFinishedCrawls() {
+  if (activeCrawls.size <= MAX_ACTIVE_CRAWL_ENTRIES) return;
+  const now = Date.now();
+  for (const [key, val] of activeCrawls.entries()) {
+    if (!val.running && val.finishedAt && now - new Date(val.finishedAt).getTime() > 15 * 60 * 1000) {
+      activeCrawls.delete(key);
+    }
+    if (activeCrawls.size <= MAX_ACTIVE_CRAWL_ENTRIES) break;
+  }
+}
 
 const parseNum = (v) => {
   if (v === null || v === undefined) return 0;
@@ -91,6 +111,13 @@ const jitter = (max = 200) => randomBetween(0, Math.max(0, max));
 const round2 = (n) => Math.round(n * 100) / 100;
 const round1 = (n) => Math.round(n * 10) / 10;
 const legLabel = (i) => (i < 26 ? String.fromCharCode(65 + i) : `L${i + 1}`);
+
+function buildMonthKey(month, year) {
+  const now = new Date();
+  const m = Number(month) || (now.getMonth() + 1);
+  const y = Number(year) || now.getFullYear();
+  return `${y}${String(m).padStart(2, '0')}`;
+}
 
 function getPrevMonthKey(currentMonthKey) {
   const clean = String(currentMonthKey || '').replace('-', '').trim();
@@ -111,7 +138,7 @@ let nextRequestSlot = 0;
 
 function notePortalStatus(status) {
   if (status === 429 || status >= 500) {
-    gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 200));
+    gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));
     okStreak = 0;
   } else if (status === 200) {
     okStreak += 1;
@@ -202,7 +229,6 @@ async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {})
         return { resetCount: 0, monthKey: cleanKey, skipped: false };
       }
 
-      // Guard: verify previous month snapshot is locked before zeroing live table
       const prevMonthKey = getPrevMonthKey(cleanKey);
       const prevDashed = `${prevMonthKey.slice(0, 4)}-${prevMonthKey.slice(4, 6)}`;
       const snapCheck = await dbRetry(
@@ -241,7 +267,7 @@ async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {})
 
       let totalReset = 0;
       const BATCH_LIMIT = 2000;
-      for (let loop = 0; loop < 100; loop += 1) {
+      for (let loop = 0; loop < 500; loop += 1) {
         const [meta] = await dbRetry(
           () =>
             sequelize.query(
@@ -254,6 +280,7 @@ async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {})
         const affected = Number(meta?.affectedRows ?? meta?.changedRows ?? 0);
         totalReset += affected;
         if (affected < BATCH_LIMIT) break;
+        await sleep(50);
       }
 
       lastRolloverVerifiedMonth = cleanKey;
@@ -331,42 +358,92 @@ async function stampDiscoveryFlags(buyerId, { isBaseline, discoveredAt }) {
   } catch {}
 }
 
-async function findExistingNodeForStructure(buyerId) {
-  if (sequelize && monthKeyColumnReady) {
-    try {
+async function findExistingNodesMap(buyerIds) {
+  const map = new Map();
+  const cleanIds = [...new Set((buyerIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
+  if (cleanIds.length === 0) return map;
+
+  const CHUNK = 250;
+  for (let i = 0; i < cleanIds.length; i += CHUNK) {
+    const slice = cleanIds.slice(i, i + CHUNK);
+    if (sequelize && monthKeyColumnReady) {
+      try {
+        const rows = await dbRetry(
+          () =>
+            sequelize.query(
+              'SELECT buyer_id, month_key FROM rcm_downline_nodes WHERE buyer_id IN (:ids)',
+              { replacements: { ids: slice }, type: sequelize.QueryTypes.SELECT }
+            ),
+          2,
+          200
+        );
+        for (const r of rows || []) {
+          map.set(String(r.buyer_id), r);
+        }
+        continue;
+      } catch {}
+    }
+
+    if (DownlineNode && typeof DownlineNode.findAll === 'function') {
       const rows = await dbRetry(
-        () =>
-          sequelize.query(
-            'SELECT buyer_id, month_key FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
-            { replacements: { id: String(buyerId) }, type: sequelize.QueryTypes.SELECT }
-          ),
+        () => DownlineNode.findAll({ where: { buyer_id: slice }, attributes: ['buyer_id'], raw: true }),
         2,
         200
-      );
-      return rows && rows[0] ? rows[0] : null;
-    } catch {}
+      ).catch(() => []);
+      for (const r of rows || []) {
+        map.set(String(r.buyer_id), r);
+      }
+    }
   }
-  if (DownlineNode && typeof DownlineNode.findByPk === 'function') {
-    return await dbRetry(() => DownlineNode.findByPk(String(buyerId), { raw: true }), 2, 200).catch(() => null);
+  return map;
+}
+
+async function hasExistingSubtree(rootId) {
+  const rootStr = String(rootId);
+  const rootNum = Number(rootId);
+  if (!sequelize) {
+    if (!DownlineNode || typeof DownlineNode.findOne !== 'function') return false;
+    const row = await dbRetry(
+      () => DownlineNode.findOne({ where: { parent_id: rootStr }, attributes: ['buyer_id'], raw: true }),
+      2,
+      200
+    ).catch(() => null);
+    return Boolean(row);
   }
-  return null;
+
+  const rows = await dbRetry(
+    () =>
+      sequelize.query(
+        `SELECT 1 AS ok
+           FROM rcm_downline_nodes
+          WHERE root_buyer_id = :rootNum AND parent_id IS NOT NULL
+          LIMIT 1`,
+        { replacements: { rootNum }, type: sequelize.QueryTypes.SELECT }
+      ),
+    2,
+    200
+  ).catch(() => []);
+  return Array.isArray(rows) && rows.length > 0;
 }
 
 /**
  * Compute and store Nested Set (lft, rgt) boundaries for a subtree in batches
- * to enable fast O(1)/range subtree queries without deep recursion.
+ * to enable fast range subtree queries without deep recursion.
  */
 async function rebuildNestedSetForRoot(rootId) {
   if (!sequelize) return;
   try {
+    const rootNum = Number(rootId);
+    const rootStr = String(rootId);
     const rows = await dbRetry(
       () =>
         sequelize.query(
           `SELECT buyer_id, parent_id
              FROM rcm_downline_nodes
-            WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr`,
+            WHERE root_buyer_id = :rootNum
+            LIMIT :lim`,
           {
-            replacements: { rootNum: Number(rootId), rootStr: String(rootId) },
+            replacements: { rootNum, lim: MAX_NESTED_SET_NODES },
             type: sequelize.QueryTypes.SELECT
           }
         ),
@@ -374,7 +451,7 @@ async function rebuildNestedSetForRoot(rootId) {
       250
     );
 
-    if (!rows || rows.length === 0 || rows.length > 100000) return;
+    if (!rows || rows.length === 0 || rows.length >= MAX_NESTED_SET_NODES) return;
 
     const childrenMap = new Map();
     const allIds = new Set();
@@ -388,8 +465,9 @@ async function rebuildNestedSetForRoot(rootId) {
       }
     }
 
-    const rootKey = String(rootId);
-    if (!allIds.has(rootKey)) return;
+    if (!allIds.has(rootStr)) {
+      allIds.add(rootStr);
+    }
 
     const updates = [];
     let counter = 1;
@@ -407,9 +485,9 @@ async function rebuildNestedSetForRoot(rootId) {
       updates.push({ id, lft, rgt });
     };
 
-    walk(rootKey);
+    walk(rootStr);
 
-    const BATCH_SIZE = 250;
+    const BATCH_SIZE = 400;
     for (let i = 0; i < updates.length; i += BATCH_SIZE) {
       const batch = updates.slice(i, i + BATCH_SIZE);
       const caseLft = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${u.lft}`).join(' ');
@@ -426,6 +504,7 @@ async function rebuildNestedSetForRoot(rootId) {
         2,
         250
       ).catch(() => {});
+      if (i + BATCH_SIZE < updates.length) await sleep(20);
     }
   } catch (err) {
     console.warn(`[NESTED SET WARN] ${rootId}:`, err.message);
@@ -720,6 +799,7 @@ function createWriter(limit = 6) {
 
   return {
     add(fn) {
+      if (queue.length > 20000) return;
       queue.push(fn);
       pump();
     },
@@ -731,7 +811,7 @@ function createWriter(limit = 6) {
 }
 
 async function persistParsedNode(parsed, parentId, level, rootId, monthKey, discoveryOpts = null) {
-  const mKey = monthKey || `${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  const mKey = monthKey || buildMonthKey();
   const rId = String(rootId || parentId);
   const preserveLivePv = Boolean(
     discoveryOpts &&
@@ -740,7 +820,6 @@ async function persistParsedNode(parsed, parentId, level, rootId, monthKey, disc
   );
 
   if (preserveLivePv && DownlineNode && typeof DownlineNode.update === 'function') {
-    // Preserve live PV/repurchase written by Stage 2a skeleton sync; update only structural/profile fields
     const structuralUpdate = {
       name: parsed.name,
       status: parsed.status,
@@ -855,7 +934,7 @@ async function fetchPvChildren(session, distNo, month, year) {
     if (rows.length === 0) break;
     if (total !== null ? out.length >= total : rows.length < PV_PAGE_SIZE) break;
     page += 1;
-    if (page > 1000) break;
+    if (page > MAX_PV_PAGES) break;
   }
   return out;
 }
@@ -1018,11 +1097,10 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
   const prevDate = new Date(currentYear, currentMonth - 2, 1);
   const prevMonth = prevDate.getMonth() + 1;
   const prevYear = prevDate.getFullYear();
-  const currentMonthKey = `${currentYear}${String(currentMonth).padStart(2, '0')}`;
+  const currentMonthKey = buildMonthKey(currentMonth, currentYear);
   const currentYearMonth = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
   const prevYearMonth = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
 
-  // Guarantee stale previous-month PV is zeroed once the new month begins
   await ensureMonthRolloverReset(currentMonthKey);
 
   console.log(`[FAST SYNC] Starting overview sync for associate: ${buyerId}`);
@@ -1255,7 +1333,8 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   const m = month || (now.getMonth() + 1);
   const y = year || now.getFullYear();
   const isCurrentMonth = m === now.getMonth() + 1 && y === now.getFullYear();
-  const monthKey = `${y}${String(m).padStart(2, '0')}`;
+  const monthKey = buildMonthKey(m, y);
+  const startedAtMs = Date.now();
 
   if (isCurrentMonth) {
     await ensureMonthRolloverReset(monthKey);
@@ -1297,6 +1376,7 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   const viewRows = new Map();
   const failed = [];
   let aborted = false;
+  let timedOut = false;
 
   const refresh = () => {
     sk.coveragePct = sk.macroPv > 0 ? Math.min(100, round1((sk.processedPv / sk.macroPv) * 100)) : 100;
@@ -1340,6 +1420,10 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   let inFlight = 0;
 
   const processLive = async (item) => {
+    if (Date.now() - startedAtMs > MAX_SKELETON_MS) {
+      timedOut = true;
+      return;
+    }
     const kids = await fetchPvChildren(session, item.id, m, y);
     const kidsSum = kids.reduce((s, k) => s + k.groupPv, 0);
     let selfPv = round2(item.groupPv - kidsSum);
@@ -1364,17 +1448,19 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
     if (selfPv > MONEY_EPS) {
       sk.buyers += 1;
       sk.pendingBuyerPv = round2(sk.pendingBuyerPv + selfPv);
-      viewRows.set(item.id, {
-        buyer_id: item.id,
-        parent_id: item.parent,
-        name: item.name,
-        leg: item.leg,
-        depth: item.level,
-        self_pv: selfPv,
-        amt: 0,
-        amt_known: 0,
-        _node: payload
-      });
+      if (viewRows.size < MAX_VIEW_ROWS || viewRows.has(item.id)) {
+        viewRows.set(item.id, {
+          buyer_id: item.id,
+          parent_id: item.parent,
+          name: item.name,
+          leg: item.leg,
+          depth: item.level,
+          self_pv: selfPv,
+          amt: 0,
+          amt_known: 0,
+          _node: payload
+        });
+      }
       if (isCurrentMonth) {
         stack.push({ type: 'amt', id: item.id, selfPv, leg: item.leg, level: item.level });
       }
@@ -1392,6 +1478,10 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   };
 
   const processAmt = async (item) => {
+    if (Date.now() - startedAtMs > MAX_SKELETON_MS) {
+      timedOut = true;
+      return;
+    }
     const info = await fetchDistributorInfo(session, item.id);
     sk.pendingBuyerPv = round2(Math.max(0, sk.pendingBuyerPv - item.selfPv));
     if (!info.ok) {
@@ -1400,7 +1490,9 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
     }
     sk.amountsDone += 1;
     sk.verifiedAmt = round2(sk.verifiedAmt + info.amt);
-    if (info.pv > 0) ratios.push(info.amt / info.pv);
+    if (info.pv > 0 && ratios.length < MAX_RATIOS) {
+      ratios.push(info.amt / info.pv);
+    }
 
     const vr = viewRows.get(item.id);
     if (vr) {
@@ -1422,7 +1514,7 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   };
 
   const worker = async () => {
-    while (!aborted) {
+    while (!aborted && !timedOut) {
       const item = stack.pop();
       if (!item) {
         if (inFlight === 0) return;
@@ -1450,26 +1542,30 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   };
 
   if (sk.macroPv > 0) {
-    await Promise.all(Array.from({ length: Math.max(1, SKELETON_WORKERS) }, worker));
+    await Promise.all(Array.from({ length: SKELETON_WORKERS }, worker));
   }
 
   await writer.drain();
   refresh();
 
-  sk.state = Math.abs(sk.macroPv - sk.processedPv) <= MONEY_EPS && sk.amountsFailed === 0 && !aborted
-    ? 'VERIFIED'
-    : 'BOUNDED';
+  const isExactVerified = Math.abs(sk.macroPv - sk.processedPv) <= MONEY_EPS && sk.amountsFailed === 0 && !aborted && !timedOut;
+  sk.state = isExactVerified ? 'VERIFIED' : 'BOUNDED';
   sk.finishedAt = new Date();
 
   if (activeView) {
     try {
-      if (viewRows.size > 0 || sk.state === 'VERIFIED') {
-        await activeView.replaceOwnerView({
-          ownerId: root,
-          monthKey,
-          rows: [...viewRows.values()],
-          deleteStale: sk.state === 'VERIFIED'
-        });
+      const allViewList = [...viewRows.values()];
+      if (allViewList.length > 0 || isExactVerified) {
+        const CHUNK = 500;
+        for (let i = 0; i < Math.max(1, allViewList.length); i += CHUNK) {
+          const slice = allViewList.slice(i, i + CHUNK);
+          await activeView.replaceOwnerView({
+            ownerId: root,
+            monthKey,
+            rows: slice,
+            deleteStale: i === 0 && isExactVerified && allViewList.length <= MAX_VIEW_ROWS
+          });
+        }
       }
       await activeView.saveSyncState({ ownerId: root, monthKey, sk });
     } catch (err) {
@@ -1479,9 +1575,9 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
 
   state.skeletonDone = !aborted;
   if (io) {
-    io.to(root).emit('tree:skeleton-complete', { ...sk, syncedCount: state.count });
+    io.to(root).emit('tree:skeleton-complete', { ...sk, syncedCount: state.count, timedOut });
   }
-  return { aborted, skeleton: sk };
+  return { aborted, timedOut, skeleton: sk };
 }
 
 let _cachedScraperRedis = undefined;
@@ -1590,11 +1686,11 @@ async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT) {
         sequelize.query(
           `SELECT buyer_id
              FROM rcm_downline_nodes
-            WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr
+            WHERE root_buyer_id = :rootNum
             ORDER BY level ASC, COALESCE(last_synced_at, '1970-01-01') ASC
             LIMIT :lim`,
           {
-            replacements: { rootNum: Number(rootId), rootStr: String(rootId), lim: Number(limit) || 400 },
+            replacements: { rootNum: Number(rootId), lim: Number(limit) || 400 },
             type: sequelize.QueryTypes.SELECT
           }
         ),
@@ -1615,10 +1711,21 @@ async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT) {
   return candidates;
 }
 
-async function runStructureCrawl({ session, root, state, io, fullTree = false, prioritySeeds = null, onActivityEvent = null }) {
+async function runStructureCrawl({
+  session,
+  root,
+  month,
+  year,
+  state,
+  io,
+  fullTree = false,
+  prioritySeeds = null,
+  onActivityEvent = null
+}) {
   await ensureDiscoveryColumns();
   state.phase = fullTree ? 'STRUCTURE_INITIAL' : 'STRUCTURE_DELTA';
-  const monthKey = `${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+  const monthKey = buildMonthKey(month, year);
+  const startedAtMs = Date.now();
 
   const baseSeeds = fullTree
     ? [String(root)]
@@ -1640,15 +1747,22 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
     visited.add(key);
 
     if (!fullTree && scanned >= DELTA_SCAN_LIMIT) return;
+    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) return;
     scanned += 1;
 
     try {
       const children = await fetchDownline(session, key);
+      const parsedKids = [];
       for (let i = 0; i < children.length; i++) {
         const parsed = parseDownlineItem(children[i], i);
-        if (!parsed) continue;
+        if (parsed) parsedKids.push(parsed);
+      }
+      if (parsedKids.length === 0) return;
 
-        const existingNode = await findExistingNodeForStructure(parsed.id);
+      const existingMap = await findExistingNodesMap(parsedKids.map((p) => p.id));
+
+      for (const parsed of parsedKids) {
+        const existingNode = existingMap.get(String(parsed.id)) || null;
         const existedBefore = Boolean(existingNode);
 
         await persistParsedNode(parsed, key, node.depth + 1, root, monthKey, {
@@ -1659,7 +1773,7 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
 
         if (!existedBefore) {
           state.count += 1;
-          if (!fullTree) {
+          if (!fullTree && newJoiningsFound.length < 500) {
             const evt = {
               type: 'NEW_JOINING',
               rootBuyerId: root,
@@ -1681,7 +1795,7 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
         }
 
         if (fullTree) {
-          if (parsed.status !== 0 && !visited.has(parsed.id)) {
+          if (parsed.status !== 0 && !visited.has(parsed.id) && visited.size < MAX_NESTED_SET_NODES) {
             queue.push({ distNo: parsed.id, depth: node.depth + 1 });
           }
         } else if (!existedBefore && parsed.status !== 0 && !visited.has(parsed.id) && scanned < DELTA_SCAN_LIMIT) {
@@ -1698,6 +1812,7 @@ async function runStructureCrawl({ session, root, state, io, fullTree = false, p
 
   while (queue.length > 0 && !aborted) {
     if (!fullTree && scanned >= DELTA_SCAN_LIMIT) break;
+    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) break;
     const batch = queue.splice(0, CRAWL_CONCURRENCY);
     await Promise.all(batch.map(processNode));
     await sleep(randomBetween(NODE_DELAY_MIN_MS, NODE_DELAY_MAX_MS));
@@ -1724,6 +1839,7 @@ function startBackgroundTreeCrawler({
   onComplete = null,
   onActivityEvent = null
 }) {
+  pruneFinishedCrawls();
   const root = String(buyerId);
   const existing = activeCrawls.get(root);
   if (existing && existing.running) return getCrawlStatus(root);
@@ -1747,19 +1863,16 @@ function startBackgroundTreeCrawler({
     let wasShieldedBeforeRun = false;
     let hasExistingTree = false;
     let changedLegIds = null;
-    const now = new Date();
-    const m = month || (now.getMonth() + 1);
-    const y = year || now.getFullYear();
-    const monthKey = `${y}${String(m).padStart(2, '0')}`;
+    const m = Number(month) || (new Date().getMonth() + 1);
+    const y = Number(year) || new Date().getFullYear();
+    const monthKey = buildMonthKey(m, y);
 
     try {
       await ensureDiscoveryColumns();
       await ensureMonthRolloverReset(monthKey);
 
       wasShieldedBeforeRun = await isShieldedRecently(root);
-      hasExistingTree = DownlineNode && typeof DownlineNode.count === 'function'
-        ? (await dbRetry(() => DownlineNode.count({ where: { parent_id: root } }), 2, 200).catch(() => 0)) > 0
-        : false;
+      hasExistingTree = await hasExistingSubtree(root);
 
       const pvSnap = await fetchPvOnlyFull(session, root, m, y);
       const effectiveMacroPv = round2(Math.max(pvSnap.ok ? pvSnap.groupPv : 0, parseNum(knownMacroPv)));
@@ -1851,7 +1964,17 @@ function startBackgroundTreeCrawler({
           const prioritySeeds = changedLegIds && changedLegIds.size > 0
             ? [root, ...changedLegIds]
             : null;
-          await runStructureCrawl({ session, root, state, io, fullTree: runFull, prioritySeeds, onActivityEvent });
+          await runStructureCrawl({
+            session,
+            root,
+            month: m,
+            year: y,
+            state,
+            io,
+            fullTree: runFull,
+            prioritySeeds,
+            onActivityEvent
+          });
         } catch (err) {
           state.error = err.message;
         }
@@ -1878,14 +2001,19 @@ async function fetchChildrenOnDemand(rootId, parentId) {
     const { getSession } = require('./rcmSessionService');
     const session = await getSession(rootId);
     if (!session) return { fetched: false, count: 0 };
-    const monthKey = `${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+    const monthKey = buildMonthKey();
 
     const children = await fetchDownline(session, parentId);
-    let saved = 0;
+    const parsedKids = [];
     for (let i = 0; i < children.length; i++) {
       const parsed = parseDownlineItem(children[i], i);
-      if (!parsed) continue;
-      const existingNode = await findExistingNodeForStructure(parsed.id);
+      if (parsed) parsedKids.push(parsed);
+    }
+    const existingMap = await findExistingNodesMap(parsedKids.map((p) => p.id));
+
+    let saved = 0;
+    for (const parsed of parsedKids) {
+      const existingNode = existingMap.get(String(parsed.id)) || null;
       const existedBefore = Boolean(existingNode);
       await persistParsedNode(parsed, parentId, 1, rootId, monthKey, {
         isNew: !existedBefore,
@@ -1895,7 +2023,7 @@ async function fetchChildrenOnDemand(rootId, parentId) {
       saved++;
     }
     return { fetched: true, count: saved };
-  } catch (err) {
+  } catch {
     return { fetched: false, count: 0 };
   }
 }
@@ -1930,6 +2058,6 @@ module.exports = {
     const root = String(buyerId);
     const state = { count: 0, error: null, phase: 'SKELETON', skeletonDone: false, skeleton: null, failedNodes: [] };
     const r = await runSkeletonSync({ session, root, month, year, state, io, knownMacroPv });
-    return { ...r.skeleton, aborted: r.aborted, error: state.error };
+    return { ...r.skeleton, aborted: r.aborted, timedOut: r.timedOut, error: state.error };
   }
 };

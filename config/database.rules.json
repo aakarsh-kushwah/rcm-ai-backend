@@ -2,22 +2,45 @@
   "rules": {
     ".read": false,
     ".write": false,
+
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && auth.uid === $uid"
+        ".write": "auth != null && auth.uid === $uid",
+        "role": { ".write": false },
+        "isAdmin": { ".write": false },
+        "isApproved": { ".write": false },
+        "status": { ".write": false }
       }
     },
+
     "chats": {
       "$chatId": {
-        ".read": "auth != null && (data.child('participants').child(auth.uid).exists() || newData.child('participants').child(auth.uid).exists())",
-        ".write": "auth != null && (data.child('participants').child(auth.uid).exists() || newData.child('participants').child(auth.uid).exists())"
+        ".read": "auth != null && data.child('participants').child(auth.uid).exists()",
+        ".write": "auth != null && ((!data.exists() && newData.child('participants').child(auth.uid).exists()) || (data.exists() && data.child('participants').child(auth.uid).exists()))",
+
+        "participants": {
+          ".validate": "newData.hasChildren() && newData.child(auth.uid).exists()"
+        },
+
+        "messages": {
+          ".indexOn": ["createdAt", "timestamp"],
+          "$messageId": {
+            ".write": "auth != null && root.child('chats').child($chatId).child('participants').child(auth.uid).exists() && (!data.exists() || data.child('senderId').val() === auth.uid)",
+            ".validate": "!newData.exists() || (newData.hasChildren(['senderId']) && newData.child('senderId').val() === auth.uid && (!newData.child('text').exists() || (newData.child('text').isString() && newData.child('text').val().length <= 4000)))"
+          }
+        }
       }
     },
+
     "notifications": {
       "$uid": {
+        ".indexOn": ["createdAt", "read"],
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && auth.uid === $uid"
+        ".write": "auth != null && auth.uid === $uid",
+        "$notifId": {
+          ".validate": "!newData.exists() || (newData.isObject() && (!newData.child('title').exists() || newData.child('title').val().length <= 200) && (!newData.child('body').exists() || newData.child('body').val().length <= 1000))"
+        }
       }
     }
   }

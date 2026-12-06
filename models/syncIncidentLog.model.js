@@ -8,37 +8,44 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.UUID,
         defaultValue: DataTypes.UUIDV4,
         primaryKey: true,
-        allowNull: false,
+        allowNull: false
       },
       buyer_id: {
-        type: DataTypes.BIGINT,
-        allowNull: true,
+        type: DataTypes.BIGINT.UNSIGNED,
+        allowNull: true
       },
       error_type: {
         type: DataTypes.STRING(50),
-        allowNull: false,
+        allowNull: false
       },
       message: {
         type: DataTypes.TEXT,
-        allowNull: true,
+        allowNull: true
       },
       created_at: {
         type: DataTypes.DATE,
         allowNull: false,
-        defaultValue: DataTypes.NOW,
-      },
+        defaultValue: DataTypes.NOW
+      }
     },
     {
-      tableName: 'sync_incident_logs',
+      tableName: process.env.SYNC_INCIDENT_LOGS_TABLE || 'sync_incident_logs',
       timestamps: false,
       charset: 'utf8mb4',
       collate: 'utf8mb4_unicode_ci',
       indexes: [
         { name: 'idx_incident_buyer', fields: ['buyer_id'] },
-        { name: 'idx_incident_type', fields: ['error_type'] },
-      ],
+        { name: 'idx_incident_type_created', fields: ['error_type', 'created_at'] },
+        { name: 'idx_incident_created_at', fields: ['created_at'] }
+      ]
     }
   );
+
+  SyncIncidentLog.sanitizeMessage = (raw, maxLen = 4000) => {
+    if (raw === null || raw === undefined) return null;
+    const text = typeof raw === 'string' ? raw : raw?.message || JSON.stringify(raw);
+    return String(text).slice(0, maxLen);
+  };
 
   return SyncIncidentLog;
 };

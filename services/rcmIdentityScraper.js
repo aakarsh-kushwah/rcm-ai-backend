@@ -1,6 +1,26 @@
 'use strict';
 
-const { RcmIdentity } = require('../models');
+const { RcmIdentity, withDbRetry } = require('../models');
+
+const dbRetry =
+  typeof withDbRetry === 'function'
+    ? withDbRetry
+    : async (fn, retries = 3, baseDelayMs = 250) => {
+        let lastErr;
+        for (let attempt = 1; attempt <= retries; attempt += 1) {
+          try {
+            return await fn();
+          } catch (err) {
+            lastErr = err;
+            const msg = `${err?.code || ''} ${err?.message || ''}`;
+            if (!/ECONNRESET|ETIMEDOUT|EPIPE|PROTOCOL_CONNECTION_LOST|Connection lost/i.test(msg) || attempt === retries) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+          }
+        }
+        throw lastErr;
+      };
 
 function getNestedValue(obj, keys) {
   for (const key of keys) {
@@ -59,6 +79,14 @@ function buildIdentityRecord(profileData, buyerIdNumber) {
     buyerIdNumber
   )) || buyerIdNumber;
 
+  const mobileNo = extractPhone(
+    pickFirst(
+      getNestedValue(profileData, ['mobile_no', 'phone', 'contact_number', 'mobile', 'communication_details.mobile', 'communication_details.phone']),
+      getNestedValue(profileData, ['primary_mobile', 'dist_mobile'])
+    )
+  );
+
+  const now = new Date();
   const record = {
     buyer_id: buyerId,
     name: normalizeString(
@@ -67,13 +95,8 @@ function buildIdentityRecord(profileData, buyerIdNumber) {
         'Unknown Buyer'
       )
     ),
-    mobile_no: extractPhone(
-      pickFirst(
-        getNestedValue(profileData, ['mobile_no', 'phone', 'contact_number', 'mobile', 'communication_details.mobile', 'communication_details.phone']),
-        getNestedValue(profileData, ['primary_mobile', 'dist_mobile'])
-      )
-    ),
-    phone: null,
+    mobile_no: mobileNo,
+    phone: mobileNo,
     state: normalizeString(
       pickFirst(
         getNestedValue(profileData, ['state', 'state_name', 'dist_state', 'address_state', 'communication_details.state']),
@@ -143,11 +166,10 @@ function buildIdentityRecord(profileData, buyerIdNumber) {
       if (!doc) return null;
       return doc.startsWith('http') ? doc : `https://ecomapi.rcmworld.com${doc.startsWith('/') ? '' : '/'}${doc}`;
     })(),
-    // Lineage is no longer stored in DownlineNode, so it's also removed from RcmIdentity record if not directly provided.
     lineage: normalizeString(getNestedValue(profileData, ['lineage']) || ''),
     network_summary: null,
-    updated_at: new Date(),
-    created_at: new Date(),
+    updated_at: now,
+    created_at: now
   };
 
   return record;
@@ -172,6 +194,7 @@ async function scrapeIdentityCard(session, buyerId) {
       language: 'EN',
       'area-name': '',
     },
+    timeout: 15000,
     responseType: 'json',
   });
 
@@ -188,26 +211,43 @@ async function scrapeIdentityCard(session, buyerId) {
     throw new Error('Unable to determine the buyer name from the official RCM profile response.');
   }
 
-  await RcmIdentity.upsert(identity, {
-    fields: [
-      'name',
-      'mobile_no',
-      'phone',
-      'address',
-      'state',
-      'district',
-      'city',
-      'post_village',
-      'pincode',
-      'highest_pin',
-      'join_date',
-      'kyc_status',
-      'profile_photo_url',
-      'lineage',
-      'network_summary',
-      'updated_at'
-    ],
-  });
+  const existing = await dbRetry(
+    () => RcmIdentity.findByPk(identity.buyer_id, { attributes: ['buyer_id', 'name', 'profile_photo_url'], raw: true }),
+    2,
+    200
+  ).catch(() => null);
+
+  if (existing && existing.name && existing.name !== 'Unknown Buyer' && identity.name === 'Unknown Buyer') {
+    identity.name = existing.name;
+  }
+  if (existing && existing.profile_photo_url && !identity.profile_photo_url) {
+    identity.profile_photo_url = existing.profile_photo_url;
+  }
+
+  const updateFields = [
+    'name',
+    'mobile_no',
+    'phone',
+    'address',
+    'state',
+    'district',
+    'city',
+    'post_village',
+    'pincode',
+    'highest_pin',
+    'join_date',
+    'kyc_status',
+    'profile_photo_url',
+    'lineage',
+    'network_summary',
+    'updated_at'
+  ];
+
+  await dbRetry(
+    () => RcmIdentity.upsert(identity, { fields: updateFields }),
+    3,
+    250
+  );
 
   return {
     buyer_id: identity.buyer_id,

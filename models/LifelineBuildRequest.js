@@ -5,22 +5,21 @@ module.exports = (sequelize, DataTypes) => {
     'LifelineBuildRequest',
     {
       id: {
-        type: DataTypes.BIGINT,
+        type: DataTypes.BIGINT.UNSIGNED,
         autoIncrement: true,
         primaryKey: true,
         allowNull: false
       },
       buyer_id: {
-        type: DataTypes.BIGINT,
-        allowNull: false,
-        unique: true
+        type: DataTypes.BIGINT.UNSIGNED,
+        allowNull: false
       },
       associate_name: {
         type: DataTypes.STRING(120),
         allowNull: true
       },
       user_id: {
-        type: DataTypes.BIGINT,
+        type: DataTypes.BIGINT.UNSIGNED,
         allowNull: true
       },
       user_email: {
@@ -56,17 +55,30 @@ module.exports = (sequelize, DataTypes) => {
       }
     },
     {
-      tableName: 'lifeline_build_requests',
+      tableName: process.env.LIFELINE_BUILD_REQUESTS_TABLE || 'lifeline_build_requests',
       timestamps: false,
       charset: 'utf8mb4',
       collate: 'utf8mb4_unicode_ci',
       indexes: [
         { unique: true, name: 'uniq_lifeline_req_buyer', fields: ['buyer_id'] },
-        { name: 'idx_lifeline_req_status', fields: ['status'] },
-        { name: 'idx_lifeline_req_requested_at', fields: ['requested_at'] }
+        { name: 'idx_lifeline_req_status_requested', fields: ['status', 'requested_at'] },
+        { name: 'idx_lifeline_req_user_id', fields: ['user_id'] }
       ]
     }
   );
+
+  LifelineBuildRequest.prototype.toJSON = function toJSON() {
+    const values = { ...this.get() };
+    delete values.encrypted_password;
+    return values;
+  };
+
+  LifelineBuildRequest.stripSecrets = (row) => {
+    if (!row || typeof row !== 'object') return row;
+    const copy = { ...row };
+    delete copy.encrypted_password;
+    return copy;
+  };
 
   return LifelineBuildRequest;
 };

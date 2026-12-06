@@ -1,94 +1,165 @@
+'use strict';
+
 /**
  * @file config/firebase.js
- * @description TITAN FIREBASE CONNECTOR (Universal Loader)
- * @support Supports both JSON String and Individual .env variables
+ * @description TITAN FIREBASE CONNECTOR (Universal & High-Scale Resilient Loader)
+ *  - Supports FIREBASE_SERVICE_ACCOUNT (JSON / Base64 JSON) & individual .env variables
+ *  - Non-fatal init so API & Lifeline tree continue operating even if Firebase env is absent
  */
 
-const admin = require("firebase-admin");
-require("dotenv").config();
+const admin = require('firebase-admin');
+require('dotenv').config();
 
 const formatPrivateKey = (key) => {
-    if (!key) return undefined;
-    let cleaned = key.trim();
-    
-    // Remove wrapping single or double quotes
-    if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || 
-        (cleaned.startsWith('\'') && cleaned.endsWith('\''))) {
-      cleaned = cleaned.slice(1, -1);
-    }
-    
-    // Remove carriage returns (\r) and convert literal '\n' string to actual newline characters
-    cleaned = cleaned.replace(/\r/g, '').replace(/\\n/g, '\n').trim();
-    
-    // Ensure header and footer are clean
-    if (!cleaned.startsWith('-----BEGIN PRIVATE KEY-----')) {
-      cleaned = `-----BEGIN PRIVATE KEY-----\n${cleaned}`;
-    }
-    if (!cleaned.endsWith('-----END PRIVATE KEY-----')) {
-      cleaned = `${cleaned}\n-----END PRIVATE KEY-----`;
-    }
-    
-    return cleaned;
+  if (!key || typeof key !== 'string') return undefined;
+
+  let cleaned = key.trim();
+
+  // Strip outer single or double quotes if present
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+
+  // Normalize Windows CR and literal \n escape sequences
+  cleaned = cleaned.replace(/\r/g, '').replace(/\\n/g, '\n').trim();
+
+  if (!cleaned) return undefined;
+
+  if (!cleaned.includes('-----BEGIN PRIVATE KEY-----')) {
+    cleaned = `-----BEGIN PRIVATE KEY-----\n${cleaned}`;
+  }
+  if (!cleaned.includes('-----END PRIVATE KEY-----')) {
+    cleaned = `${cleaned}\n-----END PRIVATE KEY-----`;
+  }
+
+  return cleaned.trim();
 };
 
+const parseServiceAccountFromEnv = () => {
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT;
+  const rawB64 = process.env.FIREBASE_SERVICE_ACCOUNT_B64;
+
+  if (rawJson && String(rawJson).trim()) {
+    try {
+      const parsed = JSON.parse(String(rawJson).trim());
+      if (parsed && typeof parsed === 'object') {
+        console.log('🔑 [TITAN FIREBASE]: Loaded via FIREBASE_SERVICE_ACCOUNT JSON.');
+        return parsed;
+      }
+    } catch (parseError) {
+      console.error('❌ [TITAN FIREBASE]: FIREBASE_SERVICE_ACCOUNT JSON parse failed:', parseError.message);
+    }
+  }
+
+  if (rawB64 && String(rawB64).trim()) {
+    try {
+      const decoded = Buffer.from(String(rawB64).trim(), 'base64').toString('utf8');
+      const parsed = JSON.parse(decoded);
+      if (parsed && typeof parsed === 'object') {
+        console.log('🔑 [TITAN FIREBASE]: Loaded via FIREBASE_SERVICE_ACCOUNT_B64.');
+        return parsed;
+      }
+    } catch (b64Error) {
+      console.error('❌ [TITAN FIREBASE]: FIREBASE_SERVICE_ACCOUNT_B64 decode/parse failed:', b64Error.message);
+    }
+  }
+
+  const projectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKey = formatPrivateKey(process.env.FIREBASE_PRIVATE_KEY);
+
+  if (projectId && clientEmail && privateKey) {
+    console.log('🔑 [TITAN FIREBASE]: Loaded via individual FIREBASE_* env variables.');
+    return {
+      projectId,
+      clientEmail,
+      privateKey
+    };
+  }
+
+  return null;
+};
+
+let firebaseReady = admin.apps.length > 0;
 
 if (!admin.apps.length) {
-    try {
-        console.log("🔌 [TITAN FIREBASE]: Connecting...");
+  try {
+    console.log('🔌 [TITAN FIREBASE]: Connecting...');
 
-        let serviceAccount;
+    const serviceAccount = parseServiceAccountFromEnv();
 
-        // SCENARIO 1: User provided the full JSON in one variable (Your Case)
-        if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-            try {
-                // JSON string ko object me convert karein
-                serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-                console.log("🔑 [TITAN FIREBASE]: Loaded via FIREBASE_SERVICE_ACCOUNT JSON.");
-            } catch (parseError) {
-                console.error("❌ [TITAN FIREBASE]: JSON Parse Failed. Check your .env string.");
-            }
-        } 
-        
-        // SCENARIO 2: Individual Variables (Fallback)
-        if (!serviceAccount && process.env.FIREBASE_PROJECT_ID) {
-            let privateKeyFromEnv = process.env.FIREBASE_PRIVATE_KEY;
-            if (privateKeyFromEnv) {
-                privateKeyFromEnv = formatPrivateKey(privateKeyFromEnv);
-            }
-
-            serviceAccount = {
-                projectId: process.env.FIREBASE_PROJECT_ID,
-                clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-                privateKey: privateKeyFromEnv || undefined
-            };
-        }
-
-        // If serviceAccount was loaded from JSON string, ensure private_key inside it is also processed
-        if (serviceAccount && serviceAccount.private_key && typeof serviceAccount.private_key === 'string') {
-            serviceAccount.private_key = formatPrivateKey(serviceAccount.private_key);
-        }
-
-        // Final Check
-        if (!serviceAccount || (!serviceAccount.privateKey && !serviceAccount.private_key)) {
-            throw new Error("No valid Firebase Keys found in .env (FIREBASE_SERVICE_ACCOUNT is missing or invalid, or individual keys are incomplete/invalid).");
-        }
-
-        // Initialize App
-        admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount),
-            // Project ID JSON me 'project_id' hota hai, aur variable me 'projectId'
-            storageBucket: `${serviceAccount.project_id || serviceAccount.projectId}.appspot.com` 
-        });
-        
-        console.log("✅ [TITAN FIREBASE]: System Online.");
-
-    } catch (error) {
-        console.warn("❌ [TITAN FIREBASE INIT FAILED]:", error.message);
-        // Hum yahan process.exit() nahi karenge taaki server baaki kaam karta rahe.
+    if (serviceAccount?.private_key && typeof serviceAccount.private_key === 'string') {
+      serviceAccount.private_key = formatPrivateKey(serviceAccount.private_key);
     }
+
+    const resolvedProjectId = (
+      serviceAccount?.project_id ||
+      serviceAccount?.projectId ||
+      process.env.FIREBASE_PROJECT_ID ||
+      ''
+    ).trim();
+
+    const resolvedClientEmail = (
+      serviceAccount?.client_email ||
+      serviceAccount?.clientEmail ||
+      process.env.FIREBASE_CLIENT_EMAIL ||
+      ''
+    ).trim();
+
+    const resolvedPrivateKey =
+      serviceAccount?.privateKey || serviceAccount?.private_key || '';
+
+    if (!resolvedProjectId || !resolvedClientEmail || !resolvedPrivateKey) {
+      throw new Error(
+        'Incomplete Firebase credentials. Provide valid FIREBASE_SERVICE_ACCOUNT or FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY.'
+      );
+    }
+
+    const certPayload = {
+      projectId: resolvedProjectId,
+      clientEmail: resolvedClientEmail,
+      privateKey: resolvedPrivateKey
+    };
+
+    const appOptions = {
+      credential: admin.credential.cert(certPayload)
+    };
+
+    const explicitBucket = (process.env.FIREBASE_STORAGE_BUCKET || '').trim();
+    if (explicitBucket) {
+      appOptions.storageBucket = explicitBucket;
+    } else if (resolvedProjectId) {
+      appOptions.storageBucket = `${resolvedProjectId}.appspot.com`;
+    }
+
+    admin.initializeApp(appOptions);
+    firebaseReady = true;
+    console.log('✅ [TITAN FIREBASE]: System Online.');
+  } catch (error) {
+    firebaseReady = false;
+    console.warn('❌ [TITAN FIREBASE INIT FAILED]:', error.message);
+  }
 }
 
-// Safely export bucket (Check if app exists first)
-const bucket = admin.apps.length ? admin.storage().bucket() : null;
+const getBucket = () => {
+  if (!admin.apps.length || !firebaseReady) return null;
+  try {
+    return admin.storage().bucket();
+  } catch (err) {
+    console.warn('[TITAN FIREBASE BUCKET WARN]:', err.message);
+    return null;
+  }
+};
 
-module.exports = { admin, bucket };
+const bucket = getBucket();
+const isFirebaseReady = () => Boolean(firebaseReady && admin.apps.length > 0);
+
+module.exports = {
+  admin,
+  bucket,
+  getBucket,
+  isFirebaseReady
+};

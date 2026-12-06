@@ -1,7 +1,8 @@
+'use strict';
+
 /**
  * @file src/models/User.js
  * @description Titan User Model (High-Scale Edition)
- * @capacity 500 Million+ Users (Uses BIGINT & Indexing)
  */
 
 const { DataTypes } = require('sequelize');
@@ -11,9 +12,7 @@ module.exports = (sequelize) => {
     'User',
     {
       id: {
-        // 🚀 SCALING FIX: 'INTEGER' ki limit 2 Billion hoti hai.
-        // 50 Crore users + future growth ke liye 'BIGINT' safe hai.
-        type: DataTypes.BIGINT, 
+        type: DataTypes.BIGINT.UNSIGNED,
         autoIncrement: true,
         primaryKey: true,
       },
@@ -41,7 +40,7 @@ module.exports = (sequelize) => {
         type: DataTypes.STRING(200),
         allowNull: false,
         validate: {
-          isEmail: true, // Data integrity check
+          isEmail: true,
         },
       },
 
@@ -51,13 +50,15 @@ module.exports = (sequelize) => {
       },
 
       role: {
-        type: DataTypes.ENUM('USER'),
+        type: DataTypes.ENUM('USER', 'ADMIN'),
+        allowNull: false,
         defaultValue: 'USER',
       },
 
-      // 💰 Payment & Status Management
+      // Payment & Status Management
       autoPayStatus: {
         type: DataTypes.BOOLEAN,
+        allowNull: false,
         defaultValue: false,
         field: 'auto_pay_status',
       },
@@ -73,20 +74,20 @@ module.exports = (sequelize) => {
         allowNull: true,
         field: 'razorpay_customer_id',
       },
-      
-      razorpaySubscriptionId: { // New field for Razorpay subscription ID
+
+      razorpaySubscriptionId: {
         type: DataTypes.STRING(200),
         allowNull: true,
         field: 'razorpay_subscription_id',
       },
 
-      // ✅ FIX FOR ERROR: Added 'premium' and 'banned'
       status: {
         type: DataTypes.ENUM('pending', 'active', 'inactive', 'premium', 'banned'),
+        allowNull: false,
         defaultValue: 'pending',
       },
 
-      // 🕒 Timestamps
+      // Timestamps
       createdAt: {
         type: DataTypes.DATE,
         allowNull: false,
@@ -101,29 +102,46 @@ module.exports = (sequelize) => {
       },
     },
     {
-      tableName: 'users',
+      tableName: process.env.USERS_TABLE || 'users',
       timestamps: true,
       underscored: true,
-      
-      // 🛡️ SECURITY: Soft Delete (Galti se user delete na ho)
-      // paranoid: true, // (Optional: Ise baad me enable kar sakte hain)
 
-      // 🚀 PERFORMANCE INDEXES (Crucial for 50Cr Users)
+      hooks: {
+        beforeValidate(user) {
+          if (typeof user.email === 'string') {
+            user.email = user.email.trim().toLowerCase();
+          }
+          if (typeof user.phone === 'string') {
+            user.phone = user.phone.trim();
+          }
+          if (typeof user.fullName === 'string') {
+            user.fullName = user.fullName.trim();
+          }
+        },
+      },
+
       indexes: [
         {
           name: 'idx_user_email',
           unique: true,
           fields: ['email'],
         },
-
         {
           name: 'idx_user_phone',
           fields: ['phone'],
         },
         {
-          name: 'idx_user_status', // Dashboard filtering ke liye fast hoga
+          name: 'idx_user_status',
           fields: ['status'],
-        }
+        },
+        {
+          name: 'idx_user_role',
+          fields: ['role'],
+        },
+        {
+          name: 'idx_user_razorpay_sub',
+          fields: ['razorpay_subscription_id'],
+        },
       ],
     }
   );

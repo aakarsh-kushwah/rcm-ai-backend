@@ -1,6 +1,7 @@
 ﻿'use strict';
 
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const axios = require('axios');
 const { wrapper } = require('axios-cookiejar-support');
@@ -13,9 +14,13 @@ const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const SESSION_TTL_SEC = 24 * 60 * 60; // 24 hours
 const SESSION_TTL_MS = SESSION_TTL_SEC * 1000;
+const MAX_CACHED_SESSIONS = 1000;
 const DISK_STORE_PATH = path.join(process.cwd(), 'tmp', 'rcm-sessions.json');
 
 const sessionCache = new Map();
+const loginInflight = new Map();
+let diskCache = null;
+let diskWriteQueue = Promise.resolve();
 
 class RcmAuthError extends Error {
   constructor(message = 'RCM authentication failed.') {
@@ -42,12 +47,42 @@ function redisKey(buyerId) {
   return `rcm:session:${String(buyerId).trim()}`;
 }
 
+function pruneSessionCache() {
+  const now = Date.now();
+  for (const [k, v] of sessionCache.entries()) {
+    if (!v || !v.session || now - Number(v.savedAt || 0) >= SESSION_TTL_MS) {
+      sessionCache.delete(k);
+    }
+  }
+  while (sessionCache.size > MAX_CACHED_SESSIONS) {
+    const oldestKey = sessionCache.keys().next().value;
+    if (!oldestKey) break;
+    sessionCache.delete(oldestKey);
+  }
+}
+
 function readDiskSessions() {
+  if (diskCache) {
+    const now = Date.now();
+    for (const [k, v] of Object.entries(diskCache)) {
+      if (!v || !v.token || !v.savedAt || now - Number(v.savedAt) >= SESSION_TTL_MS) {
+        delete diskCache[k];
+      }
+    }
+    return diskCache;
+  }
+
   try {
-    if (!fs.existsSync(DISK_STORE_PATH)) return {};
+    if (!fs.existsSync(DISK_STORE_PATH)) {
+      diskCache = {};
+      return diskCache;
+    }
     const raw = fs.readFileSync(DISK_STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw || '{}');
-    if (!parsed || typeof parsed !== 'object') return {};
+    if (!parsed || typeof parsed !== 'object') {
+      diskCache = {};
+      return diskCache;
+    }
 
     const now = Date.now();
     const clean = {};
@@ -56,26 +91,34 @@ function readDiskSessions() {
         clean[k] = v;
       }
     }
-    return clean;
+    diskCache = clean;
+    return diskCache;
   } catch {
-    return {};
+    diskCache = {};
+    return diskCache;
   }
 }
 
 function writeDiskSession(buyerId, entryOrNull) {
-  try {
-    const dir = path.dirname(DISK_STORE_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const store = readDiskSessions();
-    if (entryOrNull) {
-      store[String(buyerId)] = entryOrNull;
-    } else {
-      delete store[String(buyerId)];
-    }
-    fs.writeFileSync(DISK_STORE_PATH, JSON.stringify(store), 'utf8');
-  } catch {
-    // ignore disk write issues in restricted envs
+  const key = String(buyerId).trim();
+  if (!key) return;
+  const store = readDiskSessions();
+  if (entryOrNull) {
+    store[key] = entryOrNull;
+  } else {
+    delete store[key];
   }
+
+  const snapshot = JSON.stringify({ ...store });
+  const dir = path.dirname(DISK_STORE_PATH);
+  diskWriteQueue = diskWriteQueue
+    .then(async () => {
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.writeFile(DISK_STORE_PATH, snapshot, 'utf8');
+    })
+    .catch(() => {
+      // ignore disk write issues in restricted envs
+    });
 }
 
 function normalizeUrl(rawUrl, baseUrl) {
@@ -265,7 +308,7 @@ function buildSessionObject({ buyerId, token = '', refreshToken = '', baseUrl = 
     sessionPassword = pw ? String(pw).trim() : null;
   };
 
-  const login = async () => {
+  const runLoginOnce = async () => {
     if (!sessionPassword) {
       throw new RcmAuthError('Password is required to authenticate with RCM.');
     }
@@ -344,14 +387,27 @@ function buildSessionObject({ buyerId, token = '', refreshToken = '', baseUrl = 
     throw new RcmAuthError('Invalid RCM Buyer ID or Password.');
   };
 
+  const login = async () => {
+    const existing = loginInflight.get(safeBuyerId);
+    if (existing) return existing;
+
+    const promise = runLoginOnce().finally(() => {
+      if (loginInflight.get(safeBuyerId) === promise) {
+        loginInflight.delete(safeBuyerId);
+      }
+    });
+    loginInflight.set(safeBuyerId, promise);
+    return promise;
+  };
+
   const get = async (url, config = {}) => {
     await syncCookiesToAxios();
-    return client.get(normalizeUrl(url, cleanBase), config);
+    return client.get(normalizeUrl(url, cleanBase), { timeout: 15000, ...config });
   };
 
   const post = async (url, data, config = {}) => {
     await syncCookiesToAxios();
-    return client.post(normalizeUrl(url, cleanBase), data, config);
+    return client.post(normalizeUrl(url, cleanBase), data, { timeout: 15000, ...config });
   };
 
   const close = () => {
@@ -411,6 +467,7 @@ async function saveSession(buyerIdOrSession, maybeSession) {
       session: sess,
       savedAt: now
     });
+    pruneSessionCache();
 
     const serialized = typeof sess.toSerializable === 'function'
       ? sess.toSerializable()
@@ -435,6 +492,7 @@ async function getSession(buyerId) {
   const bId = String(buyerId || '').trim();
   if (!bId) return null;
 
+  pruneSessionCache();
   const cached = sessionCache.get(bId);
   if (cached && cached.session) {
     if (Date.now() - Number(cached.savedAt || 0) < SESSION_TTL_MS) {
@@ -456,6 +514,7 @@ async function getSession(buyerId) {
             baseUrl: parsed.baseUrl
           });
           sessionCache.set(bId, { session: rebuilt, savedAt: Date.now() });
+          pruneSessionCache();
           return rebuilt;
         }
       }
@@ -474,6 +533,7 @@ async function getSession(buyerId) {
       baseUrl: diskEntry.baseUrl
     });
     sessionCache.set(bId, { session: rebuilt, savedAt: Number(diskEntry.savedAt) || Date.now() });
+    pruneSessionCache();
     return rebuilt;
   }
 

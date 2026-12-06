@@ -84,7 +84,7 @@ server.requestTimeout = 90 * 1000;
 
 let isShuttingDown = false;
 let dbHealthy = false;
-let isCheckingDb = false;
+let checkDbPromise = null;
 let healthTimer = null;
 
 const isInfraPath = (req) =>
@@ -152,21 +152,27 @@ app.options("*", cors(corsOptions));
 
 // 5. Infra endpoints BEFORE the rate limiter so probes are never throttled
 const checkDb = async () => {
-    if (isCheckingDb || isShuttingDown) return;
-    isCheckingDb = true;
-    try {
-        if (typeof pingDB === "function") {
-            await pingDB();
-        } else {
-            await sequelize.authenticate();
+    if (isShuttingDown) return dbHealthy;
+    if (checkDbPromise) return checkDbPromise;
+
+    checkDbPromise = (async () => {
+        try {
+            if (typeof pingDB === "function") {
+                await pingDB();
+            } else if (sequelize && typeof sequelize.authenticate === "function") {
+                await sequelize.authenticate();
+            }
+            dbHealthy = true;
+        } catch (err) {
+            dbHealthy = false;
+            logger.error({ err: err.message }, "HealthCheck: database down");
+        } finally {
+            checkDbPromise = null;
         }
-        dbHealthy = true;
-    } catch (err) {
-        dbHealthy = false;
-        logger.error({ err: err.message }, "HealthCheck: database down");
-    } finally {
-        isCheckingDb = false;
-    }
+        return dbHealthy;
+    })();
+
+    return checkDbPromise;
 };
 
 // Liveness: "is the process alive?" Never fails because of DB. Fails only while shutting down.
@@ -228,13 +234,19 @@ const io = socketIo(server, {
 
 io.on("connection", (socket) => {
     socket.on("join", (room) => {
-        if (room && typeof room === "string" && room.length <= 64) {
-            socket.join(room);
+        if (typeof room === "string") {
+            const cleanRoom = room.trim();
+            if (cleanRoom && cleanRoom.length <= 64) {
+                socket.join(cleanRoom);
+            }
         }
     });
     socket.on("leave", (room) => {
-        if (room && typeof room === "string" && room.length <= 64) {
-            socket.leave(room);
+        if (typeof room === "string") {
+            const cleanRoom = room.trim();
+            if (cleanRoom && cleanRoom.length <= 64) {
+                socket.leave(cleanRoom);
+            }
         }
     });
 });
@@ -451,7 +463,7 @@ const startServer = async () => {
             logger.info(
                 {
                     port: PORT,
-                    env: process.env.NODE_ENV,
+                    nodeEnv: process.env.NODE_ENV,
                     node: NODE_NAME,
                     trustProxy: TRUST_PROXY_HOPS,
                     transports: SOCKET_TRANSPORTS,
@@ -513,9 +525,11 @@ const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
             );
 
         logger.info("All connections closed. Bye.");
+        clearTimeout(forceTimer);
         process.exit(exitCode);
     } catch (err) {
         logger.error({ err: err.message }, "Error during shutdown");
+        clearTimeout(forceTimer);
         process.exit(1);
     }
 };

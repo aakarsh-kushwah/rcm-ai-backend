@@ -1,693 +1,941 @@
+'use strict';
+
 /**
  * @file src/controllers/authController.js
- * @description Titan Authentication Core (Opaque Refresh Tokens, Rotation, Reuse Detection, HttpOnly Cookies)
+ * @description Titan Authentication Core
+ *  - Google OAuth login with race-safe user provisioning
+ *  - Opaque Refresh Tokens with rotation, grace-bounded reuse detection & background pruning
+ *  - Zero-Trust 2-Phase Admin Auth with isolated Phase-2 signing key
+ *  - Hardened with TiDB retry wrapper & safe production error handling
  */
 
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
-const { OAuth2Client } = require("google-auth-library");
+const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { OAuth2Client } = require('google-auth-library');
+const { Op } = require('sequelize');
+
+const models = require('../models');
+const { User, Admin, RefreshToken } = models;
+const { logger } = require('../utils/logger');
+const { sendAdminAlert } = require('../utils/emailService');
+
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-const { User, Admin, RefreshToken } = require("../models");
-const { Op } = require("sequelize");
-const { logger } = require("../utils/logger");
-const crypto = require("crypto");
-const { sendNewUserAlert, sendAdminAlert } = require("../utils/emailService");
 
+// ============================================================
 // ⚙️ CONFIGURATION
-const JWT_ACCESS_EXPIRY = process.env.JWT_ACCESS_EXPIRY || "15m";
+// ============================================================
+const JWT_ACCESS_EXPIRY = process.env.JWT_ACCESS_EXPIRY || '15m';
 const SALT_ROUNDS = 10;
-const isProduction = process.env.NODE_ENV === "production";
-const REFRESH_COOKIE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90-day persistent sliding window
+const isProduction = process.env.NODE_ENV === 'production';
+const REFRESH_COOKIE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90-day sliding window
+const REUSE_GRACE_MS = 60 * 1000; // parallel tabs/requests grace window
+const REVOKED_PRUNE_AGE_MS = 7 * 24 * 60 * 60 * 1000; // keep revoked audit trail 7 days
 
-// Decided per request instead of trusting NODE_ENV alone. When the frontend and the API live on
-// different domains the cookie MUST be Secure + SameSite=None, otherwise the browser never sends it
-// on cross-site XHR/fetch and every refresh fails. `req.secure` is correct behind Render/Cloudflare
-// because `trust proxy` is set in server.js.
+const USER_REFRESH_COOKIE = 'userRefreshToken';
+const ADMIN_REFRESH_COOKIE = 'adminRefreshToken';
+const LEGACY_REFRESH_COOKIE = 'refreshToken';
+const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'rcmaiasistant@gmail.com').toLowerCase().trim();
+
+// ============================================================
+// 🛡️ INTERNAL HELPERS
+// ============================================================
+const dbRetry =
+  typeof models.withDbRetry === 'function'
+    ? models.withDbRetry
+    : async (fn, retries = 3, baseDelayMs = 250) => {
+        let lastErr;
+        for (let attempt = 1; attempt <= retries; attempt += 1) {
+          try {
+            return await fn();
+          } catch (err) {
+            lastErr = err;
+            const msg = `${err?.code || ''} ${err?.message || ''}`;
+            if (
+              !/ECONNRESET|ETIMEDOUT|EPIPE|PROTOCOL_CONNECTION_LOST|Connection lost/i.test(msg) ||
+              attempt === retries
+            ) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+          }
+        }
+        throw lastErr;
+      };
+
+const getJwtSecret = () => {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) throw new Error('JWT_SECRET is not configured.');
+  return secret;
+};
+
+// Separate derived secret so a Phase-1 temp token can NEVER authenticate normal admin routes
+const getAdminPhase2Secret = () =>
+  crypto.createHash('sha256').update(`${getJwtSecret()}:admin-phase2-temp`).digest('hex');
+
+const hashToken = (rawToken) =>
+  crypto.createHash('sha256').update(String(rawToken)).digest('hex');
+
+const normalizeEmail = (email) =>
+  typeof email === 'string' ? email.toLowerCase().trim() : '';
+
+const safeUserAgent = (req) => {
+  const ua = req?.headers?.['user-agent'];
+  return ua ? String(ua).slice(0, 250) : null;
+};
+
+const timingSafeStringEqual = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
 const getCookieOptions = (req) => {
-    const secure = isProduction || !!req.secure;
-    return {
-        httpOnly: true,
-        secure,
-        sameSite: secure ? "none" : "lax",
-        maxAge: REFRESH_COOKIE_MAX_AGE_MS,
-    };
+  const secure = isProduction || Boolean(req.secure);
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+    path: '/'
+  };
 };
 
-// Express 4 turns maxAge into a fresh `expires`, so clearCookie() with maxAge never actually clears.
-// Always clear with options that have no maxAge.
+// Express 4 converts maxAge into expires, so clearCookie must omit maxAge
 const getClearCookieOptions = (req) => {
-    const { maxAge, ...rest } = getCookieOptions(req);
-    return rest;
+  const { maxAge, ...rest } = getCookieOptions(req);
+  return rest;
 };
 
-// Separate cookies so an admin login can never overwrite a user's refresh token (and vice versa).
-const USER_REFRESH_COOKIE = "userRefreshToken";
-const ADMIN_REFRESH_COOKIE = "adminRefreshToken";
-const LEGACY_REFRESH_COOKIE = "refreshToken"; // still read so already-logged-in sessions survive the deploy
-const REUSE_GRACE_MS = 60 * 1000; // parallel requests / multiple tabs may legitimately reuse a just-rotated token
-
-const clearRefreshCookies = (req, res, ...names) =>
-    names.forEach((name) => res.clearCookie(name, getClearCookieOptions(req)));
-
-// Helper: Token Generator (Access Token JWT)
-const generateToken = (user, expiresIn) => {
-    const parsedId = parseInt(user.id, 10);
-    const tokenId = Number.isNaN(parsedId) ? user.id : parsedId;
-    return jwt.sign(
-        { 
-            id: tokenId,
-            role: user.role || "USER",
-            status: user.status,
-            isApproved: user.isApproved 
-        }, 
-        process.env.JWT_SECRET, 
-        { expiresIn }
-    );
+const clearRefreshCookies = (req, res, ...names) => {
+  const opts = getClearCookieOptions(req);
+  names.forEach((name) => res.clearCookie(name, opts));
 };
 
-// Helper: Generate Opaque Refresh Token & Store Hash in DB (with Sliding Expiration & Audit field firstIssuedAt)
-const generateOpaqueRefreshToken = async (userId, adminId, userType, userAgent, existingFirstIssuedAt) => {
-    const rawToken = crypto.randomBytes(40).toString("hex");
-    const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-    const now = Date.now();
-    const expiresAt = new Date(now + 90 * 24 * 60 * 60 * 1000); // 90 days sliding expiry
-    const firstIssuedAt = existingFirstIssuedAt ? new Date(existingFirstIssuedAt) : new Date(now);
+const generateToken = (entity, expiresIn = JWT_ACCESS_EXPIRY) => {
+  const parsedId = parseInt(entity.id, 10);
+  const tokenId = Number.isNaN(parsedId) ? entity.id : parsedId;
+  return jwt.sign(
+    {
+      id: tokenId,
+      role: entity.role || 'USER',
+      status: entity.status,
+      isApproved: entity.isApproved
+    },
+    getJwtSecret(),
+    { expiresIn }
+  );
+};
 
-    await RefreshToken.create({
+const scheduleTokenPruning = ({ userId = null, adminId = null, userType = 'USER' }) => {
+  setImmediate(async () => {
+    try {
+      const ownerWhere = userType === 'ADMIN' ? { adminId } : { userId };
+      if (!ownerWhere.userId && !ownerWhere.adminId) return;
+
+      const now = new Date();
+      const oldRevokedCutoff = new Date(Date.now() - REVOKED_PRUNE_AGE_MS);
+
+      await dbRetry(
+        () =>
+          RefreshToken.destroy({
+            where: {
+              ...ownerWhere,
+              userType,
+              [Op.or]: [
+                { expiresAt: { [Op.lt]: now } },
+                { revokedAt: { [Op.lt]: oldRevokedCutoff } }
+              ]
+            }
+          }),
+        2,
+        250
+      );
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Background refresh token prune skipped');
+    }
+  });
+};
+
+const generateOpaqueRefreshToken = async (
+  userId,
+  adminId,
+  userType,
+  userAgent,
+  existingFirstIssuedAt
+) => {
+  const rawToken = crypto.randomBytes(40).toString('hex');
+  const tokenHash = hashToken(rawToken);
+  const now = Date.now();
+  const expiresAt = new Date(now + REFRESH_COOKIE_MAX_AGE_MS);
+  const firstIssuedAt = existingFirstIssuedAt ? new Date(existingFirstIssuedAt) : new Date(now);
+
+  await dbRetry(
+    () =>
+      RefreshToken.create({
         userId: userId || null,
         adminId: adminId || null,
-        userType: userType || "USER",
+        userType: userType || 'USER',
         tokenHash,
         expiresAt,
         firstIssuedAt,
         userAgent: userAgent || null
-    });
+      }),
+    3,
+    250
+  );
 
-    return rawToken;
+  // Keep RefreshToken table lean at scale without blocking the login/refresh response
+  scheduleTokenPruning({ userId, adminId, userType: userType || 'USER' });
+
+  return rawToken;
 };
 
-// Helper: Generate a secure 6-digit verification code
-const generateVerificationCode = () => {
-    return crypto.randomInt(100000, 999999).toString();
-};
+const generateVerificationCode = () =>
+  crypto.randomInt(100000, 1000000).toString();
 
 // ============================================================
 // 1. GOOGLE OAUTH LOGIN & ONBOARDING (User)
 // ============================================================
 exports.googleAuthLogin = async (req, res) => {
-    const { credential } = req.body;
+  const { credential } = req.body || {};
 
-    if (!credential) {
-        return res.status(400).json({ success: false, message: "Google ID token (credential) is required." });
+  if (!credential || typeof credential !== 'string') {
+    return res.status(400).json({
+      success: false,
+      message: 'Google ID token (credential) is required.'
+    });
+  }
+
+  try {
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: process.env.GOOGLE_CLIENT_ID
+    });
+
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid Google credential payload.'
+      });
     }
 
-    try {
-        const ticket = await googleClient.verifyIdToken({
-            idToken: credential,
-            audience: process.env.GOOGLE_CLIENT_ID,
-        });
+    const { name, picture, sub: googleId, email_verified: emailVerified } = payload;
+    const cleanEmail = normalizeEmail(payload.email);
 
-        const payload = ticket.getPayload();
-        const { email, name, picture, sub: googleId, email_verified } = payload;
+    if (!emailVerified) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Google auth failed: Email not verified');
+      return res.status(401).json({
+        success: false,
+        message: 'Google account email is not verified.'
+      });
+    }
 
-        if (!email_verified) {
-            logger.warn({ traceId: req.id, email }, "Google auth failed: Email not verified");
-            return res.status(401).json({ success: false, message: "Google account email is not verified." });
+    let isNewUser = false;
+    let user = await dbRetry(() =>
+      User.findOne({
+        where: {
+          [Op.or]: [{ googleId }, { email: cleanEmail }]
         }
+      })
+    );
 
-        let isNewUser = false;
-
-        let user = await User.findOne({
-            where: {
-                [Op.or]: [
-                    { googleId: googleId },
-                    { email: email.toLowerCase().trim() }
-                ]
-            }
-        });
-
-        if (user) {
-            let updated = false;
-            if (!user.googleId) {
-                user.googleId = googleId;
-                updated = true;
-            }
-            if (!user.avatar && picture) {
-                user.avatar = picture;
-                updated = true;
-            }
-            if (updated) {
-                await user.save();
-            }
+    if (user) {
+      let updated = false;
+      if (!user.googleId) {
+        user.googleId = googleId;
+        updated = true;
+      }
+      if (!user.avatar && picture) {
+        user.avatar = picture;
+        updated = true;
+      }
+      if (updated) {
+        await dbRetry(() => user.save());
+      }
+    } else {
+      try {
+        user = await dbRetry(() =>
+          User.create({
+            fullName: (name && String(name).trim().slice(0, 120)) || 'Google User',
+            email: cleanEmail,
+            googleId,
+            avatar: picture || null,
+            status: 'active',
+            autoPayStatus: false,
+            nextBillingDate: null
+          })
+        );
+        isNewUser = true;
+        logger.info({ traceId: req.id, userId: user.id }, 'New user registered via Google OAuth');
+      } catch (createErr) {
+        // Handle concurrent double-click / multi-tab signup race cleanly
+        if (createErr?.name === 'SequelizeUniqueConstraintError') {
+          user = await dbRetry(() =>
+            User.findOne({
+              where: { [Op.or]: [{ googleId }, { email: cleanEmail }] }
+            })
+          );
+          if (!user) throw createErr;
         } else {
-            isNewUser = true; // Mark as new user
-            user = await User.create({
-                fullName: name || "Google User",
-                email: email.toLowerCase().trim(),
-                googleId: googleId,
-                avatar: picture || null,
-                status: "active",
-                autoPayStatus: false,
-                nextBillingDate: null
-            });
-            logger.info({ traceId: req.id, userId: user.id }, "New user registered via Google OAuth");
+          throw createErr;
         }
-
-        if (user.status === "banned" || user.status === "suspended") {
-            logger.warn({ traceId: req.id, userId: user.id }, "Google login attempt: Account suspended/banned");
-            return res.status(403).json({ success: false, message: "🚫 Account Suspended. Contact Support." });
-        }
-
-        const accessToken = generateToken(user, JWT_ACCESS_EXPIRY);
-        const refreshTokenVal = await generateOpaqueRefreshToken(user.id, null, "USER", req.headers["user-agent"]);
-
-        // Asynchronous non-blocking admin alert
-        if (isNewUser) {
-          // Non-blocking asynchronous dispatch: user receives 200 OK immediately
-          setImmediate(async () => {
-            try {
-              const totalUsersCount = await User.count();
-              await sendAdminAlert({
-                type: 'NEW_USER_REGISTRATION',
-                user: {
-                  name: user.fullName || user.name || 'New Member',
-                  email: user.email,
-                  role: user.role || 'USER',
-                  id: user.id
-                },
-                totalUsers: totalUsersCount,
-                ip: req.ip || req.headers['x-forwarded-for'],
-                userAgent: req.headers['user-agent']
-              });
-            } catch (err) {
-              console.error('❌ [Admin Alert Background Error]:', err.message);
-            }
-          });
-        }
-
-        // Set HttpOnly Cookie
-        res.cookie(USER_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, userId: user.id, role: user.role }, "Google authentication successful");
-
-        res.json({
-            success: true,
-            message: "Authentication successful!",
-            token: accessToken,
-            accessToken,
-            refreshToken: refreshTokenVal,
-            user: {
-                id: user.id,
-                fullName: user.fullName,
-                email: user.email,
-                rcmId: user.rcmId,
-                avatar: user.avatar,
-                status: user.status,
-                role: user.role,
-            }
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Google Auth Verification Error");
-        res.status(500).json({ success: false, message: "Google authentication failed.", error: error.message });
+      }
     }
+
+    if (user.status === 'banned' || user.status === 'suspended') {
+      logger.warn({ traceId: req.id, userId: user.id }, 'Google login attempt: Account suspended/banned');
+      return res.status(403).json({
+        success: false,
+        message: '🚫 Account Suspended. Contact Support.'
+      });
+    }
+
+    const accessToken = generateToken(user, JWT_ACCESS_EXPIRY);
+    const refreshTokenVal = await generateOpaqueRefreshToken(
+      user.id,
+      null,
+      'USER',
+      safeUserAgent(req)
+    );
+
+    if (isNewUser) {
+      const clientIp = req.ip || req.headers['x-forwarded-for'];
+      const clientUa = safeUserAgent(req);
+      setImmediate(async () => {
+        try {
+          const totalUsersCount = await dbRetry(() => User.count(), 2, 250).catch(() => null);
+          await sendAdminAlert({
+            type: 'NEW_USER_REGISTRATION',
+            user: {
+              name: user.fullName || user.name || 'New Member',
+              email: user.email,
+              role: user.role || 'USER',
+              id: user.id
+            },
+            totalUsers: totalUsersCount,
+            ip: clientIp,
+            userAgent: clientUa
+          });
+        } catch (err) {
+          logger.warn({ err: err.message }, 'Admin Alert background dispatch failed');
+        }
+      });
+    }
+
+    res.cookie(USER_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
+
+    logger.info({ traceId: req.id, userId: user.id, role: user.role }, 'Google authentication successful');
+
+    return res.json({
+      success: true,
+      message: 'Authentication successful!',
+      token: accessToken,
+      accessToken,
+      refreshToken: refreshTokenVal,
+      user: {
+        id: user.id,
+        fullName: user.fullName,
+        email: user.email,
+        rcmId: user.rcmId,
+        avatar: user.avatar,
+        status: user.status,
+        role: user.role
+      }
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Google Auth Verification Error');
+    return res.status(500).json({
+      success: false,
+      message: 'Google authentication failed.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };
 
 // ============================================================
 // 2. ADMIN SIGNUP (Secure Protocol)
 // ============================================================
 exports.adminSignup = async (req, res) => {
-    const { fullName, email, phone, password } = req.body;
+  const { fullName, email, phone, password } = req.body || {};
+  const cleanEmail = normalizeEmail(email);
 
-    try {
-        const existingAdmin = await User.findOne({ where: { email } });
-        if (existingAdmin) {
-            logger.warn({ traceId: req.id, email }, "Admin signup attempt: Admin already exists");
-            return res.status(409).json({ message: "Admin already exists." });
-        }
+  if (!fullName || !cleanEmail || !password) {
+    return res.status(400).json({
+      success: false,
+      message: 'Full name, valid email, and password are required.'
+    });
+  }
 
-        const hashedPassword = await bcrypt.hash(password, SALT_ROUNDS);
-        const isSuperAdmin = email.toLowerCase() === "rcmaiasistant@gmail.com";
-        const verificationCode = generateVerificationCode();
-
-        const admin = await User.create({
-            fullName,
-            email,
-            phone,
-            password: hashedPassword,
-            role: "ADMIN",
-            status: isSuperAdmin ? "active" : "pending",
-            isApproved: isSuperAdmin ? true : false,
-            verificationCode,
-        });
-
-        logger.info({ traceId: req.id, adminId: admin.id, email: admin.email }, "New admin registered, awaiting verification");
-
-
-        res.status(202).json({
-            success: true,
-            message: "✅ Admin registration successful. Awaiting verification.",
-            user: {
-                id: admin.id,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            }
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Signup Error");
-        res.status(500).json({ message: "System Error.", error: error.message });
+  try {
+    const existingAdmin = await dbRetry(() => User.findOne({ where: { email: cleanEmail } }));
+    if (existingAdmin) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin signup attempt: Admin already exists');
+      return res.status(409).json({ success: false, message: 'Admin already exists.' });
     }
+
+    const hashedPassword = await bcrypt.hash(String(password), SALT_ROUNDS);
+    const isSuperAdmin = cleanEmail === SUPER_ADMIN_EMAIL;
+    const verificationCode = generateVerificationCode();
+
+    const admin = await dbRetry(() =>
+      User.create({
+        fullName: String(fullName).trim().slice(0, 120),
+        email: cleanEmail,
+        phone: phone ? String(phone).trim().slice(0, 20) : null,
+        password: hashedPassword,
+        role: 'ADMIN',
+        status: isSuperAdmin ? 'active' : 'pending',
+        isApproved: isSuperAdmin,
+        verificationCode
+      })
+    );
+
+    logger.info({ traceId: req.id, adminId: admin.id, email: admin.email }, 'New admin registered, awaiting verification');
+
+    return res.status(202).json({
+      success: true,
+      message: '✅ Admin registration successful. Awaiting verification.',
+      user: {
+        id: admin.id,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        isApproved: admin.isApproved
+      }
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Admin Signup Error');
+    return res.status(500).json({
+      success: false,
+      message: 'System Error.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };
 
 // ============================================================
-// 3. REFRESH TOKEN (Automated User Rotation & Reuse Detection)
+// 3. SHARED REFRESH ROTATION ENGINE (User & Admin)
 // ============================================================
-exports.refreshToken = async (req, res) => {
-    const rawToken = req.cookies?.[USER_REFRESH_COOKIE] || req.cookies?.[LEGACY_REFRESH_COOKIE];
+async function handleRefreshRotation(req, res, { userType, cookieName, loadEntity, validateEntity, shapeUser }) {
+  const rawToken = req.cookies?.[cookieName] || req.cookies?.[LEGACY_REFRESH_COOKIE];
 
-    if (!rawToken) {
-        return res.status(401).json({ success: false, message: "Refresh token not provided in cookie." });
+  if (!rawToken) {
+    return res.status(401).json({
+      success: false,
+      message: `${userType === 'ADMIN' ? 'Admin refresh' : 'Refresh'} token not provided in cookie.`
+    });
+  }
+
+  try {
+    const tokenHash = hashToken(rawToken);
+    const tokenRecord = await dbRetry(() =>
+      RefreshToken.findOne({ where: { tokenHash, userType } })
+    );
+
+    if (!tokenRecord) {
+      logger.warn({ traceId: req.id, userType }, 'Refresh token not found in DB');
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid or expired refresh token.'
+      });
     }
 
-    try {
-        const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-        const tokenRecord = await RefreshToken.findOne({ where: { tokenHash, userType: "USER" } });
+    const now = new Date();
+    if (tokenRecord.expiresAt < now) {
+      if (!tokenRecord.revokedAt) {
+        await dbRetry(() => tokenRecord.update({ revokedAt: now })).catch(() => {});
+      }
+      clearRefreshCookies(req, res, cookieName, LEGACY_REFRESH_COOKIE);
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token expired.'
+      });
+    }
 
-        if (!tokenRecord) {
-            logger.warn({ traceId: req.id }, "Refresh token not found in DB");
-            return res.status(401).json({ success: false, message: "Invalid or expired refresh token." });
-        }
+    const ownerField = userType === 'ADMIN' ? 'adminId' : 'userId';
+    const ownerId = tokenRecord[ownerField];
 
-        if (tokenRecord.expiresAt < new Date()) {
-            await tokenRecord.update({ revokedAt: new Date() });
-            return res.status(401).json({ success: false, message: "Refresh token expired." });
-        }
-
-        // Reuse Detection: If already revoked, compromise suspected! Revoke all user tokens.
-        if (tokenRecord.revokedAt) {
-            const revokedTime = new Date(tokenRecord.revokedAt).getTime();
-            const currentTime = Date.now();
-            const gracePeriod = REUSE_GRACE_MS;
-
-            if ((currentTime - revokedTime) <= gracePeriod) {
-                // Within grace period, do NOT terminate sessions, issue new token
-                logger.warn({ traceId: req.id, userId: tokenRecord.userId }, "Refresh token reuse detected within grace period. Issuing new token.");
-                // Proceed to the normal token rotation logic (which is after this if block)
-            } else {
-                // Outside grace period, terminate sessions
-                logger.error({ traceId: req.id, userId: tokenRecord.userId }, "🚨 Refresh Token Reuse Detected! Revoking all sessions.");
-                await RefreshToken.update(
-                    { revokedAt: new Date() },
-                    { where: { userId: tokenRecord.userId, userType: "USER", revokedAt: null } }
-                );
-                clearRefreshCookies(req, res, USER_REFRESH_COOKIE, LEGACY_REFRESH_COOKIE);
-                return res.status(401).json({ success: false, message: "Security Alert: Token reuse detected. All sessions revoked." });
-            }
-        }
-
-        const user = await User.findByPk(tokenRecord.userId);
-        if (!user) {
-            return res.status(401).json({ success: false, message: "User not found." });
-        }
-
-        // Rotate: Revoke current token
-        await tokenRecord.update({ revokedAt: new Date() });
-
-        // Issue new access token and new opaque refresh token (carrying over firstIssued)
-        const newAccessToken = generateToken(user, JWT_ACCESS_EXPIRY);
-        const newRefreshTokenVal = await generateOpaqueRefreshToken(user.id, null, "USER", req.headers["user-agent"], tokenRecord.firstIssuedAt || tokenRecord.createdAt);
-
-        res.cookie(USER_REFRESH_COOKIE, newRefreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, userId: user.id }, "User access token refreshed successfully with rotation");
-
-        res.json({
-            success: true,
-            message: "Access token refreshed.",
-            token: newAccessToken,
-            accessToken: newAccessToken,
-            refreshToken: newRefreshTokenVal,
-            user: {
-                id: user.id,
-                fullName: user.fullName,
-                email: user.email,
-                rcmId: user.rcmId,
-                status: user.status,
-                role: user.role,
-            },
+    // Reuse detection: allow brief grace period for parallel tabs without extending revokedAt
+    let withinGraceReuse = false;
+    if (tokenRecord.revokedAt) {
+      const sinceRevokedMs = Date.now() - new Date(tokenRecord.revokedAt).getTime();
+      if (sinceRevokedMs <= REUSE_GRACE_MS) {
+        withinGraceReuse = true;
+        logger.warn({ traceId: req.id, [ownerField]: ownerId, userType }, 'Refresh token reuse within grace period.');
+      } else {
+        logger.error({ traceId: req.id, [ownerField]: ownerId, userType }, '🚨 Refresh Token Reuse Detected! Revoking all sessions.');
+        await dbRetry(() =>
+          RefreshToken.update(
+            { revokedAt: now },
+            { where: { [ownerField]: ownerId, userType, revokedAt: null } }
+          )
+        );
+        clearRefreshCookies(req, res, cookieName, LEGACY_REFRESH_COOKIE);
+        return res.status(401).json({
+          success: false,
+          message: 'Security Alert: Token reuse detected. All sessions revoked.'
         });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Refresh Token Error");
-        return res.status(500).json({ success: false, message: "Could not refresh session right now. Please retry." });
-    }
-};
-
-// ============================================================
-// 3.1. ADMIN REFRESH TOKEN (Automated Admin Rotation & Reuse Detection)
-// ============================================================
-exports.adminRefresh = async (req, res) => {
-    const rawToken = req.cookies?.[ADMIN_REFRESH_COOKIE] || req.cookies?.[LEGACY_REFRESH_COOKIE];
-
-    if (!rawToken) {
-        return res.status(401).json({ success: false, message: "Admin refresh token not provided in cookie." });
+      }
     }
 
-    try {
-        const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-        const tokenRecord = await RefreshToken.findOne({ where: { tokenHash, userType: "ADMIN" } });
-
-        if (!tokenRecord) {
-            return res.status(401).json({ success: false, message: "Invalid or expired admin refresh token." });
-        }
-
-        if (tokenRecord.expiresAt < new Date()) {
-            await tokenRecord.update({ revokedAt: new Date() });
-            return res.status(401).json({ success: false, message: "Admin refresh token expired." });
-        }
-
-        if (tokenRecord.revokedAt) {
-            const sinceRevokedMs = Date.now() - new Date(tokenRecord.revokedAt).getTime();
-            if (sinceRevokedMs <= REUSE_GRACE_MS) {
-                // Parallel request or second tab raced the rotation: not an attack, just issue a fresh token.
-                logger.warn({ traceId: req.id, adminId: tokenRecord.adminId }, "Admin refresh token reuse within grace period. Issuing new token.");
-            } else {
-                logger.error({ traceId: req.id, adminId: tokenRecord.adminId }, "🚨 Admin Refresh Token Reuse Detected! Revoking all sessions.");
-                await RefreshToken.update(
-                    { revokedAt: new Date() },
-                    { where: { adminId: tokenRecord.adminId, userType: "ADMIN", revokedAt: null } }
-                );
-                clearRefreshCookies(req, res, ADMIN_REFRESH_COOKIE, LEGACY_REFRESH_COOKIE);
-                return res.status(401).json({ success: false, message: "Security Alert: Token reuse detected. All admin sessions revoked." });
-            }
-        }
-
-        const admin = await Admin.findByPk(tokenRecord.adminId);
-        if (!admin || !admin.isApproved || admin.status !== "active") {
-            return res.status(403).json({ success: false, message: "Admin account not active or approved." });
-        }
-
-        await tokenRecord.update({ revokedAt: new Date() });
-
-        const newAccessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
-        const newRefreshTokenVal = await generateOpaqueRefreshToken(null, admin.id, "ADMIN", req.headers["user-agent"], tokenRecord.firstIssuedAt || tokenRecord.createdAt);
-
-        res.cookie(ADMIN_REFRESH_COOKIE, newRefreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, adminId: admin.id }, "Admin access token refreshed successfully");
-
-        res.json({
-            success: true,
-            message: "Admin access token refreshed.",
-            token: newAccessToken,
-            accessToken: newAccessToken,
-            refreshToken: newRefreshTokenVal,
-            user: {
-                id: admin.id,
-                fullName: admin.name,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            }
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Refresh Error");
-        return res.status(500).json({ success: false, message: "Could not refresh admin session right now. Please retry." });
+    const entity = await dbRetry(() => loadEntity(ownerId));
+    const validationErr = validateEntity(entity);
+    if (validationErr) {
+      if (validationErr.revokeAll) {
+        await dbRetry(() =>
+          RefreshToken.update(
+            { revokedAt: now },
+            { where: { [ownerField]: ownerId, userType, revokedAt: null } }
+          )
+        ).catch(() => {});
+        clearRefreshCookies(req, res, cookieName, LEGACY_REFRESH_COOKIE);
+      }
+      return res.status(validationErr.status).json({
+        success: false,
+        message: validationErr.message
+      });
     }
-};
+
+    // Rotate without bumping original revokedAt if already in grace window
+    if (!withinGraceReuse) {
+      await dbRetry(() => tokenRecord.update({ revokedAt: now }));
+    }
+
+    const newAccessToken = generateToken(entity, JWT_ACCESS_EXPIRY);
+    const newRefreshTokenVal = await generateOpaqueRefreshToken(
+      userType === 'USER' ? entity.id : null,
+      userType === 'ADMIN' ? entity.id : null,
+      userType,
+      safeUserAgent(req),
+      tokenRecord.firstIssuedAt || tokenRecord.createdAt
+    );
+
+    res.cookie(cookieName, newRefreshTokenVal, getCookieOptions(req));
+
+    logger.info({ traceId: req.id, [ownerField]: entity.id, userType }, 'Access token refreshed with rotation');
+
+    return res.json({
+      success: true,
+      message: `${userType === 'ADMIN' ? 'Admin access' : 'Access'} token refreshed.`,
+      token: newAccessToken,
+      accessToken: newAccessToken,
+      refreshToken: newRefreshTokenVal,
+      user: shapeUser(entity)
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, userType, error: error.message }, 'Refresh Token Error');
+    return res.status(500).json({
+      success: false,
+      message: 'Could not refresh session right now. Please retry.'
+    });
+  }
+}
 
 // ============================================================
-// 3.2. LOGOUT (Revoke DB token + Clear Cookie)
+// 3.1. USER REFRESH TOKEN
+// ============================================================
+exports.refreshToken = (req, res) =>
+  handleRefreshRotation(req, res, {
+    userType: 'USER',
+    cookieName: USER_REFRESH_COOKIE,
+    loadEntity: (id) => User.findByPk(id),
+    validateEntity: (user) => {
+      if (!user) return { status: 401, message: 'User not found.', revokeAll: false };
+      if (user.status === 'banned' || user.status === 'suspended') {
+        return { status: 403, message: '🚫 Account Suspended. Contact Support.', revokeAll: true };
+      }
+      return null;
+    },
+    shapeUser: (user) => ({
+      id: user.id,
+      fullName: user.fullName,
+      email: user.email,
+      rcmId: user.rcmId,
+      avatar: user.avatar,
+      status: user.status,
+      role: user.role
+    })
+  });
+
+// ============================================================
+// 3.2. ADMIN REFRESH TOKEN
+// ============================================================
+exports.adminRefresh = (req, res) =>
+  handleRefreshRotation(req, res, {
+    userType: 'ADMIN',
+    cookieName: ADMIN_REFRESH_COOKIE,
+    loadEntity: (id) => Admin.findByPk(id),
+    validateEntity: (admin) => {
+      if (!admin || !admin.isApproved || admin.status !== 'active') {
+        return { status: 403, message: 'Admin account not active or approved.', revokeAll: true };
+      }
+      return null;
+    },
+    shapeUser: (admin) => ({
+      id: admin.id,
+      fullName: admin.name,
+      email: admin.email,
+      role: admin.role,
+      status: admin.status,
+      isApproved: admin.isApproved
+    })
+  });
+
+// ============================================================
+// 3.3. LOGOUT (Revoke DB tokens in one query + Clear Cookies)
 // ============================================================
 exports.logout = async (req, res) => {
-    try {
-        const rawTokens = [
-            req.cookies?.[USER_REFRESH_COOKIE],
-            req.cookies?.[ADMIN_REFRESH_COOKIE],
-            req.cookies?.[LEGACY_REFRESH_COOKIE],
-        ].filter(Boolean);
+  try {
+    const rawTokens = [
+      req.cookies?.[USER_REFRESH_COOKIE],
+      req.cookies?.[ADMIN_REFRESH_COOKIE],
+      req.cookies?.[LEGACY_REFRESH_COOKIE]
+    ].filter(Boolean);
 
-        for (const rawToken of rawTokens) {
-            const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
-            await RefreshToken.update({ revokedAt: new Date() }, { where: { tokenHash, revokedAt: null } });
-        }
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message }, "Logout: failed to revoke refresh token");
+    if (rawTokens.length > 0) {
+      const hashes = [...new Set(rawTokens.map(hashToken))];
+      await dbRetry(() =>
+        RefreshToken.update(
+          { revokedAt: new Date() },
+          { where: { tokenHash: { [Op.in]: hashes }, revokedAt: null } }
+        )
+      );
     }
-    clearRefreshCookies(req, res, USER_REFRESH_COOKIE, ADMIN_REFRESH_COOKIE, LEGACY_REFRESH_COOKIE);
-    res.json({ success: true, message: "Logged out successfully." });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Logout: failed to revoke refresh token');
+  }
+
+  clearRefreshCookies(req, res, USER_REFRESH_COOKIE, ADMIN_REFRESH_COOKIE, LEGACY_REFRESH_COOKIE);
+  return res.json({ success: true, message: 'Logged out successfully.' });
 };
 
-/**
- * @route   POST /api/auth/admin/verify
- * @desc    Verify Admin with code
- * @access  Public
- */
+// ============================================================
+// 3.4. ADMIN VERIFY (Code verification)
+// ============================================================
 exports.adminVerify = async (req, res) => {
-    const { email, code } = req.body;
+  const { email, code } = req.body || {};
+  const cleanEmail = normalizeEmail(email);
+  const cleanCode = typeof code === 'string' || typeof code === 'number' ? String(code).trim() : '';
 
-    try {
-        const admin = await User.findOne({ where: { email } });
+  if (!cleanEmail || !cleanCode) {
+    return res.status(400).json({
+      success: false,
+      message: 'Email and verification code are required.'
+    });
+  }
 
-        if (!admin) {
-            logger.warn({ traceId: req.id, email }, "Admin verification failed: Admin not found");
-            return res.status(404).json({ success: false, message: "Admin not found." });
-        }
+  try {
+    const admin = await dbRetry(() => User.findOne({ where: { email: cleanEmail } }));
 
-        if (admin.verificationCode !== code) {
-            logger.warn({ traceId: req.id, email }, "Admin verification failed: Invalid code");
-            return res.status(400).json({ success: false, message: "Invalid verification code." });
-        }
-
-        admin.status = "active";
-        admin.isApproved = true;
-        admin.verificationCode = null;
-        await admin.save();
-
-        const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
-        const refreshTokenVal = await generateOpaqueRefreshToken(null, admin.id, "ADMIN", req.headers["user-agent"]);
-
-        res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, adminId: admin.id, email: admin.email }, "Admin account verified and activated");
-
-        res.json({
-            success: true,
-            message: "✅ Admin account verified and activated.",
-            token: accessToken,
-            accessToken,
-            refreshToken: refreshTokenVal,
-            user: {
-                id: admin.id,
-                fullName: admin.fullName,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            }
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Verification Error");
-        res.status(500).json({ success: false, message: "System Error during verification.", error: error.message });
+    if (!admin) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin verification failed: Admin not found');
+      return res.status(404).json({ success: false, message: 'Admin not found.' });
     }
+
+    if (!admin.verificationCode || !timingSafeStringEqual(String(admin.verificationCode), cleanCode)) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin verification failed: Invalid code');
+      return res.status(400).json({ success: false, message: 'Invalid verification code.' });
+    }
+
+    admin.status = 'active';
+    admin.isApproved = true;
+    admin.verificationCode = null;
+    await dbRetry(() => admin.save());
+
+    const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
+    const refreshTokenVal = await generateOpaqueRefreshToken(
+      null,
+      admin.id,
+      'ADMIN',
+      safeUserAgent(req)
+    );
+
+    res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
+
+    logger.info({ traceId: req.id, adminId: admin.id, email: admin.email }, 'Admin account verified and activated');
+
+    return res.json({
+      success: true,
+      message: '✅ Admin account verified and activated.',
+      token: accessToken,
+      accessToken,
+      refreshToken: refreshTokenVal,
+      user: {
+        id: admin.id,
+        fullName: admin.fullName,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        isApproved: admin.isApproved
+      }
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Admin Verification Error');
+    return res.status(500).json({
+      success: false,
+      message: 'System Error during verification.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };
 
 // ============================================================
 // 4. ADMIN ZERO-TRUST AUTH (Phase 1: Google OAuth Verification)
 // ============================================================
 exports.adminGooglePhaseOne = async (req, res) => {
-    const { credential } = req.body;
+  const { credential } = req.body || {};
 
-    if (!credential) {
-        return res.status(400).json({ success: false, message: "Google ID token (credential) is required." });
+  if (!credential || typeof credential !== 'string') {
+    return res.status(400).json({
+      success: false,
+      message: 'Google ID token (credential) is required.'
+    });
+  }
+
+  try {
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: process.env.GOOGLE_CLIENT_ID
+    });
+
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email) {
+      return res.status(401).json({ success: false, message: 'Invalid Google credential payload.' });
     }
 
-    try {
-        const ticket = await googleClient.verifyIdToken({
-            idToken: credential,
-            audience: process.env.GOOGLE_CLIENT_ID,
-        });
-
-        const payload = ticket.getPayload();
-        const { email, email_verified } = payload;
-
-        if (!email_verified) {
-            logger.warn({ traceId: req.id, email }, "Admin Google Phase One failed: Email not verified");
-            return res.status(401).json({ success: false, message: "Google account email is not verified." });
-        }
-
-        const admin = await Admin.findOne({
-            where: { email: email.toLowerCase().trim() }
-        });
-
-        if (!admin) {
-            logger.warn({ traceId: req.id, email }, "Admin Google Phase One: Admin record not found");
-            return res.status(403).json({ success: false, message: "🚫 Access Denied: Admin record not found for this email in the Admin registry." });
-        }
-
-        if (!admin.isApproved) {
-            logger.warn({ traceId: req.id, email }, "Admin Google Phase One: Admin not approved");
-            return res.status(403).json({ success: false, message: "🚫 Access Denied: Admin account is pending approval." });
-        }
-
-        if (admin.status !== 'active') {
-            logger.warn({ traceId: req.id, email, status: admin.status }, "Admin Google Phase One: Admin account not active");
-            return res.status(403).json({ success: false, message: `🚫 Access Denied: Admin account status is '${admin.status}'.` });
-        }
-
-        const tempAdminToken = jwt.sign(
-            { id: admin.id, email: admin.email, role: admin.role },
-            process.env.JWT_SECRET,
-            { expiresIn: "10m" }
-        );
-
-        logger.info({ traceId: req.id, adminId: admin.id }, "Admin Google Phase One successful, issued temp token");
-
-        res.json({
-            success: true,
-            tempAdminToken,
-            message: "Proceed to master password verification."
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Google Phase One Error");
-        res.status(500).json({ success: false, message: "Admin Google authentication failed.", error: error.message });
+    const cleanEmail = normalizeEmail(payload.email);
+    if (!payload.email_verified) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin Google Phase One failed: Email not verified');
+      return res.status(401).json({
+        success: false,
+        message: 'Google account email is not verified.'
+      });
     }
+
+    const admin = await dbRetry(() => Admin.findOne({ where: { email: cleanEmail } }));
+
+    if (!admin) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin Google Phase One: Admin record not found');
+      return res.status(403).json({
+        success: false,
+        message: '🚫 Access Denied: Admin record not found for this email in the Admin registry.'
+      });
+    }
+
+    if (!admin.isApproved) {
+      logger.warn({ traceId: req.id, email: cleanEmail }, 'Admin Google Phase One: Admin not approved');
+      return res.status(403).json({
+        success: false,
+        message: '🚫 Access Denied: Admin account is pending approval.'
+      });
+    }
+
+    if (admin.status !== 'active') {
+      logger.warn({ traceId: req.id, email: cleanEmail, status: admin.status }, 'Admin Google Phase One: Admin account not active');
+      return res.status(403).json({
+        success: false,
+        message: `🚫 Access Denied: Admin account status is '${admin.status}'.`
+      });
+    }
+
+    // Signed with isolated Phase-2 secret so it cannot be used as a normal admin Bearer token
+    const tempAdminToken = jwt.sign(
+      { id: admin.id, email: admin.email, role: admin.role, purpose: 'ADMIN_PHASE2_TEMP' },
+      getAdminPhase2Secret(),
+      { expiresIn: '10m' }
+    );
+
+    logger.info({ traceId: req.id, adminId: admin.id }, 'Admin Google Phase One successful, issued temp token');
+
+    return res.json({
+      success: true,
+      tempAdminToken,
+      message: 'Proceed to master password verification.'
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Admin Google Phase One Error');
+    return res.status(500).json({
+      success: false,
+      message: 'Admin Google authentication failed.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };
 
 // ============================================================
 // 5. ADMIN ZERO-TRUST AUTH (Phase 2: Master Password Verification)
 // ============================================================
 exports.adminMasterPasswordPhaseTwo = async (req, res) => {
-    const { tempToken, masterPassword } = req.body;
+  const { tempToken, masterPassword } = req.body || {};
 
-    if (!tempToken || !masterPassword) {
-        return res.status(400).json({ success: false, message: "Temporary token and master password are required." });
+  if (!tempToken || !masterPassword) {
+    return res.status(400).json({
+      success: false,
+      message: 'Temporary token and master password are required.'
+    });
+  }
+
+  try {
+    const decoded = jwt.verify(String(tempToken), getAdminPhase2Secret());
+    if (!decoded || decoded.purpose !== 'ADMIN_PHASE2_TEMP' || !decoded.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid temporary session token.'
+      });
     }
 
-    try {
-        const decoded = jwt.verify(tempToken, process.env.JWT_SECRET);
-        const admin = await Admin.findByPk(decoded.id);
+    const admin = await dbRetry(() => Admin.findByPk(decoded.id));
 
-        if (!admin) {
-            logger.warn({ traceId: req.id, adminId: decoded.id }, "Admin Phase 2: Admin not found");
-            return res.status(403).json({ success: false, message: "🚫 Access Denied: Admin record not found." });
-        }
-
-        if (!admin.isApproved) {
-            logger.warn({ traceId: req.id, adminId: decoded.id }, "Admin Phase 2: Admin not approved");
-            return res.status(403).json({ success: false, message: "🚫 Access Denied: Admin account is not approved." });
-        }
-
-        if (admin.status !== 'active') {
-            logger.warn({ traceId: req.id, adminId: decoded.id, status: admin.status }, "Admin Phase 2: Admin status not active");
-            return res.status(403).json({ success: false, message: `🚫 Access Denied: Admin account status is '${admin.status}'.` });
-        }
-
-        const isMatch = await bcrypt.compare(masterPassword, admin.masterPassword);
-        if (!isMatch) {
-            logger.warn({ traceId: req.id, adminId: admin.id }, "Master password verification failed");
-            return res.status(401).json({ success: false, message: "Invalid master password." });
-        }
-
-        const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
-        const refreshTokenVal = await generateOpaqueRefreshToken(null, admin.id, "ADMIN", req.headers["user-agent"]);
-
-        res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, adminId: admin.id }, "Admin authenticated successfully via 2-step verification");
-
-        res.json({
-            success: true,
-            message: "Admin authentication successful!",
-            token: accessToken,
-            accessToken,
-            refreshToken: refreshTokenVal,
-            admin: {
-                id: admin.id,
-                name: admin.name,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            },
-            user: {
-                id: admin.id,
-                fullName: admin.name,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            }
-        });
-
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Master Password Verification Error");
-        return res.status(403).json({ success: false, message: "Invalid or expired temporary session token.", error: error.message });
+    if (!admin) {
+      logger.warn({ traceId: req.id, adminId: decoded.id }, 'Admin Phase 2: Admin not found');
+      return res.status(403).json({ success: false, message: '🚫 Access Denied: Admin record not found.' });
     }
+
+    if (!admin.isApproved) {
+      logger.warn({ traceId: req.id, adminId: decoded.id }, 'Admin Phase 2: Admin not approved');
+      return res.status(403).json({ success: false, message: '🚫 Access Denied: Admin account is not approved.' });
+    }
+
+    if (admin.status !== 'active') {
+      logger.warn({ traceId: req.id, adminId: decoded.id, status: admin.status }, 'Admin Phase 2: Admin status not active');
+      return res.status(403).json({
+        success: false,
+        message: `🚫 Access Denied: Admin account status is '${admin.status}'.`
+      });
+    }
+
+    if (!admin.masterPassword) {
+      return res.status(403).json({ success: false, message: 'Admin master password is not configured.' });
+    }
+
+    const isMatch = await bcrypt.compare(String(masterPassword), admin.masterPassword);
+    if (!isMatch) {
+      logger.warn({ traceId: req.id, adminId: admin.id }, 'Master password verification failed');
+      return res.status(401).json({ success: false, message: 'Invalid master password.' });
+    }
+
+    const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
+    const refreshTokenVal = await generateOpaqueRefreshToken(
+      null,
+      admin.id,
+      'ADMIN',
+      safeUserAgent(req)
+    );
+
+    res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
+
+    logger.info({ traceId: req.id, adminId: admin.id }, 'Admin authenticated successfully via 2-step verification');
+
+    return res.json({
+      success: true,
+      message: 'Admin authentication successful!',
+      token: accessToken,
+      accessToken,
+      refreshToken: refreshTokenVal,
+      admin: {
+        id: admin.id,
+        name: admin.name,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        isApproved: admin.isApproved
+      },
+      user: {
+        id: admin.id,
+        fullName: admin.name,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        isApproved: admin.isApproved
+      }
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Admin Master Password Verification Error');
+    return res.status(403).json({
+      success: false,
+      message: 'Invalid or expired temporary session token.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };
 
 // ============================================================
 // 6. ADMIN DIRECT LOGIN (Email & Password)
 // ============================================================
 exports.adminLogin = async (req, res) => {
-    const { loginId, password } = req.body;
+  const { loginId, password } = req.body || {};
+  const cleanEmail = normalizeEmail(loginId);
 
-    if (!loginId || !password) {
-        return res.status(400).json({ success: false, message: "Login ID and password are required." });
+  if (!cleanEmail || !password) {
+    return res.status(400).json({
+      success: false,
+      message: 'Login ID and password are required.'
+    });
+  }
+
+  try {
+    const admin = await dbRetry(() => Admin.findOne({ where: { email: cleanEmail } }));
+
+    if (!admin) {
+      logger.warn({ traceId: req.id, loginId: cleanEmail }, 'Admin login failed: Admin not found');
+      return res.status(401).json({ success: false, message: 'Invalid credentials.' });
     }
 
-    try {
-        const admin = await Admin.findOne({
-            where: { email: loginId.toLowerCase().trim() }
-        });
-
-        if (!admin) {
-            logger.warn({ traceId: req.id, loginId }, "Admin login failed: Admin not found");
-            return res.status(401).json({ success: false, message: "Invalid credentials." });
-        }
-
-        if (!admin.isApproved || admin.status !== 'active') {
-            logger.warn({ traceId: req.id, adminId: admin.id }, "Admin login failed: Account not active or approved");
-            return res.status(403).json({ success: false, message: "🚫 Access Denied: Admin account not active or approved." });
-        }
-
-        const isMatch = await bcrypt.compare(password, admin.masterPassword);
-        if (!isMatch) {
-            logger.warn({ traceId: req.id, adminId: admin.id }, "Admin login failed: Invalid password");
-            return res.status(401).json({ success: false, message: "Invalid credentials." });
-        }
-
-        const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
-        const refreshTokenVal = await generateOpaqueRefreshToken(null, admin.id, "ADMIN", req.headers["user-agent"]);
-
-        res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
-
-        logger.info({ traceId: req.id, adminId: admin.id }, "Admin logged in successfully via direct credentials");
-
-        res.json({
-            success: true,
-            message: "Admin login successful!",
-            token: accessToken,
-            accessToken,
-            refreshToken: refreshTokenVal,
-            user: {
-                id: admin.id,
-                fullName: admin.name,
-                email: admin.email,
-                role: admin.role,
-                status: admin.status,
-                isApproved: admin.isApproved
-            }
-        });
-    } catch (error) {
-        logger.error({ traceId: req.id, error: error.message, stack: error.stack }, "Admin Direct Login Error");
-        res.status(500).json({ success: false, message: "Internal server error during login.", error: error.message });
+    if (!admin.isApproved || admin.status !== 'active') {
+      logger.warn({ traceId: req.id, adminId: admin.id }, 'Admin login failed: Account not active or approved');
+      return res.status(403).json({
+        success: false,
+        message: '🚫 Access Denied: Admin account not active or approved.'
+      });
     }
+
+    if (!admin.masterPassword) {
+      return res.status(401).json({ success: false, message: 'Invalid credentials.' });
+    }
+
+    const isMatch = await bcrypt.compare(String(password), admin.masterPassword);
+    if (!isMatch) {
+      logger.warn({ traceId: req.id, adminId: admin.id }, 'Admin login failed: Invalid password');
+      return res.status(401).json({ success: false, message: 'Invalid credentials.' });
+    }
+
+    const accessToken = generateToken(admin, JWT_ACCESS_EXPIRY);
+    const refreshTokenVal = await generateOpaqueRefreshToken(
+      null,
+      admin.id,
+      'ADMIN',
+      safeUserAgent(req)
+    );
+
+    res.cookie(ADMIN_REFRESH_COOKIE, refreshTokenVal, getCookieOptions(req));
+
+    logger.info({ traceId: req.id, adminId: admin.id }, 'Admin logged in successfully via direct credentials');
+
+    return res.json({
+      success: true,
+      message: 'Admin login successful!',
+      token: accessToken,
+      accessToken,
+      refreshToken: refreshTokenVal,
+      user: {
+        id: admin.id,
+        fullName: admin.name,
+        email: admin.email,
+        role: admin.role,
+        status: admin.status,
+        isApproved: admin.isApproved
+      }
+    });
+  } catch (error) {
+    logger.error({ traceId: req.id, error: error.message }, 'Admin Direct Login Error');
+    return res.status(500).json({
+      success: false,
+      message: 'Internal server error during login.',
+      ...(!isProduction ? { error: error.message } : {})
+    });
+  }
 };

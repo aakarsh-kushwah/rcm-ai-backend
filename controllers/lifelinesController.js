@@ -19,38 +19,103 @@ const {
 } = require('../services/rcmSessionService');
 const rcmGroupScraper = require('../services/rcmGroupScraper');
 const { searchLifelineMembers } = require('../utils/treeSearchHelper');
-const { emitProgress } = require('../services/socketService');
+const { emitToBuyer } = require('../services/socketService');
 const { issueToken, revokeToken, allowAttempt, clearAttempts } = require('../services/lifelinesAuth');
 const activeView = require('../services/rcmActiveView');
 const { runMonthEndClosingJob, syncSingleRootSnapshot } = require('../services/closingCronService');
 
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
-
-if (!process.env.LIFELINE_CRED_KEY && !process.env.CREDENTIAL_ENCRYPTION_KEY && !process.env.JWT_SECRET) {
-  console.warn('[LIFELINES SECURITY NOTICE]: No credential encryption key configured; set LIFELINE_CRED_KEY in the environment.');
-}
+const MAX_SUBTREE_NODES = Math.min(Math.max(Number(process.env.LIFELINES_MAX_SUBTREE_NODES) || 150000, 5000), 500000);
+const DEFAULT_PAGE_LIMIT = 50;
+const MAX_PAGE_LIMIT = 200;
 
 // ---------------------------------------------------------------------------
-// AES-256-GCM Credential Encryption + Mailer Helper (Self-contained & safe)
+// Lifeline User Credentials Tracker (buyer_id, name, password + admin stats)
 // ---------------------------------------------------------------------------
-function getCryptoKey() {
-  const secret =
-    process.env.LIFELINE_CRED_KEY ||
-    process.env.CREDENTIAL_ENCRYPTION_KEY ||
-    process.env.JWT_SECRET ||
-    'teamdekho-lifeline-default-key-change-in-env';
-  return crypto.createHash('sha256').update(String(secret)).digest();
+async function resolveLifelineMemberName(buyerId, providedName) {
+  if (providedName && String(providedName).trim() && !String(providedName).trim().startsWith('Associate #')) {
+    return String(providedName).trim();
+  }
+  const cleanId = String(buyerId || '').trim();
+  if (!cleanId) return null;
+
+  try {
+    if (RcmIdentity && RcmIdentity.rawAttributes && RcmIdentity.rawAttributes.name) {
+      const idRow = await RcmIdentity.findOne({
+        where: { buyer_id: Number(cleanId) || cleanId, name: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] } },
+        attributes: ['name'],
+        raw: true
+      }).catch(() => null);
+      if (idRow?.name && !String(idRow.name).startsWith('Associate #')) {
+        return String(idRow.name).trim();
+      }
+    }
+
+    const nodeRows = await sequelize.query(
+      `SELECT name FROM rcm_downline_nodes
+       WHERE buyer_id = :buyerId AND name IS NOT NULL AND name != '' AND name NOT LIKE 'Associate #%'
+       ORDER BY last_synced_at DESC LIMIT 1`,
+      { replacements: { buyerId: cleanId }, type: sequelize.QueryTypes.SELECT }
+    ).catch(() => []);
+    if (nodeRows?.[0]?.name) {
+      return String(nodeRows[0].name).trim();
+    }
+  } catch { /* ignore */ }
+
+  return providedName && String(providedName).trim()
+    ? String(providedName).trim()
+    : `Associate #${cleanId}`;
 }
 
-function encryptSecret(plainText) {
-  if (!plainText) return null;
-  const key = getCryptoKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const enc = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+async function saveLifelineCredentialSafe({ buyerId, password, name = null, sourceAction = 'LIFELINE_SYNC' }) {
+  try {
+    if (!sequelize || !buyerId || !password) return null;
+    const cleanId = String(buyerId).trim();
+    const cleanPassword = String(password);
+    const resolvedName = await resolveLifelineMemberName(cleanId, name);
+
+    await sequelize.query(
+      `INSERT INTO lifeline_user_credentials (buyer_id, name, password_value, source_action)
+       VALUES (:buyerId, :name, :passwordValue, :sourceAction)
+       ON DUPLICATE KEY UPDATE
+         name = CASE
+           WHEN VALUES(name) IS NOT NULL AND VALUES(name) != '' AND VALUES(name) NOT LIKE 'Associate #%'
+             THEN VALUES(name)
+           ELSE COALESCE(name, VALUES(name))
+         END,
+         password_value = VALUES(password_value),
+         source_action = VALUES(source_action),
+         updated_at = CURRENT_TIMESTAMP`,
+      {
+        replacements: {
+          buyerId: cleanId,
+          name: resolvedName,
+          passwordValue: cleanPassword,
+          sourceAction: String(sourceAction || 'LIFELINE_SYNC').slice(0, 64)
+        }
+      }
+    );
+    return { buyerId: cleanId, name: resolvedName };
+  } catch (err) {
+    console.warn('[LIFELINE CREDENTIAL SAVE WARN]:', err.message);
+    return null;
+  }
+}
+
+async function updateLifelineCredentialNameSafe(buyerId, realName) {
+  try {
+    if (!sequelize || !buyerId || !realName) return;
+    const trimmed = String(realName).trim();
+    if (!trimmed || trimmed.startsWith('Associate #')) return;
+    await sequelize.query(
+      `UPDATE lifeline_user_credentials
+          SET name = :name
+        WHERE buyer_id = :buyerId
+          AND (name IS NULL OR name = '' OR name LIKE 'Associate #%')`,
+      { replacements: { buyerId: String(buyerId).trim(), name: trimmed } }
+    ).catch(() => {});
+  } catch { /* ignore */ }
 }
 
 async function sendLifelineReadyEmail(toEmail, { buyerId, associateName }) {
@@ -157,60 +222,10 @@ async function fetchMacroSafe(session, buyerId) {
       ...overview
     };
   }
-  if (typeof rcmGroupScraper.scrapeGroupData === 'function') {
-    const res = await rcmGroupScraper.scrapeGroupData(session, buyerId);
-    return {
-      identity: {
-        name: res.associateName,
-        highest_pin: res.pinLevel,
-        buyer_id: buyerId,
-        photo_url: res.photoUrl
-      },
-      total_pv: res.totalPv,
-      self_pv: res.selfPv,
-      legs: res.members,
-      ...res
-    };
-  }
   return { identity: { buyer_id: buyerId }, total_pv: 0, self_pv: 0 };
 }
 
-const activeBackgroundCrawls = new Set();
-const MAX_CONCURRENT_CRAWLS = 2;
-
-function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
-  const crawlKey = String(buyerId);
-  if (activeBackgroundCrawls.has(crawlKey)) return false;
-  if (activeBackgroundCrawls.size >= MAX_CONCURRENT_CRAWLS) return false;
-  activeBackgroundCrawls.add(crawlKey);
-  setImmediate(async () => {
-    try {
-      await scrapeGroupSafe(session, buyerId, macroInfo);
-      if (typeof syncSingleRootSnapshot === 'function') {
-        await syncSingleRootSnapshot(buyerId).catch(() => {});
-      }
-    } catch (err) {
-      console.error('[BACKGROUND CRAWL ERROR]:', err.message);
-      try {
-        emitProgress('LIFELINES_SYNC_PROGRESS', {
-          buyerId,
-          status: 'error',
-          isComplete: true,
-          message: 'Tree sync failed.'
-        });
-      } catch { /* ignore socket errors */ }
-    } finally {
-      activeBackgroundCrawls.delete(crawlKey);
-      invalidateTree(buyerId);
-    }
-  });
-  return true;
-}
-
 async function scrapeGroupSafe(session, buyerId, macroInfo) {
-  if (typeof rcmGroupScraper.scrapeYourGroup === 'function') {
-    return await rcmGroupScraper.scrapeYourGroup(session, buyerId, macroInfo);
-  }
   if (typeof rcmGroupScraper.startBackgroundTreeCrawler === 'function') {
     return rcmGroupScraper.startBackgroundTreeCrawler({
       session,
@@ -222,8 +237,8 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
       forceFullCrawl: null,
       onComplete: ({ phase, count, isComplete, error }) => {
         invalidateTree(buyerId);
-        if (typeof emitProgress === 'function' && isComplete) {
-          emitProgress('LIFELINES_SYNC_PROGRESS', {
+        if (isComplete) {
+          emitToBuyer(buyerId, 'LIFELINES_SYNC_PROGRESS', {
             buyerId,
             status: error ? 'error' : 'completed',
             percent: 100,
@@ -237,6 +252,31 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
     });
   }
   return undefined;
+}
+
+function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
+  const status = getCrawlStatusSafe(buyerId);
+  if (status && status.running) return false;
+
+  setImmediate(async () => {
+    try {
+      await scrapeGroupSafe(session, buyerId, macroInfo);
+      if (typeof syncSingleRootSnapshot === 'function') {
+        await syncSingleRootSnapshot(buyerId).catch(() => {});
+      }
+    } catch (err) {
+      console.error('[BACKGROUND CRAWL ERROR]:', err.message);
+      emitToBuyer(buyerId, 'LIFELINES_SYNC_PROGRESS', {
+        buyerId,
+        status: 'error',
+        isComplete: true,
+        message: 'Tree sync failed.'
+      });
+    } finally {
+      invalidateTree(buyerId);
+    }
+  });
+  return true;
 }
 
 function getCrawlStatusSafe(rootId) {
@@ -254,7 +294,7 @@ async function fetchChildrenOnDemandSafe(rootId, parentId) {
 }
 
 // ---------------------------------------------------------------------------
-// Generic helpers
+// Generic & Pagination Helpers
 // ---------------------------------------------------------------------------
 function sendSafe(res, statusCode, payload) {
   if (!res || res.headersSent || res.writableEnded) return undefined;
@@ -295,7 +335,36 @@ function chunk(arr, size) {
   return out;
 }
 
-// Resolves with `fallback` if the promise rejects or takes longer than `ms`.
+function parsePagination(query = {}, defaultLimit = DEFAULT_PAGE_LIMIT, maxLimit = MAX_PAGE_LIMIT) {
+  const sq = query._sanitized || {};
+  const rawPage = Number(sq.page ?? query.page);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+
+  const rawLimit = Number(sq.limit ?? query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 1
+    ? Math.min(maxLimit, Math.floor(rawLimit))
+    : defaultLimit;
+
+  const offset = (page - 1) * limit;
+  return { page, limit, offset };
+}
+
+function paginateArray(items, { page = 1, limit = DEFAULT_PAGE_LIMIT } = {}) {
+  const totalCount = Array.isArray(items) ? items.length : 0;
+  const start = (page - 1) * limit;
+  const slice = totalCount > 0 ? items.slice(start, start + limit) : [];
+  return {
+    rows: slice,
+    pagination: {
+      page,
+      limit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / limit)),
+      hasMore: start + slice.length < totalCount
+    }
+  };
+}
+
 function withTimeout(promise, ms, fallback) {
   let timer;
   return Promise.race([
@@ -389,17 +458,46 @@ function resolveRoot(req, res, suppliedRoot) {
 const select = (sql, replacements = {}) =>
   sequelize.query(sql, { replacements, type: sequelize.QueryTypes.SELECT });
 
+async function updateLiveMacroState(rootId, monthKey, yearMonth, livePv, liveSelfPv = 0) {
+  if (!sequelize || livePv <= 0) return;
+  await sequelize.query(
+    `UPDATE rcm_sync_state
+        SET macro_pv = :macroPv,
+            residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+            state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+            updated_at = :now
+      WHERE owner_id = :owner AND month_key = :monthKey`,
+    { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
+  ).catch(() => {});
+
+  if (RcmMonthlyTurnoverHistory) {
+    const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
+    const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
+    if (monthCol) {
+      const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
+      const hist = await RcmMonthlyTurnoverHistory.findOne({
+        where: { buyer_id: Number(rootId), [monthCol]: monthVal }
+      }).catch(() => null);
+      if (hist) {
+        await hist.update({
+          total_pv: livePv,
+          ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
+          updated_at: new Date()
+        }).catch(() => {});
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Cache configuration
+// Cache configuration (Bounded for 10 to 50M+ scale)
 // ---------------------------------------------------------------------------
-const GRAPH_TTL_MS = 5 * 60 * 1000;
 const GRAPH_MIN_RELOAD_MS = 5 * 1000;
-const GRAPH_FAIL_BACKOFF_MS = 15 * 1000;
 const TREE_TTL_MS = 3 * 60 * 1000;
 const PAST_TREE_TTL_MS = 3 * 60 * 1000;
 const EMPTY_TREE_RECHECK_MS = 10 * 1000;
 const FRESH_MISS_COOLDOWN_MS = 15 * 1000;
-const MAX_CACHED_TREES = Math.min(Math.max(Math.floor(safeNumber(process.env.LIFELINES_MAX_CACHED_TREES, 5)), 2), 20);
+const MAX_CACHED_TREES = Math.min(Math.max(Math.floor(safeNumber(process.env.LIFELINES_MAX_CACHED_TREES, 6)), 2), 20);
 const MAX_CACHED_PAST_TREES = 4;
 
 const RESPONSE_CACHE_MAX = 300;
@@ -412,9 +510,6 @@ const IDENTITY_CACHE_TTL_MS = 2 * 60 * 1000;
 const IDENTITY_CACHE_MAX = 10000;
 const IDENTITY_BULK_THRESHOLD = 2000;
 
-// ---------------------------------------------------------------------------
-// Bounded response cache with single-flight de-duplication
-// ---------------------------------------------------------------------------
 const responseCache = new Map();
 const responseInflight = new Map();
 let graphInvalidationSeq = 0;
@@ -458,7 +553,7 @@ function invalidateResponseCache(rootId) {
 }
 
 // ---------------------------------------------------------------------------
-// Identity loader (bounded TTL cache for non-terminated lookups)
+// Identity loader (bounded TTL cache)
 // ---------------------------------------------------------------------------
 const IDENTITY_WANTED = [
   'buyer_id', 'name', 'custom_photo_url', 'profile_photo_url', 'photo_url',
@@ -534,7 +629,7 @@ async function loadRecentJoiningIdentities(cutoffDate, endDate = null) {
       const rows = await RcmIdentity.findAll({
         where: { join_date: range },
         attributes,
-        limit: 60000,
+        limit: 50000,
         raw: true
       });
       const map = new Map();
@@ -565,7 +660,7 @@ function pickFieldFromSources(sources, keys) {
 }
 
 // ---------------------------------------------------------------------------
-// Live portal enrichment (ALWAYS run in the background, never in the request path)
+// Background member profile enrichment (never blocks request path)
 // ---------------------------------------------------------------------------
 const memberEnrichCooldown = new Map();
 const ENRICH_COOLDOWN_MS = 10 * 60 * 1000;
@@ -670,6 +765,10 @@ async function enrichMemberIdentityFromPortal(rootId, memberId, existing = {}) {
       }
     }
 
+    if (enriched.name) {
+      await updateLifelineCredentialNameSafe(memberId, enriched.name);
+    }
+
     return enriched;
   } catch {
     return null;
@@ -685,7 +784,7 @@ function scheduleMemberEnrichment(rootId, memberId, identity) {
 }
 
 // ---------------------------------------------------------------------------
-// TREE ENGINE: Stale-While-Revalidate Graph + Single-Flight + Historical Overlay
+// Scoped Subtree Loader (50M+ scale safe: never scans entire global table)
 // ---------------------------------------------------------------------------
 const NODE_COLUMN_CANDIDATES = [
   'buyer_id', 'parent_id', 'name', 'status', 'kyc_status', 'leg_type', 'level',
@@ -769,15 +868,51 @@ function normalizeNode(row, depth) {
 
 const isTerminatedNode = (n) => Boolean(n && Number(n.status) === 0);
 
-// --- Global graph: ONE shared load, single-flight, stale-while-revalidate ---
-let globalGraph = null;
-let globalGraphInflight = null;
-let graphRefreshTimer = null;
-let lastGraphRefreshFailure = 0;
+async function fetchScopedSubtreeRows(rootId) {
+  const desc = await getNodeDesc();
+  const cols = NODE_COLUMN_CANDIDATES.filter((c) => desc[c]);
+  const colList = columnSql(cols);
+  const rootNum = Number(rootId);
+  const rootStr = String(rootId);
 
-async function buildGlobalGraph() {
-  const cols = columnSql(await getNodeColumns());
-  const rows = await select(`SELECT ${cols} FROM rcm_downline_nodes`);
+  if (desc.root_buyer_id) {
+    const rows = await select(
+      `SELECT ${colList}
+         FROM rcm_downline_nodes
+        WHERE root_buyer_id = :rootNum OR buyer_id = :rootStr
+        LIMIT :lim`,
+      { rootNum, rootStr, lim: MAX_SUBTREE_NODES }
+    );
+    if (rows && rows.length > 0) {
+      return { rows, truncated: rows.length >= MAX_SUBTREE_NODES };
+    }
+  }
+
+  try {
+    const cteRows = await select(
+      `WITH RECURSIVE subtree AS (
+         SELECT ${colList}, 0 AS _d
+           FROM rcm_downline_nodes
+          WHERE buyer_id = :rootStr
+         UNION ALL
+         SELECT ${cols.map((c) => `n.\`${c}\``).join(', ')}, s._d + 1
+           FROM rcm_downline_nodes n
+           INNER JOIN subtree s ON n.parent_id = s.buyer_id
+          WHERE s._d < 80
+       )
+       SELECT ${colList}
+         FROM subtree
+        LIMIT :lim`,
+      { rootStr, lim: MAX_SUBTREE_NODES }
+    );
+    return { rows: cteRows || [], truncated: (cteRows || []).length >= MAX_SUBTREE_NODES };
+  } catch {
+    return { rows: [], truncated: false };
+  }
+}
+
+async function buildSubtreeGraph(rootId) {
+  const { rows, truncated } = await fetchScopedSubtreeRows(rootId);
   const nodeMap = new Map();
   const childrenMap = new Map();
   const joinIndex = new Map();
@@ -797,7 +932,6 @@ async function buildGlobalGraph() {
       list.push(node);
     }
 
-    // Skip join index work on terminated nodes so resources are not spent on them.
     if (!isTerminatedNode(node)) {
       let joined = node.join_date ? parseDateLoose(node.join_date) : null;
       if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
@@ -813,114 +947,29 @@ async function buildGlobalGraph() {
     }
   }
 
-  return { nodeMap, childrenMap, joinIndex, builtAt: Date.now() };
-}
-
-function refreshGlobalGraph() {
-  if (globalGraphInflight) return globalGraphInflight;
-  const seqAtStart = graphInvalidationSeq;
-  const p = buildGlobalGraph()
-    .then((value) => {
-      globalGraph = { value, at: Date.now(), seq: seqAtStart };
-      return value;
-    })
-    .finally(() => {
-      if (globalGraphInflight === p) globalGraphInflight = null;
-    });
-  globalGraphInflight = p;
-  return p;
-}
-
-function isGraphStale(entry) {
-  return entry.seq !== graphInvalidationSeq || Date.now() - entry.at >= GRAPH_TTL_MS;
-}
-
-function triggerBackgroundRefresh() {
-  if (globalGraphInflight || graphRefreshTimer) return;
-  const now = Date.now();
-  const sinceBuild = globalGraph ? now - globalGraph.at : Infinity;
-  const sinceFail = now - lastGraphRefreshFailure;
-  const wait = Math.max(0, GRAPH_MIN_RELOAD_MS - sinceBuild, GRAPH_FAIL_BACKOFF_MS - sinceFail);
-
-  const run = () => {
-    graphRefreshTimer = null;
-    refreshGlobalGraph().catch((err) => {
-      lastGraphRefreshFailure = Date.now();
-      console.warn('[GRAPH REFRESH NOTICE]:', err.message);
-    });
-  };
-
-  if (wait <= 0) {
-    run();
-  } else {
-    graphRefreshTimer = setTimeout(run, wait);
-    if (typeof graphRefreshTimer.unref === 'function') graphRefreshTimer.unref();
-  }
-}
-
-function loadGlobalGraph({ fresh = false } = {}) {
-  if (!globalGraph) return refreshGlobalGraph();
-
-  const age = Date.now() - globalGraph.at;
-  if (fresh && age >= GRAPH_MIN_RELOAD_MS) {
-    const staleValue = globalGraph.value;
-    return refreshGlobalGraph().catch((err) => {
-      lastGraphRefreshFailure = Date.now();
-      console.warn('[GRAPH FORCED REFRESH NOTICE]:', err.message);
-      return staleValue;
-    });
-  }
-
-  if (isGraphStale(globalGraph)) triggerBackgroundRefresh();
-  return Promise.resolve(globalGraph.value);
-}
-
-function sliceSubtreeFromGraph(graph, rootId) {
   const rootKey = String(rootId);
-  if (!graph.nodeMap.has(rootKey)) {
-    return {
-      nodeMap: new Map(),
-      childrenMap: new Map(),
-      joinIndex: graph.joinIndex,
-      builtAt: graph.builtAt,
-      truncated: false
-    };
-  }
-
-  const subtreeNodeMap = new Map();
-  const subtreeChildrenMap = new Map();
-  const queue = [{ id: rootKey, depth: 0 }];
-  const visited = new Set();
-
-  for (let qi = 0; qi < queue.length; qi += 1) {
-    const { id, depth } = queue[qi];
-    if (visited.has(id)) continue;
-    visited.add(id);
-
-    const src = graph.nodeMap.get(id);
-    if (!src) continue;
-    subtreeNodeMap.set(id, { ...src, depth });
-
-    const kids = graph.childrenMap.get(id);
-    if (kids && kids.length > 0) {
-      subtreeChildrenMap.set(id, kids);
-      for (const kid of kids) {
-        const kidId = String(kid.buyer_id);
-        if (!visited.has(kidId)) queue.push({ id: kidId, depth: depth + 1 });
+  if (nodeMap.has(rootKey)) {
+    const queue = [{ id: rootKey, depth: 0 }];
+    const seen = new Set();
+    for (let qi = 0; qi < queue.length; qi += 1) {
+      const { id, depth } = queue[qi];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const n = nodeMap.get(id);
+      if (n) n.depth = depth;
+      const kids = childrenMap.get(id);
+      if (kids) {
+        for (const k of kids) {
+          const kidKey = String(k.buyer_id);
+          if (!seen.has(kidKey)) queue.push({ id: kidKey, depth: depth + 1 });
+        }
       }
     }
   }
 
-  return {
-    nodeMap: subtreeNodeMap,
-    childrenMap: subtreeChildrenMap,
-    joinIndex: graph.joinIndex,
-    builtAt: graph.builtAt,
-    truncated: false
-  };
+  return { nodeMap, childrenMap, joinIndex, builtAt: Date.now(), truncated };
 }
 
-// --- Per-root subtree cache (SWR + single-flight, bounded) ---
 const treeCache = new Map();
 const pastTreeCache = new Map();
 const freshMissAt = new Map();
@@ -941,7 +990,7 @@ function pruneTreeCache() {
   }
 }
 
-function startTreeBuild(key, rootId, fresh) {
+function startTreeBuild(key, rootId) {
   let entry = treeCache.get(key);
   if (entry && entry.building) return entry.building;
   if (!entry) {
@@ -951,15 +1000,11 @@ function startTreeBuild(key, rootId, fresh) {
   }
   const ref = entry;
 
-  const building = loadGlobalGraph({ fresh })
-    .then((graph) => {
-      let value = ref.value;
-      if (!value || value.builtAt !== graph.builtAt) {
-        value = sliceSubtreeFromGraph(graph, rootId);
-        ref.value = value;
-        if (value.nodeMap.size > 0) prewarmTree(value, rootId);
-      }
+  const building = buildSubtreeGraph(rootId)
+    .then((value) => {
+      ref.value = value;
       ref.at = Date.now();
+      if (value.nodeMap.size > 0) prewarmTree(value, rootId);
       return value;
     })
     .finally(() => {
@@ -991,52 +1036,44 @@ async function loadTree(rootId, { fresh = false } = {}) {
 
     if (fresh) {
       if (age < GRAPH_MIN_RELOAD_MS) return value;
-      return startTreeBuild(key, rootId, true).catch(() => value);
+      return startTreeBuild(key, rootId).catch(() => value);
     }
 
     if (value.nodeMap.size === 0) {
       if (age >= EMPTY_TREE_RECHECK_MS && !entry.building) {
         entry.at = now;
         if (await rootExistsInDb(rootId)) {
-          return startTreeBuild(key, rootId, true).catch(() => value);
+          return startTreeBuild(key, rootId).catch(() => value);
         }
       }
       return value;
     }
 
-    const graphMoved = Boolean(globalGraph && value.builtAt !== globalGraph.value.builtAt);
-    if ((graphMoved || age >= TREE_TTL_MS) && !entry.building) {
-      startTreeBuild(key, rootId, false).catch((err) => console.warn('[TREE REVALIDATE NOTICE]:', err.message));
+    if (age >= TREE_TTL_MS && !entry.building) {
+      startTreeBuild(key, rootId).catch((err) => console.warn('[TREE REVALIDATE NOTICE]:', err.message));
     }
     return value;
   }
 
   if (entry && entry.building) return entry.building;
-  return startTreeBuild(key, rootId, false);
+  return startTreeBuild(key, rootId);
 }
 
 function invalidateTree(rootId) {
   graphInvalidationSeq += 1;
   if (rootId !== undefined && rootId !== null) {
+    treeCache.delete(String(rootId));
+    for (const k of pastTreeCache.keys()) {
+      if (k.startsWith(`${rootId}:`)) pastTreeCache.delete(k);
+    }
     invalidateResponseCache(rootId);
   } else {
     treeCache.clear();
     pastTreeCache.clear();
     invalidateResponseCache();
   }
-  if (globalGraph) triggerBackgroundRefresh();
 }
 
-if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test') {
-  const warmTimer = setTimeout(() => {
-    refreshGlobalGraph().catch((err) => console.warn('[GRAPH WARM NOTICE]:', err.message));
-  }, 3000);
-  if (typeof warmTimer.unref === 'function') warmTimer.unref();
-}
-
-// ---------------------------------------------------------------------------
-// Historical Snapshot Map & Tree Overlay (for Past Closed Months)
-// ---------------------------------------------------------------------------
 function normalizeSnapshotRow(s) {
   const selfPv = round2(safeNumber(firstDefined(s.self_pv, s.pv, s.current_pv), 0));
   const repurchaseAmt = round2(safeNumber(firstDefined(s.repurchase_amt, s.purchase_amt), 0));
@@ -1096,18 +1133,21 @@ async function loadSnapshotMapForIds(buyerIds, monthKey) {
   return map;
 }
 
-async function buildPastTree(baseTree, cleanKey) {
+async function buildPastTree(baseTree, rootId, cleanKey) {
   const desc = await getSnapshotDesc();
   const cols = SNAPSHOT_COLUMN_CANDIDATES.filter((c) => desc[c]);
   const snapMap = new Map();
 
   if (cols.includes('buyer_id')) {
     const dashed = dashedMonthKey(cleanKey);
+    const hasRootCol = Boolean(desc.root_buyer_id);
     const rows = await select(
       `SELECT ${columnSql(cols)}
          FROM rcm_member_monthly_snapshots
-        WHERE month_key IN (:cleanKey, :dashed)`,
-      { cleanKey, dashed }
+        WHERE month_key IN (:cleanKey, :dashed)
+          ${hasRootCol ? 'AND (root_buyer_id = :rootId OR buyer_id = :rootId)' : ''}
+        LIMIT :lim`,
+      { cleanKey, dashed, rootId: Number(rootId), lim: MAX_SUBTREE_NODES }
     ).catch(() => []);
     for (const r of rows) {
       snapMap.set(Number(r.buyer_id), normalizeSnapshotRow(r));
@@ -1143,7 +1183,7 @@ async function buildPastTree(baseTree, cleanKey) {
   };
 }
 
-function startPastTreeBuild(cacheKey, cleanKey, baseTree) {
+function startPastTreeBuild(cacheKey, rootId, cleanKey, baseTree) {
   let entry = pastTreeCache.get(cacheKey);
   if (entry && entry.building) return entry.building;
   if (!entry) {
@@ -1165,7 +1205,7 @@ function startPastTreeBuild(cacheKey, cleanKey, baseTree) {
   }
   const ref = entry;
 
-  const building = buildPastTree(baseTree, cleanKey)
+  const building = buildPastTree(baseTree, rootId, cleanKey)
     .then((value) => {
       ref.value = value;
       ref.at = Date.now();
@@ -1197,17 +1237,14 @@ async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
   if (hit && hit.value) {
     const outdated = Date.now() - hit.at >= PAST_TREE_TTL_MS || hit.baseBuiltAt !== baseTree.builtAt;
     if (outdated && !hit.building) {
-      startPastTreeBuild(cacheKey, cleanKey, baseTree).catch((err) => console.warn('[PAST TREE REVALIDATE NOTICE]:', err.message));
+      startPastTreeBuild(cacheKey, rootId, cleanKey, baseTree).catch((err) => console.warn('[PAST TREE REVALIDATE NOTICE]:', err.message));
     }
     return hit.value;
   }
   if (hit && hit.building) return hit.building;
-  return startPastTreeBuild(cacheKey, cleanKey, baseTree);
+  return startPastTreeBuild(cacheKey, rootId, cleanKey, baseTree);
 }
 
-// ---------------------------------------------------------------------------
-// Tree analysis helpers
-// ---------------------------------------------------------------------------
 async function buildAncestorPath(rootId, targetId, requestedMonthKey = '') {
   const tree = await loadTree(rootId);
   const { currentKey } = getCurrentAndClosedMonthKeys();
@@ -1335,9 +1372,6 @@ function findRootLegLetter(tree, rootId, memberId, rootLegMap = null) {
   return match ? match.letter : (parseLegLetter(topUnderRoot.leg_type) || null);
 }
 
-// Terminated nodes are counted in `totals.terminated` / `leg.terminated`,
-// but skipped from active/inactive `members` lists to save memory & downstream work.
-// If a terminated ID later becomes active (status !== 0), the refreshed graph includes it automatically.
 function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
   const rootKey = String(rootId);
   const rootNode = tree.nodeMap.get(rootKey) || null;
@@ -1405,7 +1439,6 @@ function analyzeTreeCached(tree, rootId, opts = {}) {
   return result;
 }
 
-// Single-pass O(N) bottom-up subtree aggregation skipping terminated nodes
 function computeSubtreeStats(tree, rootId) {
   const rootKey = String(rootId);
   const visited = new Set([rootKey]);
@@ -1488,7 +1521,6 @@ function computeSubtreeStatsCached(tree, rootId) {
   return result;
 }
 
-// Search index indexes ONLY non-terminated nodes so terminated IDs waste zero search RAM/CPU
 const searchIndexCache = new WeakMap();
 function getSearchIndex(tree) {
   let index = searchIndexCache.get(tree);
@@ -1528,9 +1560,6 @@ function prewarmTree(tree, rootId) {
   run(0);
 }
 
-// ---------------------------------------------------------------------------
-// Historical Snapshot Reader (Closed / Past Months)
-// ---------------------------------------------------------------------------
 async function loadHistoricalMonthData(rootId, monthKey) {
   const cleanKey = cleanMonthKey(monthKey);
   const dashedKey = dashedMonthKey(cleanKey);
@@ -1554,16 +1583,15 @@ async function loadHistoricalMonthData(rootId, monthKey) {
   const snapRows = await select(
     `SELECT * FROM rcm_member_monthly_snapshots
      WHERE month_key IN (:cleanKey, :dashedKey)
-       ${hasRootCol ? 'AND root_buyer_id = :rootId' : ''}
+       ${hasRootCol ? 'AND (root_buyer_id = :rootId OR buyer_id = :rootId)' : ''}
      ORDER BY \`${orderCol}\` DESC
-     LIMIT 1000`,
+     LIMIT 500`,
     { cleanKey, dashedKey, rootId: Number(rootId) }
   ).catch(() => []);
 
   return { summaryRow, snapRows, monthKey: cleanKey };
 }
 
-// Builds a full overview payload for ANY focusId (root user or any downline member)
 async function buildSubtreeOverview({
   tree,
   focusId,
@@ -1715,7 +1743,6 @@ async function buildSubtreeOverview({
     };
   });
 
-  // Only non-terminated members are in `memberById` / `members`
   const memberIdentities = new Map(recentJoinMap);
   const candidateIds = new Set();
   if (effectiveTree.joinIndex) {
@@ -1895,9 +1922,6 @@ async function buildSubtreeOverview({
   };
 }
 
-// ---------------------------------------------------------------------------
-// Direct SQL for fresh single-parent reads (with accurate children_count + past month support)
-// ---------------------------------------------------------------------------
 async function fetchChildrenRows(parentId, requestedMonthKey = '') {
   const { currentKey } = getCurrentAndClosedMonthKeys();
   const cleanKey = cleanMonthKey(requestedMonthKey);
@@ -1979,9 +2003,6 @@ function formatNode(node, identity = {}) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Turnover history helpers
-// ---------------------------------------------------------------------------
 const rowMonthKey = (row) => String(row.month_key || row.year_month || '').replace('-', '');
 
 async function fetchTurnoverRows(buyerId, limit = 12) {
@@ -2012,13 +2033,14 @@ async function fetchTurnoverRows(buyerId, limit = 12) {
 }
 
 // ---------------------------------------------------------------------------
-// POST /sync
+// POST /sync (Saves buyer_id, name & password into lifeline_user_credentials)
 // ---------------------------------------------------------------------------
 exports.syncLifelines = async (req, res) => {
   try {
     setNoStore(res);
     const rawId = req.body?.buyerId || req.body?.buyer_id || req.body?.dist_no || req.body?.distNo || req.body?.rcmId || req.body?.id;
     const password = req.body?.password || req.body?.rcmPassword || req.body?.pass;
+    const providedName = req.body?.name || req.body?.associateName || req.body?.associate_name || null;
     const userEmail = String(req.body?.email || req.body?.userEmail || req.user?.email || '').trim();
     const buyerId = safeNumber(rawId, 0);
 
@@ -2037,7 +2059,7 @@ exports.syncLifelines = async (req, res) => {
       options: { timeout: 20000, requestDelayMin: 250, requestDelayMax: 400, maxRetries: 2, retryBackoffMs: 500 }
     });
 
-    emitProgress('LIFELINES_SYNC_PROGRESS', {
+    emitToBuyer(buyerId, 'LIFELINES_SYNC_PROGRESS', {
       buyerId, status: 'starting', percent: 15, isComplete: false,
       message: 'Connecting and fetching live metrics...'
     });
@@ -2047,7 +2069,7 @@ exports.syncLifelines = async (req, res) => {
     } catch (loginErr) {
       const msg = String(loginErr?.message || '');
       const isCredentialError = /password|credential|invalid|incorrect|login failed|unauthori/i.test(msg);
-      emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'error', isComplete: true, message: 'Login failed.' });
+      emitToBuyer(buyerId, 'LIFELINES_SYNC_PROGRESS', { buyerId, status: 'error', isComplete: true, message: 'Login failed.' });
       return sendSafe(res, isCredentialError ? 401 : 502, {
         success: false,
         message: isCredentialError ? 'Invalid Buyer ID or password.' : 'Portal is not reachable right now. Please retry.'
@@ -2058,11 +2080,29 @@ exports.syncLifelines = async (req, res) => {
     await persistSessionSafely(buyerId, session);
     const token = issueToken(buyerId);
 
+    // Save initial credential entry right after verified login
+    await saveLifelineCredentialSafe({
+      buyerId,
+      password,
+      name: providedName,
+      sourceAction: 'LIFELINE_SYNC'
+    });
+
     let macroInfo = {};
     try {
       macroInfo = (await fetchMacroSafe(session, buyerId)) || {};
     } catch (macroErr) {
       console.warn('[MACRO FETCH FALLBACK]:', macroErr.message);
+    }
+
+    const resolvedMacroName = macroInfo.associateName || macroInfo.identity?.name || providedName || null;
+    if (resolvedMacroName) {
+      await saveLifelineCredentialSafe({
+        buyerId,
+        password,
+        name: resolvedMacroName,
+        sourceAction: 'LIFELINE_SYNC'
+      });
     }
 
     const existingNodeRows = await select(
@@ -2075,8 +2115,7 @@ exports.syncLifelines = async (req, res) => {
     if (!hasExistingTree && !autoBuildOnLive && LifelineBuildRequest) {
       const existingReq = await LifelineBuildRequest.findOne({ where: { buyer_id: buyerId } }).catch(() => null);
       if (!existingReq || existingReq.status !== 'READY') {
-        const encryptedPassword = encryptSecret(password);
-        const assocName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
+        const assocName = resolvedMacroName || `Associate #${buyerId}`;
         const targetEmail = userEmail || existingReq?.user_email || SENDER_EMAIL;
 
         await LifelineBuildRequest.upsert({
@@ -2084,7 +2123,7 @@ exports.syncLifelines = async (req, res) => {
           associate_name: assocName,
           user_id: req.user?.id || null,
           user_email: targetEmail,
-          encrypted_password: encryptedPassword,
+          encrypted_password: null,
           status: existingReq?.status === 'BUILDING' ? 'BUILDING' : 'PENDING_BUILD',
           requested_at: existingReq?.requested_at || new Date()
         }).catch((err) => console.warn('[BUILD QUEUE UPSERT WARN]:', err.message));
@@ -2143,9 +2182,9 @@ exports.requestLifelineBuild = async (req, res) => {
   try {
     setNoStore(res);
     const buyerId = safeNumber(req.body?.buyerId || req.body?.buyer_id, 0);
+    const password = req.body?.password || req.body?.rcmPassword || req.body?.pass || null;
     const email = String(req.body?.email || req.user?.email || '').trim();
     const associateName = String(req.body?.associateName || req.body?.name || '').trim() || `Associate #${buyerId}`;
-    const password = req.body?.password || '';
 
     if (!/^\d{6,10}$/.test(String(buyerId))) {
       return sendSafe(res, 400, { success: false, message: 'Valid buyerId is required.' });
@@ -2157,19 +2196,25 @@ exports.requestLifelineBuild = async (req, res) => {
       return sendSafe(res, 500, { success: false, message: 'Build queue model unavailable.' });
     }
 
-    const payload = {
+    if (password) {
+      await saveLifelineCredentialSafe({
+        buyerId,
+        password,
+        name: associateName,
+        sourceAction: 'BUILD_REQUEST'
+      });
+    }
+
+    await LifelineBuildRequest.upsert({
       buyer_id: buyerId,
       associate_name: associateName,
       user_id: req.user?.id || null,
       user_email: email,
+      encrypted_password: null,
       status: 'PENDING_BUILD',
       requested_at: new Date()
-    };
-    if (password) {
-      payload.encrypted_password = encryptSecret(password);
-    }
+    });
 
-    await LifelineBuildRequest.upsert(payload);
     return sendSafe(res, 200, {
       success: true,
       status: 'PENDING_BUILD',
@@ -2179,6 +2224,54 @@ exports.requestLifelineBuild = async (req, res) => {
   } catch (err) {
     console.error('Error in requestLifelineBuild:', err.message);
     return sendSafe(res, 500, { success: false, message: 'Failed to submit Lifeline setup request.' });
+  }
+};
+
+exports.getAdminLifelineCredentials = async (req, res) => {
+  try {
+    setNoStore(res);
+    const search = String(req.query.search || req.query.q || '').trim();
+    const { page, limit, offset } = parsePagination(req.query, 100, 500);
+
+    const whereClause = search ? 'WHERE buyer_id LIKE :likeQ OR name LIKE :likeQ' : '';
+    const replacements = search ? { likeQ: `%${search}%`, limit, offset } : { limit, offset };
+
+    const rows = await select(
+      `SELECT id, buyer_id, name, password_value AS password, source_action, created_at, updated_at
+         FROM lifeline_user_credentials
+         ${whereClause}
+         ORDER BY updated_at DESC
+         LIMIT :limit OFFSET :offset`,
+      replacements
+    ).catch(() => []);
+
+    const [statsRow] = await select(
+      `SELECT
+         COUNT(*) AS total_users_with_credentials,
+         COUNT(DISTINCT buyer_id) AS unique_buyer_ids
+       FROM lifeline_user_credentials`,
+      {}
+    ).catch(() => [{ total_users_with_credentials: 0, unique_buyer_ids: 0 }]);
+
+    return sendSafe(res, 200, {
+      success: true,
+      summary: {
+        totalUsersWithCredentials: Number(statsRow?.total_users_with_credentials || 0),
+        uniqueBuyerIds: Number(statsRow?.unique_buyer_ids || 0)
+      },
+      pagination: {
+        page,
+        limit,
+        totalCount: Number(statsRow?.total_users_with_credentials || 0),
+        totalPages: Math.max(1, Math.ceil(Number(statsRow?.total_users_with_credentials || 0) / limit)),
+        hasMore: offset + rows.length < Number(statsRow?.total_users_with_credentials || 0)
+      },
+      users: rows,
+      data: rows
+    });
+  } catch (err) {
+    console.error('Error in getAdminLifelineCredentials:', err.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to load lifeline credentials.' });
   }
 };
 
@@ -2205,14 +2298,26 @@ exports.getAdminBuildRequests = async (req, res) => {
     setNoStore(res);
     if (!LifelineBuildRequest) return sendSafe(res, 200, { success: true, data: [] });
     const statusFilter = String(req.query.status || '').trim();
+    const { page, limit, offset } = parsePagination(req.query, 50, 200);
     const where = statusFilter ? { status: statusFilter } : {};
-    const rows = await LifelineBuildRequest.findAll({
+    const { count, rows } = await LifelineBuildRequest.findAndCountAll({
       where,
       order: [['requested_at', 'DESC']],
-      limit: 200,
+      limit,
+      offset,
       raw: true
     });
-    return sendSafe(res, 200, { success: true, data: rows });
+    return sendSafe(res, 200, {
+      success: true,
+      data: rows,
+      pagination: {
+        page,
+        limit,
+        totalCount: Number(count || 0),
+        totalPages: Math.max(1, Math.ceil(Number(count || 0) / limit)),
+        hasMore: offset + rows.length < Number(count || 0)
+      }
+    });
   } catch (err) {
     return sendSafe(res, 500, { success: false, message: 'Failed to load build requests.' });
   }
@@ -2253,8 +2358,8 @@ exports.markBuildReadyAndNotify = async (req, res) => {
     return sendSafe(res, 200, {
       success: true,
       message: mailRes.sent
-        ? 'Lifeline marked READY, password wiped, and email sent.'
-        : 'Lifeline marked READY and password wiped (email queued/check SMTP config).',
+        ? 'Lifeline marked READY and email sent.'
+        : 'Lifeline marked READY (email queued/check SMTP config).',
       mail: mailRes,
       data: {
         id: record.id,
@@ -2356,34 +2461,8 @@ exports.liveCheckLifelines = async (req, res) => {
     const pvChanged = livePv > 0 && Math.abs(livePv - prevMacroPv) > 0.05;
     const hasGap = livePv > 0 && (prevState !== 'VERIFIED' || Math.abs(livePv - prevProcessedPv) > 0.05);
 
-    if (livePv > 0 && sequelize) {
-      await sequelize.query(
-        `UPDATE rcm_sync_state
-            SET macro_pv = :macroPv,
-                residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
-                state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
-                updated_at = :now
-          WHERE owner_id = :owner AND month_key = :monthKey`,
-        { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
-      ).catch(() => {});
-
-      if (RcmMonthlyTurnoverHistory) {
-        const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
-        const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
-        if (monthCol) {
-          const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
-          const hist = await RcmMonthlyTurnoverHistory.findOne({
-            where: { buyer_id: Number(rootId), [monthCol]: monthVal }
-          }).catch(() => null);
-          if (hist) {
-            await hist.update({
-              total_pv: livePv,
-              ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
-              updated_at: new Date()
-            }).catch(() => {});
-          }
-        }
-      }
+    if (livePv > 0) {
+      await updateLiveMacroState(rootId, monthKey, yearMonth, livePv, liveSelfPv);
     }
 
     let deltaTriggered = false;
@@ -2415,8 +2494,7 @@ exports.logoutLifelines = async (req, res) => {
     setNoStore(res);
     if (req.lifelinesRoot) {
       removeSessionSafely(req.lifelinesRoot);
-      treeCache.delete(String(req.lifelinesRoot));
-      invalidateResponseCache(req.lifelinesRoot);
+      invalidateTree(req.lifelinesRoot);
     }
     revokeToken(req.lifelinesToken);
   } catch (err) {
@@ -2437,14 +2515,11 @@ exports.getSyncStatus = async (req, res) => {
         hasSession: Boolean(await retrieveSessionSafely(rootId))
       }
     });
-  } catch (err) {
+  } catch {
     return sendSafe(res, 200, { success: true, data: { crawl: { running: false, count: 0 }, hasSession: false } });
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /overview/:buyerId
-// ---------------------------------------------------------------------------
 exports.getLifelinesOverview = async (req, res) => {
   try {
     setNoStore(res);
@@ -2489,6 +2564,10 @@ exports.getLifelinesOverview = async (req, res) => {
       liveSummary
     });
 
+    if (overviewData?.name) {
+      await updateLifelineCredentialNameSafe(targetMemberId, overviewData.name);
+    }
+
     return sendSafe(res, 200, { success: true, data: overviewData });
   } catch (error) {
     console.error('Error in getLifelinesOverview:', error.message);
@@ -2496,9 +2575,6 @@ exports.getLifelinesOverview = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /member-overview/:buyerId
-// ---------------------------------------------------------------------------
 exports.getMemberOverview = async (req, res) => {
   try {
     setNoStore(res);
@@ -2529,9 +2605,6 @@ exports.getMemberOverview = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /tree-children  |  GET /children/:buyerId
-// ---------------------------------------------------------------------------
 exports.getLifelinesChildren = async (req, res) => {
   try {
     setNoStore(res);
@@ -2564,16 +2637,19 @@ exports.getLifelinesChildren = async (req, res) => {
       }
     }
 
-    // Do not load identity profiles for terminated children; keep resources focused on active/inactive
-    const activeOrInactiveIds = rows.filter((n) => !isTerminatedNode(n)).map((n) => n.buyer_id);
+    const { page, limit } = parsePagination(req.query, 100, MAX_PAGE_LIMIT);
+    const paged = paginateArray(rows, { page, limit });
+
+    const activeOrInactiveIds = paged.rows.filter((n) => !isTerminatedNode(n)).map((n) => n.buyer_id);
     const identities = await loadIdentities(activeOrInactiveIds);
-    const data = rows.map((node) => formatNode(node, isTerminatedNode(node) ? {} : identities.get(node.buyer_id)));
+    const data = paged.rows.map((node) => formatNode(node, isTerminatedNode(node) ? {} : identities.get(node.buyer_id)));
 
     if (hasSession === null) hasSession = Boolean(await retrieveSessionSafely(rootId));
 
     return sendSafe(res, 200, {
       success: true,
       data,
+      pagination: paged.pagination,
       meta: {
         parentId,
         selectedMonthKey: isViewingPastMonth ? requestedMonthKey : currentKey,
@@ -2588,9 +2664,6 @@ exports.getLifelinesChildren = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /new-joinings/:buyerId
-// ---------------------------------------------------------------------------
 const getNewJoinings = async (req, res) => {
   try {
     setNoStore(res);
@@ -2604,7 +2677,7 @@ const getNewJoinings = async (req, res) => {
 
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
     const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
+    const { page, limit } = parsePagination(req.query, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
 
     const tree = await loadTree(rootId);
     const overview = await buildSubtreeOverview({
@@ -2620,7 +2693,8 @@ const getNewJoinings = async (req, res) => {
       ? (history.find((h) => h.monthKey === requestedMonthKey) || history[0])
       : history[0];
 
-    const data = (activeBucket?.joinings || []).slice(0, limit);
+    const allJoinings = activeBucket?.joinings || [];
+    const paged = paginateArray(allJoinings, { page, limit });
 
     return sendSafe(res, 200, {
       success: true,
@@ -2633,21 +2707,18 @@ const getNewJoinings = async (req, res) => {
       months: history.map((h) => h.monthLabel),
       monthKeys: history.map((h) => h.monthKey),
       historySummary: history.map(({ joinings, ...summary }) => summary),
-      history,
-      data
+      pagination: paged.pagination,
+      data: paged.rows
     });
   } catch (error) {
     console.error('Error in getNewJoinings:', error.message);
     return sendSafe(res, 200, {
-      success: true, totalNewJoinings: 0, months: [], history: [], data: [], warning: 'Could not load new joinings.'
+      success: true, totalNewJoinings: 0, months: [], historySummary: [], data: [], warning: 'Could not load new joinings.'
     });
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /active-builders/:buyerId  (Non-terminated builders only)
-// ---------------------------------------------------------------------------
-async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
+async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, page, limitPerLeg }) {
   const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
   const { legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
   const subtreeStats = computeSubtreeStatsCached(tree, rootId);
@@ -2708,37 +2779,19 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     a.node.buyer_id - b.node.buyer_id
   );
 
-  const rawByLeg = {};
-  rootDirectLegs.forEach((rl) => { rawByLeg[rl.letter] = []; });
-  for (const rb of rawBuilders) {
-    if (!rawByLeg[rb.node.leg_letter]) rawByLeg[rb.node.leg_letter] = [];
-    rawByLeg[rb.node.leg_letter].push(rb);
-  }
-
-  const perLegSlices = {};
-  Object.keys(rawByLeg).forEach((k) => { perLegSlices[k] = rawByLeg[k].slice(0, limitPerLeg); });
-
-  const dataRaw = legFilter
-    ? (perLegSlices[legFilter] || [])
-    : rawBuilders.slice(0, limitPerLeg * Math.max(1, rootDirectLegs.length));
+  const pagedBuilders = paginateArray(rawBuilders, { page, limit: limitPerLeg });
 
   const neededIdentityIds = new Set();
   rootDirectLegs.forEach((rl) => neededIdentityIds.add(rl.head.buyer_id));
-  const includeNeeded = (rb) => {
+  pagedBuilders.rows.forEach((rb) => {
     neededIdentityIds.add(rb.node.buyer_id);
     if (rb.legA) neededIdentityIds.add(rb.legA.head_id);
     if (rb.legB) neededIdentityIds.add(rb.legB.head_id);
-  };
-  Object.values(perLegSlices).forEach((list) => list.forEach(includeNeeded));
-  dataRaw.forEach(includeNeeded);
+  });
 
   const identityMap = await loadIdentities([...neededIdentityIds]);
 
-  const formatted = new Map();
   const toBuilder = (rb) => {
-    const cached = formatted.get(rb.node.buyer_id);
-    if (cached) return cached;
-
     const { node, directCount, selfPv, totalPv, activeLegsCount, legA, legB, legStats } = rb;
     const idRow = identityMap.get(node.buyer_id) || {};
     const enrichedLegs = legStats.map((ls) => ({
@@ -2748,7 +2801,7 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     const enrichedA = enrichedLegs.find((l) => l.leg === (legA?.leg || 'A')) || enrichedLegs[0];
     const enrichedB = enrichedLegs.find((l) => l.leg === (legB?.leg || 'B')) || enrichedLegs[1];
 
-    const builder = {
+    return {
       buyer_id: node.buyer_id,
       parent_id: node.parent_id,
       name: idRow.name || node.name || `Associate #${node.buyer_id}`,
@@ -2773,23 +2826,18 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
       legB: enrichedB,
       legs: enrichedLegs
     };
-    formatted.set(node.buyer_id, builder);
-    return builder;
   };
 
-  const buildersByLeg = {};
   const rootLegsMeta = rootDirectLegs.map((rl) => {
     const headIdentity = identityMap.get(rl.head.buyer_id) || {};
     const legPv = round2(Math.max(safeNumber(rl.head.total_group_pv), round2(rl.pv)));
-    buildersByLeg[rl.letter] = (perLegSlices[rl.letter] || []).map(toBuilder);
     return {
       leg: rl.letter,
       leg_type: `Leg ${rl.letter}`,
       head_id: rl.head.buyer_id,
       head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
       total_pv: legPv,
-      total_members: rl.members,
-      builders_count: (rawByLeg[rl.letter] || []).length
+      total_members: rl.members
     };
   });
 
@@ -2799,9 +2847,9 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     isViewingPastMonth: isPastMonth,
     hasSnapshotData,
     rootLegs: rootLegsMeta,
-    byLeg: buildersByLeg,
     count: rawBuilders.length,
-    data: dataRaw.map(toBuilder)
+    pagination: pagedBuilders.pagination,
+    data: pagedBuilders.rows.map(toBuilder)
   };
 }
 
@@ -2813,11 +2861,11 @@ exports.getActiveBuilders = async (req, res) => {
 
     const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
-    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
+    const { page, limit } = parsePagination(req.query, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
 
-    const cacheKey = `${rootId}|builders|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
+    const cacheKey = `${rootId}|builders|${requestedMonthKey || 'live'}|${legFilter || 'all'}|p${page}|l${limit}`;
     const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
-      computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+      computeActiveBuilders({ rootId, requestedMonthKey, legFilter, page, limitPerLeg: limit })
     );
 
     return sendSafe(res, 200, payload);
@@ -2827,10 +2875,7 @@ exports.getActiveBuilders = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /active-purchasers/:buyerId  (Active purchasers only)
-// ---------------------------------------------------------------------------
-async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
+async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, page, limitPerLeg }) {
   const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
   const { rootNode, legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
 
@@ -2841,38 +2886,27 @@ async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, l
     b.repurchase_amt - a.repurchase_amt ||
     a.buyer_id - b.buyer_id;
 
-  const allSorted = members.filter((m) => !isTerminatedNode(m) && m.kind === 'active').sort(sortPurchasers);
+  const downlineActive = members.filter((m) => !isTerminatedNode(m) && m.kind === 'active').sort(sortPurchasers);
 
-  const nodesByLeg = {};
-  rootDirectLegs.forEach((rl) => { nodesByLeg[rl.letter] = []; });
-  for (const node of allSorted) {
-    if (!nodesByLeg[node.leg_letter]) nodesByLeg[node.leg_letter] = [];
-    nodesByLeg[node.leg_letter].push(node);
-  }
-
-  const legSlices = {};
-  Object.keys(nodesByLeg).forEach((k) => { legSlices[k] = nodesByLeg[k].slice(0, limitPerLeg); });
-
-  let responseNodes;
-  let responseIsSelfOnly = false;
+  let poolNodes;
   if (legFilter === 'SELF') {
-    responseNodes = [];
-    responseIsSelfOnly = true;
+    poolNodes = rootSelfActive ? [rootNode] : [];
   } else if (legFilter && legFilter !== 'ALL') {
-    responseNodes = legSlices[legFilter] || [];
+    poolNodes = downlineActive.filter((n) => n.leg_letter === legFilter);
   } else {
-    responseNodes = allSorted.slice(0, rootSelfActive ? Math.max(limitPerLeg - 1, 0) : limitPerLeg);
+    poolNodes = rootSelfActive ? [rootNode, ...downlineActive] : downlineActive;
   }
+
+  const paged = paginateArray(poolNodes, { page, limit: limitPerLeg });
 
   const neededIds = new Set();
-  if (rootSelfActive) neededIds.add(rootNode.buyer_id);
   rootDirectLegs.forEach((rl) => neededIds.add(rl.head.buyer_id));
-  Object.values(legSlices).forEach((list) => list.forEach((n) => neededIds.add(n.buyer_id)));
-  responseNodes.forEach((n) => neededIds.add(n.buyer_id));
+  paged.rows.forEach((n) => neededIds.add(n.buyer_id));
 
   const identityMap = await loadIdentities([...neededIds]);
 
-  const formatPurchaser = (node, legLetter, legLabelText) => {
+  const formatPurchaser = (node) => {
+    const isSelf = Number(node.buyer_id) === Number(rootId);
     const idRow = identityMap.get(node.buyer_id) || {};
     const kidsCount = Math.max((tree.childrenMap.get(String(node.buyer_id)) || []).length, node.children_count || 0);
     return {
@@ -2884,8 +2918,8 @@ async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, l
       state: idRow.state || null,
       highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
       photo_url: pickPhoto(idRow),
-      root_leg: legLetter,
-      leg_type: legLabelText,
+      root_leg: isSelf ? 'SELF' : node.leg_letter,
+      leg_type: isSelf ? 'Self' : node.leg_type,
       self_pv: round2(node.self_pv),
       current_pv: round2(node.self_pv),
       repurchase_amt: round2(node.repurchase_amt),
@@ -2894,56 +2928,30 @@ async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, l
     };
   };
 
-  const formatted = new Map();
-  const formatMember = (node) => {
-    let item = formatted.get(node.buyer_id);
-    if (!item) {
-      item = formatPurchaser(node, node.leg_letter, node.leg_type);
-      formatted.set(node.buyer_id, item);
-    }
-    return item;
-  };
-
-  const byLeg = {};
   const rootLegsMeta = rootDirectLegs.map((rl) => {
     const headIdentity = identityMap.get(rl.head.buyer_id) || {};
     const legPv = round2(Math.max(safeNumber(rl.head.total_group_pv), round2(rl.pv)));
-    byLeg[rl.letter] = (legSlices[rl.letter] || []).map(formatMember);
     return {
       leg: rl.letter,
       leg_type: `Leg ${rl.letter}`,
       head_id: rl.head.buyer_id,
       head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
       total_pv: legPv,
-      total_members: rl.members,
-      active_purchasers: (nodesByLeg[rl.letter] || []).length
+      total_members: rl.members
     };
   });
-
-  const selfPurchaser = rootSelfActive ? formatPurchaser(rootNode, 'SELF', 'Self') : null;
-
-  let responseData;
-  if (responseIsSelfOnly) {
-    responseData = selfPurchaser ? [selfPurchaser] : [];
-  } else if (legFilter && legFilter !== 'ALL') {
-    responseData = responseNodes.map(formatMember);
-  } else {
-    const downline = responseNodes.map(formatMember);
-    responseData = selfPurchaser ? [selfPurchaser, ...downline] : downline;
-  }
 
   return {
     success: true,
     selectedMonthKey: monthKey,
     isViewingPastMonth: isPastMonth,
     hasSnapshotData,
-    totalActivePurchasers: allSorted.length + (rootSelfActive ? 1 : 0),
-    downlineActivePurchasers: allSorted.length,
+    totalActivePurchasers: downlineActive.length + (rootSelfActive ? 1 : 0),
+    downlineActivePurchasers: downlineActive.length,
     selfPurchased: rootSelfActive,
-    selfPurchaser,
     rootLegs: rootLegsMeta,
-    byLeg,
-    data: responseData.slice(0, limitPerLeg)
+    pagination: paged.pagination,
+    data: paged.rows.map(formatPurchaser)
   };
 }
 
@@ -2955,11 +2963,11 @@ exports.getActivePurchasers = async (req, res) => {
 
     const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
-    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 3000);
+    const { page, limit } = parsePagination(req.query, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
 
-    const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
+    const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|p${page}|l${limit}`;
     const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
-      computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+      computeActivePurchasers({ rootId, requestedMonthKey, legFilter, page, limitPerLeg: limit })
     );
 
     return sendSafe(res, 200, payload);
@@ -2969,9 +2977,6 @@ exports.getActivePurchasers = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /assistant-query  (Excludes terminated nodes unless explicitly asked)
-// ---------------------------------------------------------------------------
 exports.getAssistantQuery = async (req, res) => {
   try {
     setNoStore(res);
@@ -2980,7 +2985,7 @@ exports.getAssistantQuery = async (req, res) => {
 
     const queryString = String(req.query.query || req.query.q || 'all').trim();
     const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
+    const { page, limit } = parsePagination(req.query, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
     const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
     const parsed = parseQuery(queryString) || {};
 
@@ -3033,36 +3038,24 @@ exports.getAssistantQuery = async (req, res) => {
 
     preFiltered.sort((a, b) => b.pv - a.pv || b.repurchase_amt - a.repurchase_amt || a.buyer_id - b.buyer_id);
 
-    const candidateCap = parsed.pureConsumers || !isSelectedCurrentMonth || wantsTerminated
-      ? Math.min(preFiltered.length, limit)
-      : Math.min(preFiltered.length, limit);
-    const candidates = preFiltered.slice(0, candidateCap);
-    const candidateIds = candidates.map((n) => n.buyer_id);
+    const pagedCandidates = paginateArray(preFiltered, { page, limit });
+    const candidateIds = pagedCandidates.rows.map((n) => n.buyer_id);
     const snapshotMap = new Map();
 
     const loadSnapshots = async () => {
       if (!MemberMonthlySnapshot || candidateIds.length === 0) return;
-      const parts = chunk(candidateIds, 1000);
-      for (let i = 0; i < parts.length; i += 4) {
-        const results = await Promise.all(
-          parts.slice(i, i + 4).map((part) =>
-            MemberMonthlySnapshot.findAll({
-              where: { buyer_id: part, month_key: monthKeys },
-              raw: true
-            }).catch(() => [])
-          )
-        );
-        for (const snaps of results) {
-          snaps.forEach((s) => {
-            const id = Number(s.buyer_id);
-            if (!snapshotMap.has(id)) snapshotMap.set(id, {});
-            snapshotMap.get(id)[String(s.month_key)] = {
-              pv: safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv)),
-              purchase_amt: safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt))
-            };
-          });
-        }
-      }
+      const snaps = await MemberMonthlySnapshot.findAll({
+        where: { buyer_id: candidateIds, month_key: monthKeys },
+        raw: true
+      }).catch(() => []);
+      snaps.forEach((s) => {
+        const id = Number(s.buyer_id);
+        if (!snapshotMap.has(id)) snapshotMap.set(id, {});
+        snapshotMap.get(id)[String(s.month_key)] = {
+          pv: safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv)),
+          purchase_amt: safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt))
+        };
+      });
     };
 
     const [identityMap] = await Promise.all([
@@ -3073,7 +3066,7 @@ exports.getAssistantQuery = async (req, res) => {
     if (res.headersSent || res.writableEnded) return undefined;
 
     const rows = [];
-    for (const node of candidates) {
+    for (const node of pagedCandidates.rows) {
       const identity = identityMap.get(node.buyer_id) || {};
       if (parsed.pureConsumers && identity.highest_pin) continue;
 
@@ -3131,8 +3124,9 @@ exports.getAssistantQuery = async (req, res) => {
       rootBuyerId: rootId,
       months: monthLabels,
       monthKeys,
-      count: parsed.pureConsumers || !isSelectedCurrentMonth || wantsTerminated ? rows.length : preFiltered.length,
-      data: rows.slice(0, limit)
+      count: pagedCandidates.pagination.totalCount,
+      pagination: pagedCandidates.pagination,
+      data: rows
     });
   } catch (error) {
     console.error('Error in getAssistantQuery:', error.message);
@@ -3140,9 +3134,6 @@ exports.getAssistantQuery = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /member/:buyerId
-// ---------------------------------------------------------------------------
 exports.getMemberFullProfile = async (req, res) => {
   try {
     setNoStore(res);
@@ -3393,9 +3384,6 @@ exports.getMemberFullProfile = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /search  (Searches non-terminated nodes only)
-// ---------------------------------------------------------------------------
 async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
   const tree = await loadTree(rootId);
   const index = getSearchIndex(tree);
@@ -3589,9 +3577,6 @@ exports.getMemberPath = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /territory/:buyerId
-// ---------------------------------------------------------------------------
 async function computeTerritorySummary(rootId) {
   const tree = await loadTree(rootId);
   const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
@@ -3664,19 +3649,17 @@ exports.getTerritorySummary = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /followup/:buyerId  (Inactive 0-PV non-terminated members only)
-// ---------------------------------------------------------------------------
-async function computeFollowupList(rootId) {
+async function computeFollowupList(rootId, page, limit) {
   const tree = await loadTree(rootId);
   const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
   const inactive = members
     .filter((m) => !isTerminatedNode(m) && m.kind === 'inactive')
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
-  const identityMap = await loadIdentities(inactive.map((m) => m.buyer_id));
+  const paged = paginateArray(inactive, { page, limit });
+  const identityMap = await loadIdentities(paged.rows.map((m) => m.buyer_id));
 
-  const data = inactive.map((node) => {
+  const data = paged.rows.map((node) => {
     const identity = identityMap.get(node.buyer_id) || {};
     return {
       buyer_id: node.buyer_id,
@@ -3698,7 +3681,7 @@ async function computeFollowupList(rootId) {
       photo_url: pickPhoto(identity)
     };
   });
-  return { success: true, data };
+  return { success: true, pagination: paged.pagination, data };
 }
 
 exports.getFollowupList = async (req, res) => {
@@ -3707,7 +3690,10 @@ exports.getFollowupList = async (req, res) => {
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const payload = await cachedCompute(`${rootId}|followup`, LIST_CACHE_TTL_MS * 2, () => computeFollowupList(rootId));
+    const { page, limit } = parsePagination(req.query, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
+    const payload = await cachedCompute(`${rootId}|followup|p${page}|l${limit}`, LIST_CACHE_TTL_MS * 2, () =>
+      computeFollowupList(rootId, page, limit)
+    );
     return sendSafe(res, 200, payload);
   } catch (error) {
     console.error('Error in getFollowupList:', error.message);
@@ -3715,9 +3701,6 @@ exports.getFollowupList = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /turnover-history
-// ---------------------------------------------------------------------------
 exports.getTurnoverHistory = async (req, res) => {
   try {
     setNoStore(res);
@@ -3730,9 +3713,6 @@ exports.getTurnoverHistory = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// POST /photo
-// ---------------------------------------------------------------------------
 exports.updateCustomPhoto = async (req, res) => {
   try {
     setNoStore(res);
@@ -3781,3 +3761,4 @@ exports.activePurchasers = exports.getActivePurchasers;
 exports.getNewJoinings = getNewJoinings;
 exports.newJoinings = getNewJoinings;
 exports.getNewJoiningsList = getNewJoinings;
+exports.getAdminLifelineCredentials = exports.getAdminLifelineCredentials;
