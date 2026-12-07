@@ -169,18 +169,19 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
 
   if (targetOrOpts && typeof targetOrOpts === 'object') {
     mergedOpts = { ...targetOrOpts, ...mergedOpts };
-    rawMonthKey = targetOrOpts.monthKey || targetOrOpts.targetMonthKey || null;
+    rawMonthKey = targetOrOpts.monthKey || targetOrOpts.targetMonthKey || targetOrOpts.monthKeyOverride || null;
   } else if (targetOrOpts !== undefined && targetOrOpts !== null) {
     rawMonthKey = targetOrOpts;
   }
 
   const monthKey = String(rawMonthKey || getCurrentMonthKey()).trim();
   if (!/^\d{6}$/.test(monthKey)) {
-    throw new Error(`Invalid monthKey "${monthKey}". Expected YYYYMM format (e.g., 202611).`);
+    throw new Error(`Invalid monthKey "${monthKey}". Expected YYYYMM format (e.g., 202612).`);
   }
 
   const reason = mergedOpts.reason || 'scheduled-closing';
-  logger.info({ monthKey, reason }, '🔒 [CLOSING-CRON] Starting Month-End Closing Snapshot...');
+  const filterRootId = mergedOpts.rootBuyerId ? Number(mergedOpts.rootBuyerId) : null;
+  logger.info({ monthKey, reason, filterRootId }, '🔒 [CLOSING-CRON] Starting Month-End Closing Snapshot...');
 
   const { snapCols, histCols } = await ensureClosingTables();
 
@@ -212,6 +213,8 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
     if (!Number.isFinite(buyerId) || buyerId <= 0) continue;
 
     const rootBuyerId = Number(n.root_buyer_id) || buyerId;
+    if (filterRootId && rootBuyerId !== filterRootId && buyerId !== filterRootId) continue;
+
     const parentVal = n.parent_node_id ? Number(n.parent_node_id) : null;
     const legType = n.leg_type ? String(n.leg_type).trim().toUpperCase() : null;
     const level = Number(n.level) || 0;
@@ -224,7 +227,6 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
       root_buyer_id: snapCols.root_buyer_id ? rootBuyerId : undefined,
       buyer_id: snapCols.buyer_id ? buyerId : undefined,
       month_key: snapCols.month_key ? monthKey : undefined,
-      parent_id: snapCols.parent_id ? parentVal : undefined,
       parent_id: snapCols.parent_id ? parentVal : undefined,
       leg_type: snapCols.leg_type ? legType : undefined,
       level: snapCols.level ? level : undefined,
@@ -243,7 +245,7 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
     const { sql, replacements } = buildDynamicUpsert(
       'rcm_member_monthly_snapshots',
       candidateSnap,
-      ['parent_id', 'parent_id', 'leg_type', 'level', 'name', 'status', 'kyc_status', 'self_pv', 'group_pv', 'repurchase_amt', 'is_locked', 'locked_at', 'updated_at']
+      ['parent_id', 'leg_type', 'level', 'name', 'status', 'kyc_status', 'self_pv', 'group_pv', 'repurchase_amt', 'is_locked', 'locked_at', 'updated_at']
     );
 
     await withDbRetry(() => sequelize.query(sql, { replacements }));
@@ -280,7 +282,7 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
       else if (legType === 'B' || legType === 'LEGB') agg.legBPv += legEffectivePv;
     }
 
-    if (status !== 0 && (selfPv > 0 || groupPv > 0)) {
+    if (status !== 0 && (selfPv > 0 || groupPv > 0 || repurchaseAmt > 0)) {
       agg.activeMembers += 1;
     } else if (status !== 0) {
       agg.inactiveMembers += 1;
@@ -336,6 +338,21 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
   return summary;
 }
 
+async function syncSingleRootSnapshot(buyerId, monthKey = null) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0) return null;
+  const targetMonth = cleanMonth(monthKey) || getCurrentMonthKey();
+  return runMonthEndClosingJob(targetMonth, {
+    rootBuyerId: numId,
+    reason: 'post-sync-snapshot'
+  });
+}
+
+function cleanMonth(val) {
+  const s = String(val || '').replace(/[^0-9]/g, '').trim();
+  return /^\d{6}$/.test(s) ? s : '';
+}
+
 let schedulerTimer = null;
 const triggeredSlots = new Set();
 
@@ -347,19 +364,26 @@ function initClosingCronJobs() {
     const ist = getIstParts(now);
     const dateStamp = `${ist.year}-${String(ist.month).padStart(2, '0')}-${String(ist.day).padStart(2, '0')}`;
 
-    if (isLastDayOfMonthIst(now) && ist.hour === 23 && (ist.minute === 30 || ist.minute === 58)) {
-      const slotKey = `${dateStamp}-23:${ist.minute}`;
+    // Keep triggeredSlots bounded across days/months/years
+    if (triggeredSlots.size > 200) {
+      triggeredSlots.clear();
+    }
+
+    // Last day of every month at 23:59 IST (and 23:58 IST pre-lock)
+    if (isLastDayOfMonthIst(now) && ist.hour === 23 && (ist.minute === 58 || ist.minute === 59)) {
+      const slotKey = `${dateStamp}-23:${String(ist.minute).padStart(2, '0')}`;
       if (!triggeredSlots.has(slotKey)) {
         triggeredSlots.add(slotKey);
         const monthKey = getCurrentMonthKey(now);
         try {
-          await runMonthEndClosingJob(monthKey, { reason: `month-end-23:${ist.minute}-ist` });
+          await runMonthEndClosingJob(monthKey, { reason: `month-end-23:${String(ist.minute).padStart(2, '0')}-ist` });
         } catch (err) {
           logger.error({ err: err.message, monthKey }, '❌ [CLOSING-CRON] Month-end job failed');
         }
       }
     }
 
+    // 1st of every month at 06:00 IST reconciliation for previous closed month
     if (ist.day === 1 && ist.hour === 6 && ist.minute === 0) {
       const slotKey = `${dateStamp}-06:00`;
       if (!triggeredSlots.has(slotKey)) {
@@ -375,12 +399,13 @@ function initClosingCronJobs() {
   }, 20 * 1000);
 
   if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
-  logger.info({}, '⏰ [CLOSING-CRON] Built-in IST scheduler initialized (23:30 & 23:58 IST month-end + 06:00 IST reconcile).');
+  logger.info({}, '⏰ [CLOSING-CRON] Built-in IST scheduler initialized (23:58 & 23:59 IST month-end + 06:00 IST reconcile).');
 }
 
 module.exports = {
   initClosingCronJobs,
   runMonthEndClosingJob,
+  syncSingleRootSnapshot,
   getCurrentMonthKey,
   getPreviousMonthKey
 };
