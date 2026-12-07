@@ -32,6 +32,40 @@ if (!process.env.LIFELINE_CRED_KEY && !process.env.CREDENTIAL_ENCRYPTION_KEY && 
 }
 
 // ---------------------------------------------------------------------------
+// Name sanitization (prevents status labels like "KYC NOT OK" from hiding real names)
+// ---------------------------------------------------------------------------
+const INVALID_NAME_RE = /^(?:kyc\s*(?:not\s*ok|pending|rejected|ok|incomplete|unverified)|not\s*ok|terminated|blocked|inactive|active|unknown|n\/?a|null|undefined|-+|associate\s*buyer)$/i;
+
+function isValidDisplayName(value) {
+  if (value === undefined || value === null) return false;
+  const s = String(value).trim();
+  if (!s) return false;
+  return !INVALID_NAME_RE.test(s);
+}
+
+function pickValidName(...candidates) {
+  for (const c of candidates) {
+    if (isValidDisplayName(c)) return String(c).trim();
+  }
+  return '';
+}
+
+const healedIdentityIds = new Set();
+function scheduleIdentityNameHeal(buyerId, validName) {
+  const idNum = Number(buyerId);
+  if (!idNum || !isValidDisplayName(validName) || !RcmIdentity || !RcmIdentity.rawAttributes?.name) return;
+  if (healedIdentityIds.has(idNum)) return;
+  healedIdentityIds.add(idNum);
+  if (healedIdentityIds.size > 2000) healedIdentityIds.clear();
+
+  setImmediate(() => {
+    RcmIdentity.update({ name: String(validName).trim() }, { where: { buyer_id: idNum } })
+      .then(() => dropIdentityCache(idNum))
+      .catch(() => {});
+  });
+}
+
+// ---------------------------------------------------------------------------
 // AES-256-GCM Credential Encryption + Mailer Helper (Self-contained & safe)
 // ---------------------------------------------------------------------------
 function getCryptoKey() {
@@ -265,6 +299,18 @@ function setNoStore(res) {
   if (res && !res.headersSent) res.set('Cache-Control', 'no-store');
 }
 
+function isForceRefreshReq(req) {
+  const q = req?.query || {};
+  return (
+    q.forceRefresh === 'true' ||
+    q.forceRefresh === '1' ||
+    q.fresh === 'true' ||
+    q.fresh === '1' ||
+    q.refresh === 'true' ||
+    q.refresh === '1'
+  );
+}
+
 function safeNumber(value, fallback = 0) {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
@@ -419,12 +465,14 @@ const responseCache = new Map();
 const responseInflight = new Map();
 let graphInvalidationSeq = 0;
 
-async function cachedCompute(key, ttlMs, compute) {
-  const hit = responseCache.get(key);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+async function cachedCompute(key, ttlMs, compute, { force = false } = {}) {
+  if (!force) {
+    const hit = responseCache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) return hit.value;
 
-  const inflight = responseInflight.get(key);
-  if (inflight) return inflight;
+    const inflight = responseInflight.get(key);
+    if (inflight) return inflight;
+  }
 
   const seqAtStart = graphInvalidationSeq;
   const p = Promise.resolve()
@@ -598,6 +646,7 @@ async function fetchPortalJson(session, url, timeoutMs = 3000) {
 
 async function enrichMemberIdentityFromPortal(rootId, memberId, existing = {}) {
   const needsEnrich =
+    !isValidDisplayName(existing?.name) ||
     !existing?.proposer_id ||
     !existing?.proposer_name ||
     !existing?.sponsor_name ||
@@ -635,11 +684,11 @@ async function enrichMemberIdentityFromPortal(rootId, memberId, existing = {}) {
 
     const parsedJoin = parseDateLoose(pickFieldFromSources(sources, ['join_date', 'doj', 'joining_date', 'reg_date']));
     const enriched = {
-      name: pickFieldFromSources(sources, ['dist_name', 'name', 'title']),
+      name: pickValidName(pickFieldFromSources(sources, ['dist_name', 'name', 'title'])) || null,
       proposer_id: pickFieldFromSources(sources, ['proposer_id', 'proposer_no', 'proposer_ab_no', 'proposer_distno', 'proposer']),
-      proposer_name: pickFieldFromSources(sources, ['proposer_name', 'proposer_dist_name', 'proposer_ab_name']),
+      proposer_name: pickValidName(pickFieldFromSources(sources, ['proposer_name', 'proposer_dist_name', 'proposer_ab_name'])) || null,
       sponsor_id: pickFieldFromSources(sources, ['sponsor_id', 'sponsor_no', 'sponsor_ab_no', 'sponsor_distno', 'sponsor', 'upline_id', 'upline_no']),
-      sponsor_name: pickFieldFromSources(sources, ['sponsor_name', 'sponsor_dist_name', 'sponsor_ab_name', 'upline_name']),
+      sponsor_name: pickValidName(pickFieldFromSources(sources, ['sponsor_name', 'sponsor_dist_name', 'sponsor_ab_name', 'upline_name'])) || null,
       mobile_no: pickFieldFromSources(sources, ['mobile_no', 'mobile', 'mob_no', 'phone', 'contact_no']),
       district: pickFieldFromSources(sources, ['district', 'district_name', 'city']),
       state: pickFieldFromSources(sources, ['state', 'state_name']),
@@ -745,7 +794,7 @@ function normalizeNode(row, depth) {
     buyer_id: Number(row.buyer_id),
     parent_id: row.parent_id === null || row.parent_id === undefined || row.parent_id === '' ? null : Number(row.parent_id),
     root_buyer_id: row.root_buyer_id ? Number(row.root_buyer_id) : null,
-    name: row.name || null,
+    name: pickValidName(row.name) || null,
     status: Number(row.status ?? 1),
     kyc_status: row.kyc_status || null,
     leg_type: row.leg_type || null,
@@ -757,9 +806,9 @@ function normalizeNode(row, depth) {
     children_count: safeNumber(row.children_count),
     join_date: row.join_date || null,
     sponsor_id: row.sponsor_id || null,
-    sponsor_name: row.sponsor_name || null,
+    sponsor_name: pickValidName(row.sponsor_name) || null,
     proposer_id: row.proposer_id || null,
-    proposer_name: row.proposer_name || null,
+    proposer_name: pickValidName(row.proposer_name) || null,
     is_baseline: row.is_baseline === undefined || row.is_baseline === null ? 1 : Number(row.is_baseline),
     discovered_at: row.discovered_at || null,
     lft: row.lft !== undefined && row.lft !== null ? Number(row.lft) : null,
@@ -1182,11 +1231,11 @@ function startPastTreeBuild(cacheKey, cleanKey, baseTree) {
   return building;
 }
 
-async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
+async function loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh = false } = {}) {
   const { currentKey } = getCurrentAndClosedMonthKeys();
   const cleanKey = cleanMonthKey(requestedMonthKey);
   const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
-  const baseTree = await loadTree(rootId);
+  const baseTree = await loadTree(rootId, { fresh });
 
   if (!isPastMonth) {
     return { tree: baseTree, isPastMonth: false, monthKey: currentKey, hasSnapshotData: true };
@@ -1195,7 +1244,7 @@ async function loadMonthAdjustedTree(rootId, requestedMonthKey) {
   const cacheKey = `${rootId}:${cleanKey}`;
   const hit = pastTreeCache.get(cacheKey);
 
-  if (hit && hit.value) {
+  if (hit && hit.value && !fresh) {
     const outdated = Date.now() - hit.at >= PAST_TREE_TTL_MS || hit.baseBuiltAt !== baseTree.builtAt;
     if (outdated && !hit.building) {
       startPastTreeBuild(cacheKey, cleanKey, baseTree).catch((err) => console.warn('[PAST TREE REVALIDATE NOTICE]:', err.message));
@@ -1242,7 +1291,7 @@ async function buildAncestorPath(rootId, targetId, requestedMonthKey = '') {
     path.push({
       buyer_id: n.buyer_id,
       parent_id: n.parent_id,
-      name: idRow.name || n.name || `Associate #${n.buyer_id}`,
+      name: pickValidName(idRow.name, n.name) || `Associate #${n.buyer_id}`,
       photo_url: pickPhoto(idRow),
       highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
       status: n.status,
@@ -1673,7 +1722,7 @@ async function buildSubtreeOverview({
           : 0);
     const officialPv = isViewingPastMonth
       ? round2(Math.max(turnoverLegPv, safeNumber(head.total_group_pv), round2(leg.pv)))
-      : firstPositive(head.total_group_pv, turnoverLegPv, leg.pv);
+      : round2(firstPositive(head.total_group_pv, turnoverLegPv, leg.pv));
     const liveLeg = activeLive.exists ? (activeLive.legs || []).find((l) => l.leg === leg.letter) : null;
     const legRepurchase = isViewingPastMonth
       ? round2(leg.repurchase)
@@ -1681,7 +1730,10 @@ async function buildSubtreeOverview({
     const legActivePurchasers = isViewingPastMonth
       ? leg.active
       : firstPositive(liveLeg?.activeBuyers, liveLeg?.buyers, liveLeg?.active_members, leg.active);
-    const name = legIdentity.name || head.name || `Associate #${head.buyer_id}`;
+    if (!isValidDisplayName(legIdentity.name) && isValidDisplayName(head.name)) {
+      scheduleIdentityNameHeal(head.buyer_id, head.name);
+    }
+    const name = pickValidName(legIdentity.name, head.name) || `Associate #${head.buyer_id}`;
 
     return {
       distno: head.buyer_id,
@@ -1743,7 +1795,7 @@ async function buildSubtreeOverview({
     if (!joinInfo) return;
     joinRecords.push({
       buyer_id: node.buyer_id,
-      name: mId.name || node.name || `Associate #${node.buyer_id}`,
+      name: pickValidName(mId.name, node.name) || `Associate #${node.buyer_id}`,
       join_date: formatDateOnly(joinInfo.date),
       joinDateObj: joinInfo.date,
       monthKey: monthKeyOf(joinInfo.date),
@@ -1802,7 +1854,10 @@ async function buildSubtreeOverview({
 
   const officialPin = pickPin(identity);
   const profilePic = pickPhoto(identity);
-  const displayName = identity.name || rootNode?.name || `Associate #${focusNum}`;
+  if (!isValidDisplayName(identity.name) && isValidDisplayName(rootNode?.name)) {
+    scheduleIdentityNameHeal(focusNum, rootNode.name);
+  }
+  const displayName = pickValidName(identity.name, rootNode?.name) || `Associate #${focusNum}`;
 
   return {
     buyerId: focusNum,
@@ -1937,7 +1992,7 @@ function formatNode(node, identity = {}) {
     id: node.buyer_id,
     buyer_id: node.buyer_id,
     parent_id: node.parent_id,
-    name: identity.name || node.name,
+    name: pickValidName(identity.name, node.name) || `Associate #${node.buyer_id}`,
     photo_url: pickPhoto(identity),
     curr_pin: identity.curr_pin || identity.pin || 'ASSOCIATE BUYER',
     max_pin: identity.max_pin || identity.highest_pin || 'ASSOCIATE BUYER',
@@ -2451,8 +2506,9 @@ exports.getLifelinesOverview = async (req, res) => {
     const cleanReq = cleanMonthKey(requestedMonthKey);
     const isPastReq = Boolean(cleanReq && cleanReq !== currentKey);
 
+    const forceRefresh = isForceRefreshReq(req);
     const [tree, liveSummary] = await Promise.all([
-      loadTree(rootId),
+      loadTree(rootId, { fresh: forceRefresh }),
       (async () => {
         if (isPastReq) return { exists: false };
         try {
@@ -2505,7 +2561,7 @@ exports.getMemberOverview = async (req, res) => {
       return sendSafe(res, 404, { success: false, message: 'Member not found in your tree.' });
     }
 
-    const tree = await loadTree(rootId);
+    const { tree } = await loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh: forceRefresh });
     const data = await buildSubtreeOverview({
       tree,
       focusId: memberId,
@@ -2639,8 +2695,8 @@ const getNewJoinings = async (req, res) => {
 // Strict Network Builder: Active (non-terminated), >= 2 legs, AND >= 2 legs with business (PV > 0)
 // Identities are loaded ONLY for the builders / leg heads that are actually returned.
 // ---------------------------------------------------------------------------
-async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
-  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
+async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh = false }) {
+  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh });
   const { legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
   const subtreeStats = computeSubtreeStatsCached(tree, rootId);
 
@@ -2736,7 +2792,7 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     const idRow = identityMap.get(node.buyer_id) || {};
     const enrichedLegs = legStats.map((ls) => ({
       ...ls,
-      head_name: identityMap.get(ls.head_id)?.name || ls.head_name
+      head_name: pickValidName(identityMap.get(ls.head_id)?.name, ls.head_name) || `Associate #${ls.head_id}`
     }));
     const enrichedA = enrichedLegs.find((l) => l.leg === (legA?.leg || 'A')) || enrichedLegs[0];
     const enrichedB = enrichedLegs.find((l) => l.leg === (legB?.leg || 'B')) || enrichedLegs[1];
@@ -2744,7 +2800,7 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
     const builder = {
       buyer_id: node.buyer_id,
       parent_id: node.parent_id,
-      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      name: pickValidName(idRow.name, node.name) || `Associate #${node.buyer_id}`,
       mobile_no: pickMobile(idRow) || null,
       district: idRow.district || null,
       state: idRow.state || null,
@@ -2779,7 +2835,7 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, lim
       leg: rl.letter,
       leg_type: `Leg ${rl.letter}`,
       head_id: rl.head.buyer_id,
-      head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
+      head_name: pickValidName(headIdentity.name, rl.head.name) || `Associate #${rl.head.buyer_id}`,
       total_pv: legPv,
       total_members: rl.members,
       builders_count: (rawByLeg[rl.letter] || []).length
@@ -2808,9 +2864,13 @@ exports.getActiveBuilders = async (req, res) => {
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
     const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
 
+    const forceRefresh = isForceRefreshReq(req);
     const cacheKey = `${rootId}|builders|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
-    const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
-      computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+    const payload = await cachedCompute(
+      cacheKey,
+      LIST_CACHE_TTL_MS,
+      () => computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh }),
+      { force: forceRefresh }
     );
 
     return sendSafe(res, 200, payload);
@@ -2824,8 +2884,8 @@ exports.getActiveBuilders = async (req, res) => {
 // GET /active-purchasers/:buyerId  (Total + Leg-wise Count & Full Buyers List)
 // Identities are loaded ONLY for the purchasers that are actually returned.
 // ---------------------------------------------------------------------------
-async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg }) {
-  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
+async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh = false }) {
+  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh });
   const { rootNode, legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
 
   const rootSelfActive = Boolean(rootNode && classifyNode(rootNode) === 'active');
@@ -2873,7 +2933,7 @@ async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, l
     return {
       buyer_id: node.buyer_id,
       parent_id: node.parent_id,
-      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      name: pickValidName(idRow.name, node.name) || `Associate #${node.buyer_id}`,
       mobile_no: pickMobile(idRow) || null,
       district: idRow.district || null,
       state: idRow.state || null,
@@ -2908,7 +2968,7 @@ async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, l
       leg: rl.letter,
       leg_type: `Leg ${rl.letter}`,
       head_id: rl.head.buyer_id,
-      head_name: headIdentity.name || rl.head.name || `Associate #${rl.head.buyer_id}`,
+      head_name: pickValidName(headIdentity.name, rl.head.name) || `Associate #${rl.head.buyer_id}`,
       total_pv: legPv,
       total_members: rl.members,
       active_purchasers: (nodesByLeg[rl.letter] || []).length
@@ -2952,9 +3012,13 @@ exports.getActivePurchasers = async (req, res) => {
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
     const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 3000);
 
+    const forceRefresh = isForceRefreshReq(req);
     const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
-    const payload = await cachedCompute(cacheKey, LIST_CACHE_TTL_MS, () =>
-      computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg })
+    const payload = await cachedCompute(
+      cacheKey,
+      LIST_CACHE_TTL_MS,
+      () => computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh }),
+      { force: forceRefresh }
     );
 
     return sendSafe(res, 200, payload);
@@ -2975,7 +3039,8 @@ exports.getAssistantQuery = async (req, res) => {
 
     const queryString = String(req.query.query || req.query.q || 'all').trim();
     const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 150), 1), 500);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 150), 1), 5000);
+    const forceRefresh = isForceRefreshReq(req);
     const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
     const parsed = parseQuery(queryString) || {};
 
@@ -3013,37 +3078,41 @@ exports.getAssistantQuery = async (req, res) => {
     }
 
     const wantsTerminated = queryString.toLowerCase().includes('terminated');
+    const wantsInactive = /\b(inactive|zero\s*pv|0\s*pv|pv\s*=\s*0)\b/i.test(queryString);
     const preFiltered = [];
     for (const node of members) {
       if (legFilter && node.leg_letter !== legFilter) continue;
-      if (wantsTerminated && node.status !== 0) continue;
-      if (isSelectedCurrentMonth) {
-        const hasLivePurchase = safeNumber(node.pv) > 0 || safeNumber(node.repurchase_amt) > 0;
-        if (!wantsTerminated && parsed.targetPv !== 0 && !hasLivePurchase) continue;
-        if (parsed.minPv !== null && parsed.minPv !== undefined && node.pv < parsed.minPv) continue;
-        if (parsed.maxPv !== null && parsed.maxPv !== undefined && node.pv > parsed.maxPv) continue;
-        if (parsed.targetPv !== null && parsed.targetPv !== undefined && node.pv !== parsed.targetPv) continue;
+      if (wantsTerminated) {
+        if (Number(node.status) !== 0) continue;
+      } else if (Number(node.status) === 0) {
+        continue;
       }
+      const hasPurchase = safeNumber(node.pv) > 0 || safeNumber(node.repurchase_amt) > 0;
+      if (!wantsTerminated && !wantsInactive && parsed.targetPv !== 0 && !hasPurchase) continue;
+      if (parsed.minPv !== null && parsed.minPv !== undefined && node.pv < parsed.minPv) continue;
+      if (parsed.maxPv !== null && parsed.maxPv !== undefined && node.pv > parsed.maxPv) continue;
+      if (parsed.targetPv !== null && parsed.targetPv !== undefined && node.pv !== parsed.targetPv) continue;
       preFiltered.push(node);
     }
 
     preFiltered.sort((a, b) => b.pv - a.pv || b.repurchase_amt - a.repurchase_amt || a.buyer_id - b.buyer_id);
 
-    const candidateCap = parsed.pureConsumers || !isSelectedCurrentMonth
-      ? Math.min(preFiltered.length, limit * 6)
-      : Math.min(preFiltered.length, Math.max(limit * 2, 300));
+    const candidateCap = parsed.pureConsumers
+      ? Math.min(preFiltered.length, Math.max(limit * 3, 1500))
+      : Math.min(preFiltered.length, Math.max(limit, 500));
     const candidates = preFiltered.slice(0, candidateCap);
     const candidateIds = candidates.map((n) => n.buyer_id);
     const snapshotMap = new Map();
 
+    const queryMonthKeys = [...new Set(monthKeys.flatMap((k) => [k, dashedMonthKey(k)]))];
     const loadSnapshots = async () => {
-      if (!MemberMonthlySnapshot) return;
+      if (!MemberMonthlySnapshot || candidateIds.length === 0) return;
       const parts = chunk(candidateIds, 1000);
       for (let i = 0; i < parts.length; i += 4) {
         const results = await Promise.all(
           parts.slice(i, i + 4).map((part) =>
             MemberMonthlySnapshot.findAll({
-              where: { buyer_id: part, month_key: monthKeys },
+              where: { buyer_id: part, month_key: queryMonthKeys },
               raw: true
             }).catch(() => [])
           )
@@ -3051,10 +3120,11 @@ exports.getAssistantQuery = async (req, res) => {
         for (const snaps of results) {
           snaps.forEach((s) => {
             const id = Number(s.buyer_id);
+            const cleanSnapKey = cleanMonthKey(s.month_key) || String(s.month_key);
             if (!snapshotMap.has(id)) snapshotMap.set(id, {});
-            snapshotMap.get(id)[String(s.month_key)] = {
-              pv: safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv)),
-              purchase_amt: safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt))
+            snapshotMap.get(id)[cleanSnapKey] = {
+              pv: round2(safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv))),
+              purchase_amt: round2(safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt)))
             };
           });
         }
@@ -3078,13 +3148,21 @@ exports.getAssistantQuery = async (req, res) => {
       const monthlyPurchaseAmt = {};
       let totalPv = 0;
 
-      dynamicMonths.forEach((m) => {
+      dynamicMonths.forEach((m, idx) => {
         const snap = snaps[m.key];
-        const pv = m.isLive ? firstPositive(node.pv, snap?.pv) : safeNumber(snap?.pv);
-        const amt = m.isLive ? firstPositive(node.repurchase_amt, snap?.purchase_amt) : safeNumber(snap?.purchase_amt);
+        const pv = round2(
+          m.isLive
+            ? firstPositive(node.pv, snap?.pv)
+            : (idx === 0 ? firstPositive(snap?.pv, node.pv) : safeNumber(snap?.pv))
+        );
+        const amt = round2(
+          m.isLive
+            ? firstPositive(node.repurchase_amt, snap?.purchase_amt)
+            : (idx === 0 ? firstPositive(snap?.purchase_amt, node.repurchase_amt) : safeNumber(snap?.purchase_amt))
+        );
         monthlyPv[m.label] = pv;
         monthlyPurchaseAmt[m.label] = amt;
-        totalPv += pv;
+        totalPv = round2(totalPv + pv);
       });
 
       const selectedMonthPv = monthlyPv[dynamicMonths[0].label] || 0;
@@ -3100,7 +3178,7 @@ exports.getAssistantQuery = async (req, res) => {
         buyer_id: node.buyer_id,
         parent_id: node.parent_id,
         depth: node.depth,
-        name: identity.name || node.name,
+        name: pickValidName(identity.name, node.name) || `Associate #${node.buyer_id}`,
         mobile_no: pickMobile(identity) || null,
         district: identity.district || null,
         state: identity.state || null,
@@ -3272,10 +3350,10 @@ exports.getMemberFullProfile = async (req, res) => {
     const node = effective(nodeBase);
 
     const resolvePersonName = (id, explicitName) => {
-      if (explicitName) return explicitName;
+      if (isValidDisplayName(explicitName)) return String(explicitName).trim();
       if (!id) return null;
       const numId = Number(id);
-      return identityMap.get(numId)?.name || tree.nodeMap.get(String(id))?.name || null;
+      return pickValidName(identityMap.get(numId)?.name, tree.nodeMap.get(String(id))?.name) || null;
     };
 
     const sponsorName = resolvePersonName(sponsorId, firstDefined(identity.sponsor_name, nodeBase?.sponsor_name));
@@ -3299,7 +3377,7 @@ exports.getMemberFullProfile = async (req, res) => {
       bucket.count += 1;
       bucket.joinings.push({
         buyer_id: descIdNum,
-        name: descIdentity.name || descNode?.name || `Associate #${descIdNum}`,
+        name: pickValidName(descIdentity.name, descNode?.name) || `Associate #${descIdNum}`,
         mobile_no: pickMobile(descIdentity) || null,
         join_date: formatDateOnly(joined),
         join_date_source: joinInfo.source,
@@ -3322,7 +3400,7 @@ exports.getMemberFullProfile = async (req, res) => {
         leg_code: bucket.legCode,
         leg_type: bucket.legLabel,
         head_id: bucket.headId,
-        head_name: identityMap.get(bucket.headId)?.name || bucket.headName,
+        head_name: pickValidName(identityMap.get(bucket.headId)?.name, bucket.headName) || `Associate #${bucket.headId}`,
         new_joinings_count: bucket.count,
         joinings: bucket.joinings
       };
@@ -3334,7 +3412,10 @@ exports.getMemberFullProfile = async (req, res) => {
     const legACount = legsSummary.A?.new_joinings_count || 0;
     const legBCount = legsSummary.B?.new_joinings_count || 0;
 
-    const name = identity.name || node?.name || `Associate #${memberId}`;
+    if (!isValidDisplayName(identity.name) && isValidDisplayName(node?.name)) {
+      scheduleIdentityNameHeal(memberId, node.name);
+    }
+    const name = pickValidName(identity.name, node?.name) || `Associate #${memberId}`;
     const terminated = node && node.status === 0;
     const actualDirectCount = Math.max(directKidsOfTarget.length, node ? node.children_count : 0);
 
@@ -3505,7 +3586,7 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
       buyer_id: node.buyer_id,
       parent_id: node.parent_id,
       depth: node.depth,
-      name: idRow.name || node.name || `Associate #${node.buyer_id}`,
+      name: pickValidName(idRow.name, node.name) || `Associate #${node.buyer_id}`,
       highest_pin: pin,
       curr_pin: idRow.curr_pin || pin,
       max_pin: idRow.max_pin || pin,
@@ -3623,7 +3704,7 @@ async function computeTerritorySummary(rootId) {
     territoriesMap[key].count += 1;
     territoriesMap[key].total_pv += memberPv;
     territoriesMap[key].members.push({
-      buyer_id: row.buyer_id, name: row.name, mobile_no: pickMobile(row) || null, pv: memberPv
+      buyer_id: row.buyer_id, name: pickValidName(row.name, tree.nodeMap.get(String(row.buyer_id))?.name) || `Associate #${row.buyer_id}`, mobile_no: pickMobile(row) || null, pv: memberPv
     });
 
     if (identity.district && String(identity.district).toLowerCase() === district.toLowerCase()) {
@@ -3690,7 +3771,7 @@ async function computeFollowupList(rootId) {
       depth: node.depth,
       leg_type: node.leg_type,
       status: node.status,
-      name: identity.name || node.name,
+      name: pickValidName(identity.name, node.name) || `Associate #${node.buyer_id}`,
       self_pv: node.self_pv,
       current_pv: node.self_pv,
       repurchase_amt: node.repurchase_amt,
