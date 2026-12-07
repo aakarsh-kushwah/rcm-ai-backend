@@ -3018,6 +3018,8 @@ exports.getAssistantQuery = async (req, res) => {
       if (legFilter && node.leg_letter !== legFilter) continue;
       if (wantsTerminated && node.status !== 0) continue;
       if (isSelectedCurrentMonth) {
+        const hasLivePurchase = safeNumber(node.pv) > 0 || safeNumber(node.repurchase_amt) > 0;
+        if (!wantsTerminated && parsed.targetPv !== 0 && !hasLivePurchase) continue;
         if (parsed.minPv !== null && parsed.minPv !== undefined && node.pv < parsed.minPv) continue;
         if (parsed.maxPv !== null && parsed.maxPv !== undefined && node.pv > parsed.maxPv) continue;
         if (parsed.targetPv !== null && parsed.targetPv !== undefined && node.pv !== parsed.targetPv) continue;

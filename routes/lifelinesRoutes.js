@@ -128,6 +128,8 @@ router.get('/member-overview/:buyerId', routeTimeout(15000), safe('getMemberOver
 router.get('/member-overview', routeTimeout(15000), safe('getMemberOverview', ['getLifelinesOverview']));
 router.get('/active-builders/:buyerId', routeTimeout(15000), safe('getActiveBuilders'));
 router.get('/active-builders', routeTimeout(15000), safe('getActiveBuilders'));
+router.get('/active-purchasers/:buyerId', routeTimeout(15000), safe('getActivePurchasers', ['activePurchasers']));
+router.get('/active-purchasers', routeTimeout(15000), safe('getActivePurchasers', ['activePurchasers']));
 
 // --- Recent Team Joinings Tracker (Current + Past Months History, Leg Breakdown) ---
 router.get('/new-joinings/:buyerId', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
