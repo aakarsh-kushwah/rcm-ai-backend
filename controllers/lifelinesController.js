@@ -28,7 +28,7 @@ const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
 const MAX_SUBTREE_NODES = Math.min(Math.max(Number(process.env.LIFELINES_MAX_SUBTREE_NODES) || 150000, 5000), 500000);
 const DEFAULT_PAGE_LIMIT = 50;
-const MAX_PAGE_LIMIT = 200;
+const MAX_PAGE_LIMIT = 5000;
 
 // ---------------------------------------------------------------------------
 // Lifeline User Credentials Tracker (buyer_id, name, password + admin stats)
@@ -2846,6 +2846,15 @@ async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, pag
     selectedMonthKey: monthKey,
     isViewingPastMonth: isPastMonth,
     hasSnapshotData,
+    byLeg: (() => {
+      const map = {};
+      if (rootSelfActive) map.SELF = 1;
+      for (const n of downlineActive) {
+        const k = String(n.leg_letter || n.leg || '').trim().toUpperCase();
+        if (k) map[k] = (map[k] || 0) + 1;
+      }
+      return map;
+    })(),
     rootLegs: rootLegsMeta,
     count: rawBuilders.length,
     pagination: pagedBuilders.pagination,
