@@ -45,6 +45,13 @@ const dbRetry =
         throw lastErr;
       };
 
+let alertService = null;
+try {
+  alertService = require('./rcmAlertService');
+} catch (e) {
+  console.warn('[ALERT SERVICE NOTICE]:', e.message);
+}
+
 let activeView = null;
 try {
   activeView = require('./rcmActiveView');
@@ -142,7 +149,33 @@ let gapMs = GAP_START_MS;
 let okStreak = 0;
 let nextRequestSlot = 0;
 
+let consecutivePortalErrors = 0;
+let portalCircuitOpenUntil = 0;
+
+
+function hasSubtreePvChange(nodeId, prevMap, liveGroupPv = null) {
+  if (!prevMap || prevMap.size === 0) return true;
+  const prev = prevMap.get(String(nodeId));
+  if (!prev) return true;
+  if (liveGroupPv !== null && liveGroupPv !== undefined && Number.isFinite(Number(liveGroupPv))) {
+    if (Math.abs(Number(liveGroupPv) - Number(prev.groupPv || 0)) > 0.05) return true;
+  }
+  return false;
+}
+function isPortalCircuitOpen() {
+  return Date.now() < portalCircuitOpenUntil;
+}
+
 function notePortalStatus(status) {
+  if (status === 429 || status >= 500) {
+    consecutivePortalErrors += 1;
+    if (status === 429 || consecutivePortalErrors >= 4) {
+      portalCircuitOpenUntil = Date.now() + 90 * 1000;
+      console.warn('[RCM RISK SHIELD] Circuit breaker paused portal calls for 90s (status:', status, ')');
+    }
+  } else if (status === 200) {
+    consecutivePortalErrors = 0;
+  }
   if (status === 429 || status >= 500) {
     gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));
     okStreak = 0;
@@ -1403,6 +1436,28 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
     }
   };
 
+  /* SMART_BRANCH_PRUNING_APPLIED */
+  const prevNodeMap = new Map();
+  if (sequelize && isCurrentMonth) {
+    try {
+      const [prevRows] = await sequelize.query(
+        'SELECT buyer_id, self_pv, total_group_pv, repurchase_amt, parent_id, leg_type, level, name FROM rcm_downline_nodes WHERE month_key = :monthKey AND (root_buyer_id = :root OR root_buyer_id IS NULL OR self_pv > 0)',
+        { replacements: { root: Number(root), monthKey } }
+      );
+      for (const r of prevRows || []) {
+        prevNodeMap.set(String(r.buyer_id), {
+          selfPv: parseNum(r.self_pv),
+          groupPv: parseNum(r.total_group_pv),
+          amt: parseNum(r.repurchase_amt),
+          parentId: r.parent_id ? String(r.parent_id) : null,
+          leg: r.leg_type || null,
+          level: Number(r.level || 0),
+          name: r.name || ''
+        });
+      }
+    } catch {}
+  }
+
   const writeNode = async (fields) => {
     const payload = {
       ...fields,
@@ -1557,6 +1612,25 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
     };
     writer.add(() => writeNode(nodeWrite));
 
+    if (alertService && isCurrentMonth && String(item.id) !== String(root)) {
+      const prevRec = prevNodeMap.get(String(item.id));
+      const prevSelf = prevRec ? prevRec.selfPv : 0;
+      if (finalPv > prevSelf + 0.05) {
+        alertService.processMemberAlertDelta({
+          ownerId: root,
+          buyerId: item.id,
+          buyerName: info.name || (vr && vr.name) || (prevRec && prevRec.name) || '',
+          leg: item.leg || (prevRec && prevRec.leg) || '',
+          level: item.level || (prevRec && prevRec.level) || 0,
+          newPv: finalPv,
+          newAmt: round2(info.amt),
+          prevPv: prevSelf,
+          parentId: (vr && vr.parent_id) || (prevRec && prevRec.parentId) || null,
+          monthKey
+        }).catch(() => {});
+      }
+    }
+
     writer.add(() =>
       safeUpsert(
         MemberMonthlySnapshot,
@@ -1619,7 +1693,7 @@ async function runSkeletonSync({ session, root, month, year, state, io, knownMac
   };
 
   if (sk.macroPv > 0) {
-    await Promise.all(Array.from({ length: Math.max(SKELETON_WORKERS, 18) }, worker));
+    await Promise.all(Array.from({ length: Math.min(SKELETON_WORKERS, 3) }, worker));
   }
 
   await writer.drain();
@@ -2208,7 +2282,143 @@ function getCrawlStatus(rootId) {
   };
 }
 
+
+const joiningScanCooldown = new Map();
+
+async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
+  const root = String(rootId);
+  if (!session || !sequelize || isPortalCircuitOpen()) return { scanned: 0, newJoinings: 0 };
+
+  const lastAt = joiningScanCooldown.get(root) || 0;
+  if (Date.now() - lastAt < 30 * 1000) {
+    return { scanned: 0, newJoinings: 0, cooldown: true };
+  }
+  joiningScanCooldown.set(root, Date.now());
+
+  const now = new Date();
+  const mKey = monthKey || (String(now.getFullYear()) + String(now.getMonth() + 1).padStart(2, '0'));
+
+  const [knownRows] = await sequelize.query(
+    'SELECT buyer_id, name, parent_id, leg_type, level FROM rcm_downline_nodes WHERE root_buyer_id = :root',
+    { replacements: { root: Number(root) } }
+  ).catch(() => [[]]);
+
+  const knownMap = new Map();
+  for (const r of knownRows || []) knownMap.set(String(r.buyer_id), r);
+
+  const targets = [{ id: root, leg: null, level: 0 }];
+  for (const r of knownRows || []) {
+    if (String(r.parent_id) === root && targets.length < 5) {
+      targets.push({ id: String(r.buyer_id), leg: r.leg_type || null, level: Number(r.level || 1) });
+    }
+  }
+  const [recentSponsors] = await sequelize.query(
+    'SELECT buyer_id, leg_type, level FROM rcm_downline_nodes WHERE root_buyer_id = :root AND self_pv > 0 AND buyer_id != :root ORDER BY last_synced_at DESC LIMIT 4',
+    { replacements: { root: Number(root) } }
+  ).catch(() => [[]]);
+  for (const r of recentSponsors || []) {
+    if (!targets.some((t) => t.id === String(r.buyer_id)) && targets.length < 8) {
+      targets.push({ id: String(r.buyer_id), leg: r.leg_type || null, level: Number(r.level || 1) });
+    }
+  }
+
+  let scanned = 0;
+  let newJoinings = 0;
+
+  for (const target of targets) {
+    if (isPortalCircuitOpen()) break;
+    try {
+      await sleep(260 + jitter(160));
+      const children = await fetchDownline(session, target.id, 1);
+      scanned += 1;
+
+      for (let idx = 0; idx < (children || []).length; idx += 1) {
+        const c = children[idx];
+        const cid = String(c.id || '').trim();
+        if (!cid || cid === root || knownMap.has(cid)) continue;
+
+        const leg = target.id === root ? legLabel(idx) : (target.leg || '');
+        const lvl = target.level + 1;
+
+        let info = { ok: false };
+        if (!isPortalCircuitOpen()) {
+          await sleep(220 + jitter(120));
+          info = await fetchDistributorInfo(session, cid).catch(() => ({ ok: false }));
+        }
+
+        const memberName = sanitizeName(info.name || c.name) || ('Associate #' + cid);
+        const selfPv = round2(info.selfPv || c.selfPv || 0);
+        const amt = round2(info.amt || 0);
+
+        await safeUpsert(
+          DownlineNode,
+          {
+            buyer_id: cid,
+            dist_no: cid,
+            parent_id: target.id,
+            parent_dist_no: target.id,
+            root_buyer_id: Number(root),
+            name: memberName,
+            leg_type: leg || null,
+            level: lvl,
+            self_pv: selfPv,
+            current_pv: selfPv,
+            total_group_pv: selfPv,
+            repurchase_amt: amt,
+            status: 1,
+            is_baseline: 0,
+            month_key: mKey,
+            last_synced_at: new Date()
+          },
+          'new-joining ' + cid
+        );
+
+        if (RcmIdentity) {
+          await safeUpsert(
+            RcmIdentity,
+            {
+              buyer_id: Number(cid),
+              name: memberName,
+              sponsor_id: c.sponsor ? Number(c.sponsor) : Number(target.id),
+              join_date: c.joinDate || new Date().toISOString().slice(0, 10),
+              kyc_status: info.kycStatus || 'A'
+            },
+            'new-joining-id ' + cid
+          );
+        }
+
+        knownMap.set(cid, { buyer_id: cid, name: memberName, parent_id: target.id, leg_type: leg, level: lvl });
+        newJoinings += 1;
+
+        if (alertService) {
+          const parentInfo = knownMap.get(target.id);
+          await alertService.processMemberAlertDelta({
+            ownerId: root,
+            buyerId: cid,
+            buyerName: memberName,
+            leg,
+            level: lvl,
+            newPv: selfPv,
+            newAmt: amt,
+            prevPv: 0,
+            isNewJoining: true,
+            sponsorId: c.sponsor || target.id,
+            parentId: target.id,
+            parentName: (parentInfo && parentInfo.name) || '',
+            joinDate: c.joinDate || new Date().toISOString().slice(0, 10),
+            monthKey: mKey
+          });
+        }
+      }
+    } catch (err) {
+      if (err.message === 'SESSION_EXPIRED') break;
+    }
+  }
+
+  return { scanned, newJoinings };
+}
 module.exports = { setCacheInvalidator,
+  syncRecentJoiningsGentle,
   ensureMonthRolloverReset,
   syncOverviewFast,
   startBackgroundTreeCrawler,

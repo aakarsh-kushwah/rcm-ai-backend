@@ -7,7 +7,13 @@
 
 const express = require('express');
 const router = express.Router();
-const lifelinesController = require('../controllers/lifelinesController');
+const lifelinesController = {
+  ...require('../controllers/lifelineSyncController'),
+  ...require('../controllers/lifelineOverviewController'),
+  ...require('../controllers/lifelineReportsController'),
+  ...require('../controllers/lifelineMemberController'),
+  ...require('../controllers/lifelineCrmController')
+};
 const lifelinesAuthModule = require('../services/lifelinesAuth');
 
 // ---------------------------------------------------------------------------
@@ -134,6 +140,11 @@ router.get('/active-purchasers', routeTimeout(15000), safe('getActivePurchasers'
 // --- Recent Team Joinings Tracker (Current + Past Months History, Leg Breakdown) ---
 router.get('/new-joinings/:buyerId', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 router.get('/new-joinings', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
+
+router.get('/alerts/:buyerId', routeTimeout(10000), safe('getGroupAlerts'));
+router.get('/alerts', routeTimeout(10000), safe('getGroupAlerts'));
+router.post('/alerts/read', routeTimeout(8000), safe('markGroupAlertsRead'));
+router.delete('/alerts/:buyerId', routeTimeout(8000), safe('clearGroupAlerts'));
 
 // --- Downline Tree Navigation & On-Demand Branch Expansion ---
 router.get('/tree-children', routeTimeout(12000), safe('getLifelinesChildren', ['getTreeChildren']));

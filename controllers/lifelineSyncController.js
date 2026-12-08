@@ -1,0 +1,650 @@
+'use strict';
+
+const core = require('../services/lifelineCore');
+const alertService = require('../services/rcmAlertService');
+const { DownlineNode } = require('../models');
+const {
+  sanitizeMonthKeyParam,
+  crypto,
+  axios,
+  rcmGroupScraper,
+  activeView,
+  ECOM_BASE,
+  SENDER_EMAIL,
+  INVALID_NAME_RE,
+  isValidDisplayName,
+  pickValidName,
+  healedIdentityIds,
+  scheduleIdentityNameHeal,
+  getCryptoKey,
+  encryptSecret,
+  sendLifelineReadyEmail,
+  persistSessionSafely,
+  retrieveSessionSafely,
+  removeSessionSafely,
+  fetchMacroSafe,
+  activeBackgroundCrawls,
+  MAX_CONCURRENT_CRAWLS,
+  triggerBackgroundDeltaCrawl,
+  scrapeGroupSafe,
+  getCrawlStatusSafe,
+  fetchChildrenOnDemandSafe,
+  sendSafe,
+  setNoStore,
+  isForceRefreshReq,
+  safeNumber,
+  round2,
+  firstPositive,
+  firstDefined,
+  normalizeValue,
+  chunk,
+  withTimeout,
+  legLabel,
+  parseLegLetter,
+  monthKeyOf,
+  monthLabelOf,
+  cleanMonthKey,
+  dashedMonthKey,
+  parseDateLoose,
+  formatDateOnly,
+  resolveEffectiveJoinDate,
+  getCurrentAndClosedMonthKeys,
+  resolveRoot,
+  select,
+  GRAPH_TTL_MS,
+  GRAPH_MIN_RELOAD_MS,
+  GRAPH_FAIL_BACKOFF_MS,
+  TREE_TTL_MS,
+  PAST_TREE_TTL_MS,
+  EMPTY_TREE_RECHECK_MS,
+  FRESH_MISS_COOLDOWN_MS,
+  MAX_CACHED_TREES,
+  MAX_CACHED_PAST_TREES,
+  RESPONSE_CACHE_MAX,
+  SEARCH_CACHE_TTL_MS,
+  LIST_CACHE_TTL_MS,
+  HEAVY_CACHE_TTL_MS,
+  RECENT_JOIN_TTL_MS,
+  IDENTITY_CACHE_TTL_MS,
+  IDENTITY_CACHE_MAX,
+  IDENTITY_BULK_THRESHOLD,
+  responseCache,
+  responseInflight,
+  graphInvalidationSeq,
+  cachedCompute,
+  invalidateResponseCache,
+  IDENTITY_WANTED,
+  identityCache,
+  cacheIdentityRow,
+  dropIdentityCache,
+  loadIdentities,
+  loadRecentJoiningIdentities,
+  pickPhoto,
+  pickMobile,
+  pickPin,
+  pickFieldFromSources,
+  memberEnrichCooldown,
+  ENRICH_COOLDOWN_MS,
+  fetchPortalJson,
+  enrichMemberIdentityFromPortal,
+  scheduleMemberEnrichment,
+  NODE_COLUMN_CANDIDATES,
+  SNAPSHOT_COLUMN_CANDIDATES,
+  nodeDescPromise,
+  getNodeDesc,
+  snapDescPromise,
+  getSnapshotDesc,
+  getNodeColumns,
+  columnSql,
+  normalizeNode,
+  globalGraph,
+  globalGraphInflight,
+  graphRefreshTimer,
+  lastGraphRefreshFailure,
+  buildGlobalGraph,
+  refreshGlobalGraph,
+  isGraphStale,
+  triggerBackgroundRefresh,
+  loadGlobalGraph,
+  sliceSubtreeFromGraph,
+  treeCache,
+  pastTreeCache,
+  freshMissAt,
+  pruneTreeCache,
+  startTreeBuild,
+  rootExistsInDb,
+  loadTree,
+  invalidateTree,
+  normalizeSnapshotRow,
+  overlaySnapshot,
+  loadSnapshotMapForIds,
+  buildPastTree,
+  startPastTreeBuild,
+  loadMonthAdjustedTree,
+  buildAncestorPath,
+  isInSubtree,
+  isNodeTerminatedStrict,
+  classifyNode,
+  assignLegLetters,
+  findRootLegLetter,
+  analyzeTree,
+  analysisCache,
+  analyzeTreeCached,
+  computeSubtreeStats,
+  statsCache,
+  computeSubtreeStatsCached,
+  searchIndexCache,
+  getSearchIndex,
+  prewarmTree,
+  getAvailableMonthKeys,
+  loadHistoricalMonthData,
+  buildSubtreeOverview,
+  fetchChildrenRows,
+  formatNode,
+  rowMonthKey,
+  fetchTurnoverRows,
+  hardRefreshAllCaches,
+  Op,
+  RcmIdentity,
+  RcmMonthlyTurnoverHistory,
+  MemberMonthlySnapshot,
+  LifelineBuildRequest,
+  sequelize,
+  parseQuery,
+  createRcmSession,
+  saveSession,
+  getSession,
+  clearSession,
+  searchLifelineMembers,
+  emitProgress,
+  issueToken,
+  revokeToken,
+  allowAttempt,
+  clearAttempts,
+  runMonthEndClosingJob,
+  syncSingleRootSnapshot
+} = core;
+
+exports.syncLifelines = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rawId = req.body?.buyerId || req.body?.buyer_id || req.body?.dist_no || req.body?.distNo || req.body?.rcmId || req.body?.id;
+    const password = req.body?.password || req.body?.rcmPassword || req.body?.pass;
+    const userEmail = String(req.body?.email || req.body?.userEmail || req.user?.email || '').trim();
+    const buyerId = safeNumber(rawId, 0);
+
+    if (!/^\d{6,10}$/.test(String(buyerId)) || !password) {
+      return sendSafe(res, 400, { success: false, message: 'Valid buyerId and password are required.' });
+    }
+
+    const idKey = `sync:id:${buyerId}`;
+    if (!allowAttempt(idKey, 8, 60 * 1000)) {
+      return sendSafe(res, 429, { success: false, message: 'Too many login attempts for this ID. Please wait a minute and retry.' });
+    }
+
+    const session = createRcmSession({
+      buyerId,
+      password,
+      options: { timeout: 20000, requestDelayMin: 250, requestDelayMax: 400, maxRetries: 2, retryBackoffMs: 500 }
+    });
+
+    emitProgress('LIFELINES_SYNC_PROGRESS', {
+      buyerId, status: 'starting', percent: 15, isComplete: false,
+      message: 'Connecting and fetching live metrics...'
+    });
+
+    try {
+      await session.login();
+    } catch (loginErr) {
+      const msg = String(loginErr?.message || '');
+      const isCredentialError = /password|credential|invalid|incorrect|login failed|unauthori/i.test(msg);
+      emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'error', isComplete: true, message: 'Login failed.' });
+      return sendSafe(res, isCredentialError ? 401 : 502, {
+        success: false,
+        message: isCredentialError ? 'Invalid Buyer ID or password.' : 'Portal is not reachable right now. Please retry.'
+      });
+    }
+
+    clearAttempts(idKey);
+    await persistSessionSafely(buyerId, session);
+    const token = issueToken(buyerId);
+
+    let macroInfo = {};
+    try {
+      macroInfo = (await fetchMacroSafe(session, buyerId)) || {};
+    } catch (macroErr) {
+      console.warn('[MACRO FETCH FALLBACK]:', macroErr.message);
+    }
+
+    const existingNodeRows = await select(
+      'SELECT buyer_id FROM rcm_downline_nodes WHERE buyer_id = :buyerId OR parent_id = :buyerId LIMIT 1',
+      { buyerId }
+    ).catch(() => []);
+    const hasExistingTree = existingNodeRows.length > 0;
+    const autoBuildOnLive = process.env.AUTO_BUILD_ON_LIVE === 'true';
+
+    if (!hasExistingTree && !autoBuildOnLive && LifelineBuildRequest) {
+      const existingReq = await LifelineBuildRequest.findOne({ where: { buyer_id: buyerId } }).catch(() => null);
+      if (!existingReq || existingReq.status !== 'READY') {
+        const encryptedPassword = encryptSecret(password);
+        const assocName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
+        const targetEmail = userEmail || existingReq?.user_email || SENDER_EMAIL;
+
+        await LifelineBuildRequest.upsert({
+          buyer_id: buyerId,
+          associate_name: assocName,
+          user_id: req.user?.id || null,
+          user_email: targetEmail,
+          encrypted_password: encryptedPassword,
+          status: existingReq?.status === 'BUILDING' ? 'BUILDING' : 'PENDING_BUILD',
+          requested_at: existingReq?.requested_at || new Date()
+        }).catch((err) => console.warn('[BUILD QUEUE UPSERT WARN]:', err.message));
+
+        return sendSafe(res, 200, {
+          success: true,
+          pendingBuild: true,
+          status: 'PENDING_BUILD',
+          setupEtaHours: 24,
+          message: 'Your Lifeline setup is in progress and will be ready within 24 hours. We will notify you via email once completed.',
+          token,
+          lifelinesToken: token,
+          buyerId,
+          identity: macroInfo?.identity || { buyer_id: buyerId }
+        });
+      }
+    }
+
+    sendSafe(res, 200, {
+      success: true,
+      pendingBuild: false,
+      status: 'READY',
+      message: 'Instant macro overview unlocked.',
+      token,
+      lifelinesToken: token,
+      buyerId,
+      identity: macroInfo?.identity || { buyer_id: buyerId },
+      macroData: {
+        buyer_id: buyerId,
+        name: macroInfo.associateName || macroInfo.identity?.name || '',
+        curr_pin: macroInfo.currPin || macroInfo.identity?.curr_pin || '',
+        max_pin: macroInfo.maxPin || macroInfo.identity?.highest_pin || '',
+        photo_url: macroInfo.photoUrl || macroInfo.identity?.photo_url || '',
+        kyc_status: macroInfo.kycStatus || macroInfo.identity?.kyc_status || '',
+        join_date: macroInfo.joinDate || macroInfo.identity?.join_date || '',
+        total_pv: firstDefined(macroInfo.totalPv, macroInfo.total_pv, 0),
+        self_pv: firstDefined(macroInfo.selfPv, macroInfo.self_pv, 0),
+        closed_month_pv: macroInfo.closedMonthPv ?? null,
+        closed_self_pv: macroInfo.closedSelfPv ?? null,
+        directLegs: macroInfo.directLegs || macroInfo.legs || []
+      }
+    });
+
+    triggerBackgroundDeltaCrawl(session, buyerId, macroInfo);
+    return undefined;
+  } catch (error) {
+    console.error('Error in syncLifelines:', error.message);
+    return sendSafe(res, 500, { success: false, message: 'Lifelines sync failed.' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Build Queue & Admin Endpoints
+// ---------------------------------------------------------------------------
+exports.requestLifelineBuild = async (req, res) => {
+  try {
+    setNoStore(res);
+    const buyerId = safeNumber(req.body?.buyerId || req.body?.buyer_id, 0);
+    const email = String(req.body?.email || req.user?.email || '').trim();
+    const associateName = String(req.body?.associateName || req.body?.name || '').trim() || `Associate #${buyerId}`;
+    const password = req.body?.password || '';
+
+    if (!/^\d{6,10}$/.test(String(buyerId))) {
+      return sendSafe(res, 400, { success: false, message: 'Valid buyerId is required.' });
+    }
+    if (!email) {
+      return sendSafe(res, 400, { success: false, message: 'Email address is required for notification.' });
+    }
+    if (!LifelineBuildRequest) {
+      return sendSafe(res, 500, { success: false, message: 'Build queue model unavailable.' });
+    }
+
+    const payload = {
+      buyer_id: buyerId,
+      associate_name: associateName,
+      user_id: req.user?.id || null,
+      user_email: email,
+      status: 'PENDING_BUILD',
+      requested_at: new Date()
+    };
+    if (password) {
+      payload.encrypted_password = encryptSecret(password);
+    }
+
+    await LifelineBuildRequest.upsert(payload);
+    return sendSafe(res, 200, {
+      success: true,
+      status: 'PENDING_BUILD',
+      setupEtaHours: 24,
+      message: 'Your Lifeline setup is in progress and will be ready within 24 hours. We will notify you via email once completed.'
+    });
+  } catch (err) {
+    console.error('Error in requestLifelineBuild:', err.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to submit Lifeline setup request.' });
+  }
+};
+
+exports.getBuildRequestStatus = async (req, res) => {
+  try {
+    setNoStore(res);
+    const buyerId = safeNumber(req.params.buyerId || req.query.buyerId, 0);
+    if (!buyerId || !LifelineBuildRequest) {
+      return sendSafe(res, 200, { success: true, status: 'UNKNOWN' });
+    }
+    const row = await LifelineBuildRequest.findOne({
+      where: { buyer_id: buyerId },
+      attributes: ['id', 'buyer_id', 'associate_name', 'user_email', 'status', 'requested_at', 'completed_at', 'notified_at'],
+      raw: true
+    });
+    return sendSafe(res, 200, { success: true, data: row || null, status: row?.status || 'NOT_REQUESTED' });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Failed to check build request status.' });
+  }
+};
+
+exports.getAdminBuildRequests = async (req, res) => {
+  try {
+    setNoStore(res);
+    if (!LifelineBuildRequest) return sendSafe(res, 200, { success: true, data: [] });
+    const statusFilter = String(req.query.status || '').trim();
+    const where = statusFilter ? { status: statusFilter } : {};
+    const rows = await LifelineBuildRequest.findAll({
+      where,
+      order: [['requested_at', 'DESC']],
+      limit: 200,
+      raw: true
+    });
+    return sendSafe(res, 200, { success: true, data: rows });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Failed to load build requests.' });
+  }
+};
+
+exports.markBuildReadyAndNotify = async (req, res) => {
+  try {
+    setNoStore(res);
+    const id = req.params.id;
+    const buyerIdParam = safeNumber(req.body?.buyerId || req.body?.buyer_id, 0);
+    if (!LifelineBuildRequest) {
+      return sendSafe(res, 500, { success: false, message: 'Build queue model unavailable.' });
+    }
+
+    const record = id
+      ? await LifelineBuildRequest.findByPk(id)
+      : await LifelineBuildRequest.findOne({ where: { buyer_id: buyerIdParam } });
+
+    if (!record) {
+      return sendSafe(res, 404, { success: false, message: 'Build request not found.' });
+    }
+
+    const now = new Date();
+    const mailRes = await sendLifelineReadyEmail(record.user_email, {
+      buyerId: record.buyer_id,
+      associateName: record.associate_name
+    });
+
+    await record.update({
+      status: 'READY',
+      encrypted_password: null,
+      completed_at: now,
+      notified_at: mailRes.sent ? now : record.notified_at
+    });
+
+    invalidateTree(record.buyer_id);
+
+    return sendSafe(res, 200, {
+      success: true,
+      message: mailRes.sent
+        ? 'Lifeline marked READY, password wiped, and email sent.'
+        : 'Lifeline marked READY and password wiped (email queued/check SMTP config).',
+      mail: mailRes,
+      data: {
+        id: record.id,
+        buyer_id: record.buyer_id,
+        status: record.status,
+        completed_at: record.completed_at,
+        notified_at: record.notified_at
+      }
+    });
+  } catch (err) {
+    console.error('Error in markBuildReadyAndNotify:', err.message);
+    return sendSafe(res, 500, { success: false, message: 'Failed to mark build ready.' });
+  }
+};
+
+exports.triggerClosingSnapshotAdmin = async (req, res) => {
+  try {
+    setNoStore(res);
+    const monthKey = req.body?.monthKey || req.query?.monthKey || null;
+    const result = await runMonthEndClosingJob({
+      monthKeyOverride: monthKey,
+      skipLiveRefresh: true,
+      reason: 'admin-manual-trigger'
+    });
+    invalidateTree();
+    return sendSafe(res, 200, { success: true, data: result });
+  } catch (err) {
+    return sendSafe(res, 500, { success: false, message: 'Closing snapshot failed.' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /live-check/:buyerId
+// ---------------------------------------------------------------------------
+exports.liveCheckLifelines = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
+    if (!rootId) return undefined;
+
+    const now = new Date();
+    const month = now.getMonth() + 1;
+    const year = now.getFullYear();
+    const monthKey = `${year}${String(month).padStart(2, '0')}`;
+    const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
+
+    const session = await retrieveSessionSafely(rootId);
+    if (!session) {
+      return sendSafe(res, 200, {
+        success: true, hasSession: false, sessionExpired: true, pvChanged: false, deltaTriggered: false
+      });
+    }
+
+    if (typeof session.isAuthenticated === 'function') {
+      const authed = await Promise.race([
+        Promise.resolve(session.isAuthenticated()).catch(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(true), 2500))
+      ]);
+      if (!authed) {
+        removeSessionSafely(rootId);
+        return sendSafe(res, 200, {
+          success: true, hasSession: false, sessionExpired: true, pvChanged: false, deltaTriggered: false
+        });
+      }
+    }
+
+    const [pvSnap, selfInfoSnap, directKidsSnap] = await Promise.all([
+      typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
+        ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year), 4200, { ok: false })
+        : Promise.resolve({ ok: false }),
+      typeof rcmGroupScraper.fetchDistributorInfo === 'function'
+        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(session, rootId), 4200, { ok: false })
+        : Promise.resolve({ ok: false }),
+      typeof rcmGroupScraper.fetchPvChildren === 'function'
+        ? withTimeout(rcmGroupScraper.fetchPvChildren(session, rootId, month, year), 4200, [])
+        : Promise.resolve([])
+    ]);
+
+    if (!pvSnap.ok) {
+      return sendSafe(res, 200, {
+        success: true, hasSession: true, sessionExpired: false, liveCheckSkipped: true, pvChanged: false, deltaTriggered: false
+      });
+    }
+
+    const livePv = round2(pvSnap.groupPv || 0);
+    const liveSelfPv = round2(pvSnap.selfPv || 0);
+
+    let prevMacroPv = 0;
+    let prevProcessedPv = 0;
+    let prevState = '';
+    if (sequelize) {
+      const stRows = await select(
+        'SELECT state, macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
+        { owner: Number(rootId), monthKey }
+      ).catch(() => []);
+      if (stRows[0]) {
+        prevState = String(stRows[0].state || '');
+        prevMacroPv = round2(stRows[0].macro_pv || 0);
+        prevProcessedPv = round2(stRows[0].processed_pv || 0);
+      }
+    }
+
+    const pvChanged = livePv > 0 && Math.abs(livePv - prevMacroPv) > 0.05;
+    const hasGap = livePv > 0 && (prevState !== 'VERIFIED' || Math.abs(livePv - prevProcessedPv) > 0.05);
+
+    if (livePv > 0 && sequelize) {
+      await sequelize.query(
+        `UPDATE rcm_sync_state
+            SET macro_pv = :macroPv,
+                residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+                state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+                updated_at = :now
+          WHERE owner_id = :owner AND month_key = :monthKey`,
+        { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
+      ).catch(() => {});
+
+      if (RcmMonthlyTurnoverHistory) {
+        const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
+        const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
+        if (monthCol) {
+          const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
+          const hist = await RcmMonthlyTurnoverHistory.findOne({
+            where: { buyer_id: Number(rootId), [monthCol]: monthVal }
+          }).catch(() => null);
+          if (hist) {
+            await hist.update({
+              total_pv: livePv,
+              ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
+              updated_at: new Date()
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+
+    const exactSelfPv = round2(selfInfoSnap && selfInfoSnap.ok && selfInfoSnap.selfPv > 0 ? selfInfoSnap.selfPv : liveSelfPv);
+    const exactSelfAmt = round2(selfInfoSnap && selfInfoSnap.ok ? (selfInfoSnap.amt || 0) : 0);
+
+    if (DownlineNode && (livePv > 0 || exactSelfPv > 0 || exactSelfAmt > 0)) {
+      await DownlineNode.update(
+        {
+          total_group_pv: livePv,
+          ...(exactSelfPv > 0 ? { self_pv: exactSelfPv, current_pv: exactSelfPv } : {}),
+          ...(exactSelfAmt > 0 ? { repurchase_amt: exactSelfAmt, self_repurchase_amt: exactSelfAmt } : {}),
+          month_key: monthKey,
+          last_synced_at: new Date()
+        },
+        { where: { buyer_id: Number(rootId) } }
+      ).catch(() => {});
+
+      if (Array.isArray(directKidsSnap) && directKidsSnap.length > 0) {
+        for (const kid of directKidsSnap) {
+          if (!kid || !kid.id) continue;
+          await DownlineNode.update(
+            {
+              total_group_pv: round2(kid.groupPv || 0),
+              month_key: monthKey,
+              last_synced_at: new Date()
+            },
+            { where: { buyer_id: Number(kid.id), root_buyer_id: Number(rootId) } }
+          ).catch(() => {});
+        }
+      }
+      invalidateTree(rootId);
+    }
+
+    let joiningsResult = null;
+    let backfilledJoinings = 0;
+    if (String(req.query.checkJoinings || "") === "1" && alertService && typeof alertService.syncCurrentMonthJoiningAlerts === "function") {
+      backfilledJoinings = await withTimeout(alertService.syncCurrentMonthJoiningAlerts(rootId, monthKey), 3500, 0);
+    }
+    const shouldCheckJoinings = String(req.query.checkJoinings || '') === '1' || pvChanged;
+    if (shouldCheckJoinings && typeof rcmGroupScraper.syncRecentJoiningsGentle === 'function') {
+      joiningsResult = await withTimeout(
+        rcmGroupScraper.syncRecentJoiningsGentle({ session, rootId, monthKey }),
+        4500,
+        null
+      );
+    }
+
+    let deltaTriggered = false;
+    /* SMART_FAST_DELTA_TRIGGER */
+    if (pvChanged || hasGap) {
+      deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: exactSelfPv });
+    }
+
+    return sendSafe(res, 200, {
+      success: true,
+      hasSession: true,
+      sessionExpired: false,
+      totalPv: livePv,
+      selfPv: exactSelfPv,
+      selfAmt: exactSelfAmt,
+      newJoiningsDetected: ((joiningsResult && joiningsResult.newJoinings) || 0) + (backfilledJoinings || 0),
+      pvChanged,
+      hasGap,
+      deltaTriggered,
+      checkedAt: new Date().toISOString()
+    });
+  } catch (error) {
+    console.warn('Error in liveCheckLifelines:', error.message);
+    return sendSafe(res, 200, {
+      success: true, hasSession: true, sessionExpired: false, pvChanged: false, deltaTriggered: false
+    });
+  }
+};
+
+exports.logoutLifelines = async (req, res) => {
+  try {
+    setNoStore(res);
+    if (req.lifelinesRoot) {
+      removeSessionSafely(req.lifelinesRoot);
+      treeCache.delete(String(req.lifelinesRoot));
+      invalidateResponseCache(req.lifelinesRoot);
+    }
+    revokeToken(req.lifelinesToken);
+  } catch (err) {
+    console.warn('Error in logoutLifelines:', err.message);
+  }
+  return sendSafe(res, 200, { success: true });
+};
+
+exports.getSyncStatus = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
+    if (!rootId) return undefined;
+    return sendSafe(res, 200, {
+      success: true,
+      data: {
+        crawl: getCrawlStatusSafe(rootId),
+        hasSession: Boolean(await retrieveSessionSafely(rootId))
+      }
+    });
+  } catch (err) {
+    return sendSafe(res, 200, { success: true, data: { crawl: { running: false, count: 0 }, hasSession: false } });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /overview/:buyerId
+// ---------------------------------------------------------------------------
