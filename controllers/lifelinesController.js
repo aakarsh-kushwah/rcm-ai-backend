@@ -1,3 +1,11 @@
+'use strict';
+const sanitizeMonthKeyParam = (v) => {
+  if (!v || typeof v === 'object') return '';
+  const s = String(v).trim();
+  if (!s || s === '[object Object]' || s === 'undefined' || s === 'null') return '';
+  const m = s.replace(/\D/g, '').slice(0, 6);
+  return /^\d{6}$/.test(m) ? m : '';
+};
 ﻿'use strict';
 
 const crypto = require('crypto');
@@ -739,7 +747,7 @@ const NODE_COLUMN_CANDIDATES = [
   'buyer_id', 'parent_id', 'name', 'status', 'kyc_status', 'leg_type', 'level',
   'current_pv', 'self_pv', 'repurchase_amt', 'purchase_amt', 'total_group_pv', 'children_count',
   'join_date', 'sponsor_id', 'sponsor_name', 'proposer_id', 'proposer_name',
-  'is_baseline', 'discovered_at', 'lft', 'rgt', 'root_buyer_id'
+  'is_baseline', 'discovered_at', 'lft', 'rgt', 'root_buyer_id', 'month_key'
 ];
 const SNAPSHOT_COLUMN_CANDIDATES = [
   'buyer_id', 'self_pv', 'pv', 'current_pv',
@@ -787,20 +795,24 @@ async function getNodeColumns() {
 const columnSql = (cols) => cols.map((c) => `\`${c}\``).join(', ');
 
 function normalizeNode(row, depth) {
-  const selfPv = safeNumber(firstDefined(row.self_pv, row.current_pv));
+  const { currentKey } = getCurrentAndClosedMonthKeys();
+  const rowMonthKey = row.month_key ? String(row.month_key).trim() : '';
+  const isStaleMonthRow = Boolean(rowMonthKey && rowMonthKey !== currentKey);
+  const selfPv = isStaleMonthRow ? 0 : safeNumber(firstDefined(row.self_pv, row.current_pv));
   return {
     buyer_id: Number(row.buyer_id),
     parent_id: row.parent_id === null || row.parent_id === undefined || row.parent_id === '' ? null : Number(row.parent_id),
     root_buyer_id: row.root_buyer_id ? Number(row.root_buyer_id) : null,
+    month_key: rowMonthKey || currentKey,
     name: pickValidName(row.name) || null,
     status: Number(row.status ?? 1),
     kyc_status: row.kyc_status || null,
     leg_type: row.leg_type || null,
     level: row.level,
     self_pv: selfPv,
-    pv: Math.max(safeNumber(row.current_pv), safeNumber(row.self_pv)),
-    repurchase_amt: Math.max(safeNumber(row.repurchase_amt), safeNumber(row.purchase_amt)),
-    total_group_pv: safeNumber(row.total_group_pv),
+    pv: isStaleMonthRow ? 0 : Math.max(safeNumber(row.current_pv), safeNumber(row.self_pv)),
+    repurchase_amt: isStaleMonthRow ? 0 : Math.max(safeNumber(row.repurchase_amt), safeNumber(row.purchase_amt)),
+    total_group_pv: isStaleMonthRow ? 0 : safeNumber(row.total_group_pv),
     children_count: safeNumber(row.children_count),
     join_date: row.join_date || null,
     sponsor_id: row.sponsor_id || null,
@@ -2515,7 +2527,7 @@ exports.getLifelinesOverview = async (req, res) => {
     if (!rootId) return undefined;
 
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
-    const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
+    const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const targetMemberId = safeNumber(req.query.memberId || req.query.targetBuyerId, rootId) || rootId;
 
     const { currentKey } = getCurrentAndClosedMonthKeys();
@@ -2571,7 +2583,7 @@ exports.getMemberOverview = async (req, res) => {
 
     const memberId = safeNumber(req.params.buyerId || req.query.memberId, rootId) || rootId;
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
-    const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
+    const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const forceRefresh = isForceRefreshReq(req);
 
     if (!(await isInSubtree(rootId, memberId))) {
@@ -2603,7 +2615,7 @@ exports.getLifelinesChildren = async (req, res) => {
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId || req.query.rootBuyerId);
     if (!rootId) return undefined;
     const parentId = safeNumber(req.query.parentId || req.query.parent_id, rootId) || rootId;
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const { currentKey } = getCurrentAndClosedMonthKeys();
     const isViewingPastMonth = Boolean(requestedMonthKey && requestedMonthKey !== currentKey);
 
@@ -2613,7 +2625,11 @@ exports.getLifelinesChildren = async (req, res) => {
 
     let rows = await fetchChildrenRows(parentId, requestedMonthKey);
     let hasSession = null;
-    if (!isViewingPastMonth && rows.length === 0) {
+    const _liveChildCache = global.__liveChildFetchedAt || (global.__liveChildFetchedAt = new Map());
+    const _childCacheKey = `${rootId}:${parentId}`;
+    const _lastLiveChildAt = _liveChildCache.get(_childCacheKey) || 0;
+    const _shouldLiveRefreshKids = !isViewingPastMonth && (rows.length === 0 || isForceRefreshReq(req) || (Date.now() - _lastLiveChildAt > 45 * 1000));
+    if (_shouldLiveRefreshKids) {
       hasSession = Boolean(await retrieveSessionSafely(rootId));
       if (hasSession) {
         try {
@@ -2666,7 +2682,7 @@ const getNewJoinings = async (req, res) => {
     }
 
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
-    const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
+    const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
 
     const tree = await loadTree(rootId);
@@ -2874,7 +2890,7 @@ exports.getActiveBuilders = async (req, res) => {
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
     const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
 
@@ -3141,16 +3157,35 @@ exports.getActivePurchasers = async (req, res) => {
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
     const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 3000);
 
-    const forceRefresh = isForceRefreshReq(req);
+    const { currentKey } = getCurrentAndClosedMonthKeys();
+    const isLiveMonthReq = !requestedMonthKey || requestedMonthKey === currentKey;
+    const forceRefresh = isForceRefreshReq(req) || isLiveMonthReq;
+    if (isLiveMonthReq && typeof retrieveSessionSafely === 'function') {
+      retrieveSessionSafely(rootId).then((sess) => {
+        if (sess && typeof rcmGroupScraper.startBackgroundTreeCrawler === 'function') {
+          const st = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
+          if (!st || !st.running) {
+            const nowD = new Date();
+            rcmGroupScraper.startBackgroundTreeCrawler({
+              session: sess,
+              buyerId: String(rootId),
+              month: nowD.getMonth() + 1,
+              year: nowD.getFullYear(),
+              forceFullCrawl: false
+            });
+          }
+        }
+      }).catch(() => {});
+    }
     const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
     const payload = await cachedCompute(
       cacheKey,
       LIST_CACHE_TTL_MS,
-      () => computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh }),
+      () => computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: isForceRefreshReq(req) }),
       { force: forceRefresh }
     );
 
@@ -3171,7 +3206,7 @@ exports.getAssistantQuery = async (req, res) => {
     if (!rootId) return undefined;
 
     const queryString = String(req.query.query || req.query.q || 'all').trim();
-    const requestedMonthKey = String(req.query.monthKey || req.query.month_key || '').trim();
+    const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const page = Math.max(1, Math.floor(safeNumber(req.query.page, 1)));
     const limit = Math.min(Math.max(safeNumber(req.query.limit, 50), 1), 5000);
     const offset = (page - 1) * limit;
@@ -3352,7 +3387,7 @@ exports.getAssistantQuery = async (req, res) => {
         display_wall: identity.highest_pin || (isTerm ? 'TERMINATED' : 'ASSOCIATE BUYER'),
         leg_letter: node.leg_letter,
         leg_type: node.leg_type,
-        current_month_pv: selectedMonthPv,
+        current_month_pv: selectedMonthPv, self_pv: round2(Number(isSelectedCurrentMonth ? (node.self_pv || selectedMonthPv || 0) : (selectedMonthPv || node.self_pv || 0))),
         repurchase_amt: selectedMonthAmt,
         monthly_pv: monthlyPv,
         monthly_purchase_amt: monthlyPurchaseAmt,
@@ -3420,12 +3455,86 @@ exports.getMemberFullProfile = async (req, res) => {
     }
 
     const { currentKey } = getCurrentAndClosedMonthKeys();
-    const cleanKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const cleanKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const isPastMonth = Boolean(cleanKey && cleanKey !== currentKey);
     const activeMonthKey = isPastMonth ? cleanKey : currentKey;
 
     const tree = await loadTree(rootId);
-    const targetNodeBase = tree.nodeMap.get(String(memberId)) || null;
+    const _rawTargetNode = tree.nodeMap.get(String(memberId)) || null;
+    const targetNodeBase = _rawTargetNode ? { ..._rawTargetNode } : null;
+    if (!isPastMonth && targetNodeBase && typeof retrieveSessionSafely === 'function') {
+      try {
+        const _sess = await retrieveSessionSafely(rootId);
+        if (_sess && typeof rcmGroupScraper.fetchDistributorInfo === 'function') {
+          const _now = new Date();
+          const [_dInfo, _pvInfo] = await Promise.race([
+            Promise.all([
+              rcmGroupScraper.fetchDistributorInfo(_sess, memberId).catch(() => ({ ok: false })),
+              typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
+                ? rcmGroupScraper.fetchPvOnlyFull(_sess, memberId, _now.getMonth() + 1, _now.getFullYear()).catch(() => ({ ok: false }))
+                : Promise.resolve({ ok: false })
+            ]),
+            new Promise((r) => setTimeout(() => r([{ ok: false }, { ok: false }]), 6500))
+          ]);
+          if (_dInfo?.ok || _pvInfo?.ok) {
+            const _liveSelf = round2(Math.max(safeNumber(_pvInfo?.selfPv, 0), safeNumber(_dInfo?.selfPv, 0)));
+            const _liveGroup = round2(Math.max(safeNumber(_pvInfo?.groupPv, 0), safeNumber(targetNodeBase.total_group_pv, 0), _liveSelf));
+            const _liveAmt = _dInfo?.ok ? round2(safeNumber(_dInfo.amt, 0)) : round2(safeNumber(targetNodeBase.repurchase_amt, 0));
+            const _liveStatus = _dInfo?.ok ? (_dInfo.terminated ? 0 : 1) : targetNodeBase.status;
+            if (_liveSelf > 0 || _dInfo?.ok) {
+              targetNodeBase.self_pv = _liveSelf;
+              targetNodeBase.pv = _liveSelf;
+              targetNodeBase.repurchase_amt = _liveAmt;
+              targetNodeBase.total_group_pv = _liveGroup;
+              targetNodeBase.status = _liveStatus;
+              sequelize.query(
+                `UPDATE rcm_downline_nodes
+                    SET self_pv = :selfPv, current_pv = :selfPv, repurchase_amt = :amt,
+                        total_group_pv = :groupPv, status = :status, month_key = :mk, last_synced_at = NOW()
+                  WHERE buyer_id = :bid`,
+                { replacements: { selfPv: _liveSelf, amt: _liveAmt, groupPv: _liveGroup, status: _liveStatus, mk: currentKey, bid: String(memberId) } }
+              ).catch(() => {});
+              if (_rawTargetNode) {
+                _rawTargetNode.self_pv = _liveSelf;
+                _rawTargetNode.pv = _liveSelf;
+                _rawTargetNode.repurchase_amt = _liveAmt;
+                _rawTargetNode.total_group_pv = _liveGroup;
+                _rawTargetNode.status = _liveStatus;
+                _rawTargetNode.month_key = currentKey;
+              }
+              if (globalGraph?.value?.nodeMap) {
+                const _gNode = globalGraph.value.nodeMap.get(String(memberId));
+                if (_gNode) {
+                  _gNode.self_pv = _liveSelf;
+                  _gNode.pv = _liveSelf;
+                  _gNode.repurchase_amt = _liveAmt;
+                  _gNode.total_group_pv = _liveGroup;
+                  _gNode.status = _liveStatus;
+                  _gNode.month_key = currentKey;
+                }
+              }
+              if (MemberMonthlySnapshot) {
+                MemberMonthlySnapshot.upsert({
+                  buyer_id: String(memberId),
+                  month_key: currentKey,
+                  month: _now.getMonth() + 1,
+                  year: _now.getFullYear(),
+                  associate_name: _dInfo?.name || targetNodeBase.name || `Associate #${memberId}`,
+                  pv: _liveSelf,
+                  self_pv: _liveSelf,
+                  total_pv: _liveGroup,
+                  total_group_pv: _liveGroup,
+                  repurchase_amt: _liveAmt,
+                  status: _liveStatus,
+                  last_synced_at: new Date()
+                }).catch(() => {});
+              }
+              invalidateTree(rootId);
+            }
+          }
+        }
+      } catch {}
+    }
     const isRootMember = Number(memberId) === Number(rootId);
     const legLetter = findRootLegLetter(tree, rootId, memberId);
 
@@ -3814,7 +3923,7 @@ exports.searchLifelines = async (req, res) => {
     rawQ = String(req.query.q || req.query.search || req.query.query || '').trim().slice(0, 64);
     if (!rawQ) return sendSafe(res, 400, { success: false, message: 'Search query is required.' });
 
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     limit = Math.min(Math.max(Math.floor(safeNumber(req.query.limit, 20)), 1), 30);
 
     const cacheKey = `${rootId}|search|${requestedMonthKey || 'live'}|${limit}|${rawQ.toLowerCase()}`;
@@ -3849,7 +3958,7 @@ exports.getMemberPath = async (req, res) => {
     if (!(await isInSubtree(rootId, memberId))) {
       return sendSafe(res, 404, { success: false, message: 'Member not found in your tree.' });
     }
-    const requestedMonthKey = cleanMonthKey(req.query.monthKey || req.query.month_key);
+    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const path = await buildAncestorPath(rootId, memberId, requestedMonthKey);
     return sendSafe(res, 200, { success: true, data: path });
   } catch {
@@ -4049,3 +4158,22 @@ exports.activePurchasers = exports.getActivePurchasers;
 exports.getNewJoinings = getNewJoinings;
 exports.newJoinings = getNewJoinings;
 exports.getNewJoiningsList = getNewJoinings;
+
+
+const hardRefreshAllCaches = (rootId) => {
+  try { if (typeof invalidateResponseCache === 'function') invalidateResponseCache(rootId); } catch {}
+  try { if (typeof exports.invalidateTree === 'function') exports.invalidateTree(rootId); } catch {}
+  try {
+    if (typeof globalGraph !== 'undefined') globalGraph = null;
+    if (typeof refreshGlobalGraph === 'function') refreshGlobalGraph(true).catch(() => {});
+  } catch {}
+};
+
+setImmediate(() => {
+  try {
+    const _sc = require('../services/rcmGroupScraper');
+    if (typeof _sc.setCacheInvalidator === 'function') {
+      _sc.setCacheInvalidator(hardRefreshAllCaches);
+    }
+  } catch {}
+});
