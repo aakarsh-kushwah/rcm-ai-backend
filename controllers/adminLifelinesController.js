@@ -5,6 +5,8 @@ const { sequelize } = require('../config/db');
 const models = require('../models');
 const { SyncIncidentLog, LifelineBuildRequest } = models;
 
+let credentialTableReady = false;
+
 function getCryptoKey() {
   const secret =
     process.env.LIFELINE_CRED_KEY ||
@@ -43,27 +45,81 @@ function decryptSecret(payload) {
   }
 }
 
-async function ensureCredentialTable() {
-  if (!sequelize) return;
-  await sequelize.query(`
-    CREATE TABLE IF NOT EXISTS rcm_lifeline_credentials (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      buyer_id VARCHAR(32) NOT NULL UNIQUE,
-      password_enc TEXT NULL,
-      associate_name VARCHAR(255) NULL,
-      user_email VARCHAR(255) NULL,
-      last_feature VARCHAR(64) NULL,
-      last_used_at DATETIME NULL,
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      KEY idx_buyer_id (buyer_id)
-    )
-  `).catch(() => {});
+function isPlaceholderName(name) {
+  const clean = String(name || '').trim();
+  return !clean || /^Associate\s*#/i.test(clean);
 }
+
+async function ensureCredentialTable() {
+  if (!sequelize || credentialTableReady) return;
+  try {
+    await sequelize.query(`
+      CREATE TABLE IF NOT EXISTS rcm_lifeline_credentials (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        buyer_id VARCHAR(32) NOT NULL UNIQUE,
+        password_enc TEXT NULL,
+        associate_name VARCHAR(255) NULL,
+        user_email VARCHAR(255) NULL,
+        last_feature VARCHAR(64) NULL,
+        last_used_at DATETIME NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_buyer_id (buyer_id)
+      )
+    `);
+    credentialTableReady = true;
+  } catch (_) {
+    credentialTableReady = false;
+  }
+}
+
+async function upsertLifelineCredential({
+  buyerId,
+  password,
+  associateName = null,
+  userEmail = null,
+  feature = 'lifelines'
+}) {
+  const cleanId = String(buyerId || '').trim();
+  const cleanPass = String(password || '').trim();
+  if (!cleanId || !cleanPass) return false;
+
+  await ensureCredentialTable();
+  const encrypted = encryptSecret(cleanPass);
+  const cleanName = !isPlaceholderName(associateName) ? String(associateName).trim() : null;
+  const cleanEmail = userEmail ? String(userEmail).trim() : null;
+  const cleanFeature = String(feature || 'lifelines').trim();
+
+  await sequelize.query(
+    `INSERT INTO rcm_lifeline_credentials (buyer_id, password_enc, associate_name, user_email, last_feature, last_used_at)
+     VALUES (:buyerId, :passwordEnc, :associateName, :userEmail, :feature, NOW())
+     ON DUPLICATE KEY UPDATE
+       password_enc = VALUES(password_enc),
+       associate_name = COALESCE(VALUES(associate_name), associate_name),
+       user_email = COALESCE(VALUES(user_email), user_email),
+       last_feature = VALUES(last_feature),
+       last_used_at = NOW(),
+       updated_at = NOW()`,
+    {
+      replacements: {
+        buyerId: cleanId,
+        passwordEnc: encrypted,
+        associateName: cleanName,
+        userEmail: cleanEmail,
+        feature: cleanFeature
+      }
+    }
+  );
+
+  return true;
+}
+
+exports.upsertLifelineCredential = upsertLifelineCredential;
+exports.encryptSecret = encryptSecret;
+exports.decryptSecret = decryptSecret;
 
 exports.saveLifelineCredential = async (req, res) => {
   try {
-    await ensureCredentialTable();
     const buyerId = String(req.body?.buyerId || req.body?.buyer_id || '').trim();
     const password = String(req.body?.password || req.body?.rcmPassword || '').trim();
     const associateName = String(req.body?.associateName || req.body?.name || '').trim() || null;
@@ -74,27 +130,13 @@ exports.saveLifelineCredential = async (req, res) => {
       return res.status(400).json({ success: false, message: 'buyerId and password are required.' });
     }
 
-    const encrypted = encryptSecret(password);
-    await sequelize.query(
-      `INSERT INTO rcm_lifeline_credentials (buyer_id, password_enc, associate_name, user_email, last_feature, last_used_at)
-       VALUES (:buyerId, :passwordEnc, :associateName, :userEmail, :feature, NOW())
-       ON DUPLICATE KEY UPDATE
-         password_enc = VALUES(password_enc),
-         associate_name = COALESCE(VALUES(associate_name), associate_name),
-         user_email = COALESCE(VALUES(user_email), user_email),
-         last_feature = VALUES(last_feature),
-         last_used_at = NOW(),
-         updated_at = NOW()`,
-      {
-        replacements: {
-          buyerId,
-          passwordEnc: encrypted,
-          associateName,
-          userEmail,
-          feature
-        }
-      }
-    );
+    await upsertLifelineCredential({
+      buyerId,
+      password,
+      associateName,
+      userEmail,
+      feature
+    });
 
     return res.status(200).json({ success: true, message: 'Credential saved.' });
   } catch (error) {
@@ -105,39 +147,59 @@ exports.saveLifelineCredential = async (req, res) => {
 exports.getLifelineCredentials = async (req, res) => {
   try {
     await ensureCredentialTable();
+
     const page = Math.max(1, Number(req.query.page || 1));
-    const perPage = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+    const perPage = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
     const offset = (page - 1) * perPage;
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const fetchCap = Math.min(1000, Math.max(perPage * 2, 500));
 
-    const credRows = await sequelize.query(
-      `SELECT id, buyer_id, password_enc, associate_name, user_email, last_feature, last_used_at, updated_at
-         FROM rcm_lifeline_credentials
-        ORDER BY updated_at DESC
-        LIMIT :limit OFFSET :offset`,
-      {
-        replacements: { limit: perPage, offset },
-        type: sequelize.QueryTypes.SELECT
-      }
-    ).catch(() => []);
+    const [credRows, legacyRows, buildRows] = await Promise.all([
+      sequelize.query(
+        `SELECT id, buyer_id, password_enc, associate_name, user_email, last_feature, last_used_at, updated_at
+           FROM rcm_lifeline_credentials
+          ORDER BY updated_at DESC
+          LIMIT :limit`,
+        {
+          replacements: { limit: fetchCap },
+          type: sequelize.QueryTypes.SELECT
+        }
+      ).catch(() => []),
 
-    const buildRows = LifelineBuildRequest
-      ? await LifelineBuildRequest.findAll({
-          order: [['updated_at', 'DESC']],
-          limit: perPage,
-          raw: true
-        }).catch(() => [])
-      : [];
+      sequelize.query(
+        `SELECT id, buyer_id, name, password_value, source_action, updated_at
+           FROM lifeline_user_credentials
+          ORDER BY updated_at DESC
+          LIMIT :limit`,
+        {
+          replacements: { limit: fetchCap },
+          type: sequelize.QueryTypes.SELECT
+        }
+      ).catch(() => []),
+
+      LifelineBuildRequest
+        ? LifelineBuildRequest.findAll({
+            order: [['updated_at', 'DESC']],
+            limit: fetchCap,
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
 
     const mergedMap = new Map();
 
+    // 1. Primary encrypted credentials table
     for (const r of credRows) {
-      const idKey = String(r.buyer_id);
+      const idKey = String(r.buyer_id || '').trim();
+      if (!idKey) continue;
+      const resolvedName = r.associate_name || `Associate #${idKey}`;
       mergedMap.set(idKey, {
         id: r.id,
         buyer_id: idKey,
         buyerId: idKey,
         password: decryptSecret(r.password_enc),
-        associate_name: r.associate_name || `Associate #${idKey}`,
+        name: resolvedName,
+        associate_name: resolvedName,
         user_email: r.user_email || null,
         last_feature: r.last_feature || 'lifelines',
         status: 'ACTIVE',
@@ -146,16 +208,51 @@ exports.getLifelineCredentials = async (req, res) => {
       });
     }
 
+    // 2. Legacy credentials table (fallback merge)
+    for (const l of legacyRows) {
+      const idKey = String(l.buyer_id || '').trim();
+      if (!idKey) continue;
+      if (!mergedMap.has(idKey)) {
+        const resolvedName = l.name || `Associate #${idKey}`;
+        mergedMap.set(idKey, {
+          id: `legacy-${l.id}`,
+          buyer_id: idKey,
+          buyerId: idKey,
+          password: l.password_value || '',
+          name: resolvedName,
+          associate_name: resolvedName,
+          user_email: null,
+          last_feature: l.source_action || 'LIFELINE_LOGIN',
+          status: 'ACTIVE',
+          last_used_at: l.updated_at,
+          updated_at: l.updated_at
+        });
+      } else {
+        const existing = mergedMap.get(idKey);
+        if (!existing.password && l.password_value) {
+          existing.password = l.password_value;
+        }
+        if (isPlaceholderName(existing.name) && !isPlaceholderName(l.name)) {
+          existing.name = l.name;
+          existing.associate_name = l.name;
+        }
+      }
+    }
+
+    // 3. Build requests table (fallback merge)
     for (const b of buildRows) {
-      const idKey = String(b.buyer_id);
+      const idKey = String(b.buyer_id || '').trim();
+      if (!idKey) continue;
       const decryptedFromBuild = decryptSecret(b.encrypted_password);
       if (!mergedMap.has(idKey)) {
+        const resolvedName = b.associate_name || `Associate #${idKey}`;
         mergedMap.set(idKey, {
-          id: b.id,
+          id: `build-${b.id}`,
           buyer_id: idKey,
           buyerId: idKey,
           password: decryptedFromBuild,
-          associate_name: b.associate_name || `Associate #${idKey}`,
+          name: resolvedName,
+          associate_name: resolvedName,
           user_email: b.user_email || null,
           last_feature: 'build-request',
           status: b.status || 'READY',
@@ -170,17 +267,44 @@ exports.getLifelineCredentials = async (req, res) => {
         if (!existing.user_email && b.user_email) {
           existing.user_email = b.user_email;
         }
+        if (isPlaceholderName(existing.name) && !isPlaceholderName(b.associate_name)) {
+          existing.name = b.associate_name;
+          existing.associate_name = b.associate_name;
+        }
         existing.status = b.status || existing.status;
       }
     }
 
-    const data = [...mergedMap.values()];
+    let allRows = [...mergedMap.values()].sort(
+      (a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime()
+    );
+
+    const totalUsersWithCredentials = allRows.length;
+    const uniqueBuyerIds = new Set(allRows.map((item) => item.buyer_id)).size;
+
+    if (search) {
+      allRows = allRows.filter((item) =>
+        String(item.buyer_id || '').toLowerCase().includes(search) ||
+        String(item.name || '').toLowerCase().includes(search) ||
+        String(item.associate_name || '').toLowerCase().includes(search) ||
+        String(item.user_email || '').toLowerCase().includes(search)
+      );
+    }
+
+    const paginated = allRows.slice(offset, offset + perPage);
+
     return res.status(200).json({
       success: true,
-      count: data.length,
+      count: paginated.length,
+      total: allRows.length,
       page,
       perPage,
-      data
+      users: paginated,
+      data: paginated,
+      summary: {
+        totalUsersWithCredentials,
+        uniqueBuyerIds
+      }
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message || 'Unable to load lifeline credentials.' });

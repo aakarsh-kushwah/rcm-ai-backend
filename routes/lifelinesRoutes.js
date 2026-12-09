@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * Enterprise Titan Scalable Route Gateway: Lifelines Network
- * Designed for High-Concurrency, Zero-Crash Fault Tolerance & Auto-Guarded Handlers
+- Enterprise Titan Scalable Route Gateway: Lifelines Network
+- Designed for High-Concurrency, Zero-Crash Fault Tolerance & Auto-Guarded Handlers
  */
 
 const express = require('express');
@@ -15,6 +15,11 @@ const lifelinesController = {
   ...require('../controllers/lifelineCrmController')
 };
 const lifelinesAuthModule = require('../services/lifelinesAuth');
+const { isAuthenticated, isAdmin } = require('../middleware/authMiddleware');
+const {
+  getLifelineCredentials,
+  saveLifelineCredential
+} = require('../controllers/adminLifelinesController');
 
 // ---------------------------------------------------------------------------
 // 1. RESILIENT AUTH MIDDLEWARE RESOLVER (Zero-Crash Fallback)
@@ -116,12 +121,18 @@ router.param('buyerId', (req, res, next, idVal) => {
 router.post('/sync', routeTimeout(25000), safe('syncLifelines'));
 
 // ---------------------------------------------------------------------------
+// 4B. ADMIN TIER (Admin JWT + Role Check — MUST stay above buyer authMiddleware)
+// ---------------------------------------------------------------------------
+router.get('/admin/lifeline-credentials', isAuthenticated, isAdmin, getLifelineCredentials);
+
+// ---------------------------------------------------------------------------
 // 5. PROTECTED TIER (Enterprise Lifelines Engine)
 // ---------------------------------------------------------------------------
 router.use(authMiddleware);
 
 // --- Session, Live Check & Real-Time Sync Status ---
 router.post('/logout', safe('logoutLifelines'));
+router.post('/credentials/save', saveLifelineCredential);
 router.get('/live-check/:buyerId', routeTimeout(8000), safe('liveCheckLifelines'));
 router.get('/live-check', routeTimeout(8000), safe('liveCheckLifelines'));
 router.get('/status/:buyerId', safe('getSyncStatus'));
