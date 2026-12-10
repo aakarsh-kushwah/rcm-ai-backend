@@ -26,23 +26,35 @@ function encryptSecret(plainText) {
   return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
 }
 
+function getCandidateCryptoKeys() {
+  const secrets = [
+    process.env.LIFELINE_CRED_KEY,
+    process.env.CREDENTIAL_ENCRYPTION_KEY,
+    process.env.JWT_SECRET,
+    process.env.LIFELINES_SECRET,
+    'teamdekho-lifeline-default-key-change-in-env'
+  ].filter(Boolean);
+  return [...new Set(secrets)].map((s) => crypto.createHash('sha256').update(String(s)).digest());
+}
+
 function decryptSecret(payload) {
   if (!payload) return '';
   const str = String(payload).trim();
   const parts = str.split(':');
   if (parts.length !== 3) return str;
-  try {
-    const [ivHex, tagHex, encHex] = parts;
-    const key = getCryptoKey();
-    const iv = Buffer.from(ivHex, 'hex');
-    const tag = Buffer.from(tagHex, 'hex');
-    const enc = Buffer.from(encHex, 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
-  } catch {
-    return str;
+  const [ivHex, tagHex, encHex] = parts;
+  const iv = Buffer.from(ivHex, 'hex');
+  const tag = Buffer.from(tagHex, 'hex');
+  const enc = Buffer.from(encHex, 'hex');
+
+  for (const key of getCandidateCryptoKeys()) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+    } catch (_) {}
   }
+  return '';
 }
 
 function isPlaceholderName(name) {

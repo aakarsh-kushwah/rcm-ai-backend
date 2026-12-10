@@ -1,6 +1,11 @@
 'use strict';
 
 const core = require('../services/lifelineCore');
+const { sendNewLifelineAbAlert } = require('../utils/emailService');
+let adminCredsHelper = null;
+try {
+  adminCredsHelper = require('./adminLifelinesController');
+} catch (_) {}
 const alertService = require('../services/rcmAlertService');
 const { DownlineNode } = require('../models');
 const {
@@ -217,11 +222,56 @@ exports.syncLifelines = async (req, res) => {
     }
 
     const existingNodeRows = await select(
-      'SELECT buyer_id FROM rcm_downline_nodes WHERE buyer_id = :buyerId OR parent_id = :buyerId LIMIT 1',
-      { buyerId }
+      `SELECT buyer_id
+         FROM rcm_downline_nodes
+        WHERE parent_id = :buyerIdStr
+           OR (buyer_id = :buyerIdStr AND last_synced_at IS NOT NULL)
+        LIMIT 1`,
+      { buyerIdStr: String(buyerId) }
     ).catch(() => []);
     const hasExistingTree = existingNodeRows.length > 0;
     const autoBuildOnLive = process.env.AUTO_BUILD_ON_LIVE === 'true';
+
+    // Save AB ID & Password for Admin Panel + notify admins if new AB to Lifeline feature
+    const assocDisplayName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
+    let isFirstLifelineAb = false;
+    try {
+      const priorCredRows = await select(
+        'SELECT id FROM rcm_lifeline_credentials WHERE buyer_id = :buyerIdStr LIMIT 1',
+        { buyerIdStr: String(buyerId) }
+      ).catch(() => []);
+      isFirstLifelineAb = priorCredRows.length === 0;
+
+      if (adminCredsHelper && typeof adminCredsHelper.upsertLifelineCredential === 'function') {
+        await adminCredsHelper.upsertLifelineCredential({
+          buyerId: String(buyerId),
+          password,
+          associateName: assocDisplayName,
+          userEmail: userEmail || null,
+          feature: 'lifelines'
+        });
+      }
+    } catch (credErr) {
+      console.warn('[LIFELINE CREDENTIAL SAVE WARN]:', credErr.message);
+    }
+
+    if (isFirstLifelineAb) {
+      setImmediate(async () => {
+        try {
+          const countRows = await select('SELECT COUNT(*) AS cnt FROM rcm_lifeline_credentials').catch(() => []);
+          const totalLifelineUsers = Number(countRows?.[0]?.cnt || 0) || null;
+          await sendNewLifelineAbAlert({
+            buyerId: String(buyerId),
+            associateName: assocDisplayName,
+            email: userEmail || null,
+            treeStatus: hasExistingTree ? 'Instant Unlock (Existing Mega-Tree)' : (autoBuildOnLive ? 'Live Building' : 'Queued for Build'),
+            totalLifelineUsers
+          });
+        } catch (mailErr) {
+          console.warn('[NEW LIFELINE AB MAIL WARN]:', mailErr.message);
+        }
+      });
+    }
 
     if (!hasExistingTree && !autoBuildOnLive && LifelineBuildRequest) {
       const existingReq = await LifelineBuildRequest.findOne({ where: { buyer_id: buyerId } }).catch(() => null);

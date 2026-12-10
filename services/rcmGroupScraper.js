@@ -410,7 +410,7 @@ async function findExistingNodesMap(buyerIds) {
         const rows = await dbRetry(
           () =>
             sequelize.query(
-              'SELECT buyer_id, month_key FROM rcm_downline_nodes WHERE buyer_id IN (:ids)',
+              'SELECT buyer_id, month_key, root_buyer_id, children_count FROM rcm_downline_nodes WHERE buyer_id IN (:ids)',
               { replacements: { ids: slice }, type: sequelize.QueryTypes.SELECT }
             ),
           2,
@@ -455,9 +455,11 @@ async function hasExistingSubtree(rootId) {
       sequelize.query(
         `SELECT 1 AS ok
            FROM rcm_downline_nodes
-          WHERE root_buyer_id = :rootNum AND parent_id IS NOT NULL
+          WHERE parent_id = :rootStr
+             OR (root_buyer_id = :rootNum AND parent_id IS NOT NULL)
+             OR (buyer_id = :rootStr AND last_synced_at IS NOT NULL AND COALESCE(children_count, 0) = 0)
           LIMIT 1`,
-        { replacements: { rootNum }, type: sequelize.QueryTypes.SELECT }
+        { replacements: { rootStr, rootNum }, type: sequelize.QueryTypes.SELECT }
       ),
     2,
     200
@@ -873,10 +875,14 @@ async function persistParsedNode(parsed, parentId, level, rootId, monthKey, disc
       250
     ).catch((err) => console.warn(`[DB STRUCT UPDATE WARN] ${parsed.id}:`, err.message));
   } else {
+    const preservedRootId =
+      discoveryOpts && discoveryOpts.existingRootBuyerId
+        ? Number(discoveryOpts.existingRootBuyerId)
+        : Number(rId);
     const payload = {
       buyer_id: String(parsed.id),
       dist_no: String(parsed.id),
-      root_buyer_id: Number(rId),
+      root_buyer_id: preservedRootId,
       month_key: mKey,
       name: parsed.name,
       status: parsed.status,
@@ -1747,9 +1753,183 @@ function getScraperRedis() {
 }
 
 const CONCURRENT_SHIELD_TTL_SEC = 45;
+const BRANCH_SHIELD_TTL_SEC = Math.max(60, envNum('RCM_BRANCH_SHIELD_TTL_SEC', 600));
 const PV_SIG_TTL_SEC = 300;
 const localShieldMap = new Map();
 const localPvSigMap = new Map();
+const inFlightBranchOwners = new Map();
+
+function claimInFlightNodes(nodeIds, ownerRootId) {
+  const owner = String(ownerRootId);
+  for (const id of nodeIds || []) {
+    const k = String(id || '').trim();
+    if (k && !inFlightBranchOwners.has(k)) {
+      inFlightBranchOwners.set(k, owner);
+    }
+  }
+}
+
+function releaseInFlightNodesByOwner(ownerRootId) {
+  const owner = String(ownerRootId);
+  for (const [k, v] of inFlightBranchOwners.entries()) {
+    if (v === owner) inFlightBranchOwners.delete(k);
+  }
+}
+
+function isNodeClaimedByOtherCrawl(nodeId, selfRootId) {
+  const owner = inFlightBranchOwners.get(String(nodeId));
+  return Boolean(owner && owner !== String(selfRootId));
+}
+
+async function isBranchFreshlyShielded(nodeId) {
+  const k = `branch:${String(nodeId)}`;
+  const exp = localShieldMap.get(k);
+  if (exp && exp > Date.now()) return true;
+  if (exp) localShieldMap.delete(k);
+
+  const r = getScraperRedis();
+  if (!r) return false;
+  try {
+    return Boolean(await r.get(`rcm:branch_shield:${String(nodeId)}`));
+  } catch {
+    return false;
+  }
+}
+
+async function markBranchShielded(nodeIds, ttlSec = BRANCH_SHIELD_TTL_SEC) {
+  const clean = [...new Set((nodeIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
+  if (clean.length === 0) return;
+  const expMs = Date.now() + ttlSec * 1000;
+  const nowStr = String(Date.now());
+  for (let i = 0; i < Math.min(clean.length, 2000); i++) {
+    localShieldMap.set(`branch:${clean[i]}`, expMs);
+  }
+  const r = getScraperRedis();
+  if (!r) return;
+  try {
+    const CHUNK = 300;
+    for (let i = 0; i < clean.length; i += CHUNK) {
+      const slice = clean.slice(i, i + CHUNK);
+      if (typeof r.pipeline === 'function') {
+        const pipe = r.pipeline();
+        for (const id of slice) pipe.set(`rcm:branch_shield:${id}`, nowStr, 'EX', ttlSec);
+        await pipe.exec();
+      } else if (typeof r.setEx === 'function') {
+        await Promise.all(slice.map((id) => r.setEx(`rcm:branch_shield:${id}`, ttlSec, nowStr)));
+      }
+    }
+  } catch {}
+}
+
+async function findActiveAncestorCrawl(rootId) {
+  const startId = String(rootId);
+  if (!sequelize) return null;
+  const visited = new Set([startId]);
+  let cur = startId;
+
+  for (let hop = 0; hop < 35 && cur; hop++) {
+    const rows = await dbRetry(
+      () =>
+        sequelize.query(
+          `SELECT CAST(parent_id AS CHAR) AS parent_id
+             FROM rcm_downline_nodes
+            WHERE buyer_id = :id
+            LIMIT 1`,
+          { replacements: { id: cur }, type: sequelize.QueryTypes.SELECT }
+        ),
+      2,
+      150
+    ).catch(() => []);
+    const pId = String(rows?.[0]?.parent_id || '').trim();
+    if (!pId || pId === '0' || pId === 'null' || visited.has(pId)) break;
+    visited.add(pId);
+
+    const activeState = activeCrawls.get(pId);
+    if (activeState && activeState.running) {
+      return { ancestorId: pId, mode: activeState.mode || 'DELTA' };
+    }
+    cur = pId;
+  }
+  return null;
+}
+
+async function detectMissingDirectLegs(session, rootId, directLegs = [], topPvRows = []) {
+  const missingLegIds = new Set();
+  const allLegIds = new Set();
+
+  for (const l of directLegs || []) {
+    const id = String(l?.buyer_id || l?.dist_no || l?.id || '').trim();
+    if (id && id !== String(rootId)) allLegIds.add(id);
+  }
+  for (const r of topPvRows || []) {
+    const id = String(r?.id || '').trim();
+    if (id && id !== String(rootId)) allLegIds.add(id);
+  }
+
+  let liveDownlineKids = [];
+  if (allLegIds.size === 0) {
+    liveDownlineKids = await fetchDownline(session, rootId).catch(() => []);
+    for (let i = 0; i < liveDownlineKids.length; i++) {
+      const p = parseDownlineItem(liveDownlineKids[i], i);
+      if (p?.id) allLegIds.add(String(p.id));
+    }
+  }
+
+  if (allLegIds.size === 0 || !sequelize) {
+    return { allLegIds, missingLegIds };
+  }
+
+  const pvMap = new Map((topPvRows || []).map((r) => [String(r.id), r]));
+  const idsArr = [...allLegIds];
+
+  const dbNodes = await dbRetry(
+    () =>
+      sequelize.query(
+        `SELECT CAST(buyer_id AS CHAR) AS buyer_id,
+                COALESCE(children_count, 0) AS children_count,
+                last_synced_at
+           FROM rcm_downline_nodes
+          WHERE buyer_id IN (:ids)`,
+        { replacements: { ids: idsArr }, type: sequelize.QueryTypes.SELECT }
+      ),
+    2,
+    200
+  ).catch(() => []);
+
+  const dbChildCounts = await dbRetry(
+    () =>
+      sequelize.query(
+        `SELECT CAST(parent_id AS CHAR) AS parent_id, COUNT(*) AS cnt
+           FROM rcm_downline_nodes
+          WHERE parent_id IN (:ids)
+          GROUP BY parent_id`,
+        { replacements: { ids: idsArr }, type: sequelize.QueryTypes.SELECT }
+      ),
+    2,
+    200
+  ).catch(() => []);
+
+  const nodeMap = new Map(dbNodes.map((n) => [String(n.buyer_id), n]));
+  const childCountMap = new Map(dbChildCounts.map((c) => [String(c.parent_id), Number(c.cnt || 0)]));
+
+  for (const legId of idsArr) {
+    const dbRow = nodeMap.get(legId);
+    const actualDbKids = childCountMap.get(legId) || 0;
+    const pvRow = pvMap.get(legId);
+    const hasPortalDownline =
+      pvRow &&
+      pvRow.groupPv > 0 &&
+      !(pvRow.showDownLink === false || pvRow.showDownLink === 0 || String(pvRow.showDownLink).toLowerCase() === 'false' || String(pvRow.showDownLink).toUpperCase() === 'N');
+
+    if (!dbRow) {
+      missingLegIds.add(legId);
+    } else if (actualDbKids === 0 && (Number(dbRow.children_count || 0) > 0 || hasPortalDownline || !dbRow.last_synced_at)) {
+      missingLegIds.add(legId);
+    }
+  }
+
+  return { allLegIds, missingLegIds };
+}
 
 async function isShieldedRecently(distNo) {
   const key = String(distNo);
@@ -1830,33 +2010,62 @@ async function setLastPvSig(distNo, monthKey, sig, ttlSec = PV_SIG_TTL_SEC) {
   } catch {}
 }
 
-async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT) {
-  const candidates = [String(rootId)];
+async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT, excludeLegIds = null) {
+  const rootStr = String(rootId);
+  const candidates = [rootStr];
   if (!sequelize) return candidates;
+  const maxPool = Math.max((Number(limit) || 800) * 3, 1200);
+
   try {
-    const rows = await dbRetry(
-      () =>
-        sequelize.query(
-          `SELECT buyer_id
-             FROM rcm_downline_nodes
-            WHERE root_buyer_id = :rootNum
-            ORDER BY COALESCE(last_synced_at, '1970-01-01') ASC, level ASC
-            LIMIT :lim`,
-          {
-            replacements: { rootNum: Number(rootId), lim: Number(limit) || 800 },
-            type: sequelize.QueryTypes.SELECT
-          }
-        ),
-      2,
-      250
-    );
-    const seen = new Set(candidates);
-    for (const r of rows) {
-      const id = String(r.buyer_id);
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        candidates.push(id);
+    const collected = [];
+    const seenNodes = new Set([rootStr]);
+    let frontier = [rootStr];
+
+    for (let depth = 0; depth < 25 && frontier.length > 0 && collected.length < maxPool; depth++) {
+      const batch = frontier.slice(0, 400);
+      frontier = frontier.slice(400);
+
+      const rows = await dbRetry(
+        () =>
+          sequelize.query(
+            `SELECT CAST(buyer_id AS CHAR) AS buyer_id,
+                    COALESCE(children_count, 0) AS children_count,
+                    last_synced_at,
+                    COALESCE(level, 0) AS level
+               FROM rcm_downline_nodes
+              WHERE parent_id IN (:parents)
+              LIMIT 2000`,
+            {
+              replacements: { parents: batch },
+              type: sequelize.QueryTypes.SELECT
+            }
+          ),
+        2,
+        200
+      ).catch(() => []);
+
+      for (const r of rows) {
+        const id = String(r.buyer_id || '').trim();
+        if (!id || seenNodes.has(id)) continue;
+        if (depth === 0 && excludeLegIds && excludeLegIds.has(id)) continue;
+        seenNodes.add(id);
+        collected.push({
+          id,
+          hasKids: Number(r.children_count || 0) > 0 ? 0 : 1,
+          syncedAt: r.last_synced_at ? new Date(r.last_synced_at).getTime() : 0,
+          level: Number(r.level || 0)
+        });
+        if (Number(r.children_count || 0) > 0 && frontier.length < 3000) {
+          frontier.push(id);
+        }
       }
+    }
+
+    collected.sort((a, b) => (a.hasKids - b.hasKids) || (a.syncedAt - b.syncedAt) || (a.level - b.level));
+
+    for (const item of collected) {
+      if (candidates.length >= (Number(limit) || 800)) break;
+      candidates.push(item.id);
     }
   } catch (err) {
     console.warn('[DELTA CANDIDATES WARN]:', err.message);
@@ -1873,38 +2082,72 @@ async function runStructureCrawl({
   io,
   fullTree = false,
   prioritySeeds = null,
+  deepExpandLegIds = null,
+  changedLegIds = null,
   onActivityEvent = null
 }) {
   await ensureDiscoveryColumns();
-  state.phase = fullTree ? 'STRUCTURE_INITIAL' : 'STRUCTURE_DELTA';
+  const hasDeepLegs = Boolean(deepExpandLegIds && deepExpandLegIds.size > 0);
+  state.phase = fullTree ? 'STRUCTURE_INITIAL' : (hasDeepLegs ? 'STRUCTURE_PARTIAL_LEGS' : 'STRUCTURE_DELTA');
   const monthKey = buildMonthKey(month, year);
   const startedAtMs = Date.now();
 
+  const deepRoots = hasDeepLegs ? [...deepExpandLegIds].map(String) : [];
   const baseSeeds = fullTree
     ? [String(root)]
-    : await pickDeltaCandidates(root, DELTA_SCAN_LIMIT);
+    : await pickDeltaCandidates(root, DELTA_SCAN_LIMIT, deepExpandLegIds);
 
-  const seedIds = Array.isArray(prioritySeeds) && prioritySeeds.length > 0
-    ? [...new Set([...prioritySeeds.map(String), ...baseSeeds])]
-    : baseSeeds;
+  const combinedSeeds = [
+    String(root),
+    ...deepRoots,
+    ...(Array.isArray(prioritySeeds) ? prioritySeeds.map(String) : []),
+    ...baseSeeds
+  ];
+  const seedIds = [...new Set(combinedSeeds)];
 
-  const queue = seedIds.map((id, idx) => ({ distNo: id, depth: idx === 0 ? 0 : 1 }));
+  const queue = seedIds.map((id) => ({
+    distNo: id,
+    depth: id === String(root) ? 0 : 1,
+    deepBranch: Boolean(fullTree || (deepExpandLegIds && deepExpandLegIds.has(String(id))))
+  }));
   const visited = new Set();
+  const crawledBranchNodes = [];
   const newJoiningsFound = [];
   let aborted = false;
   let scanned = 0;
+
+  claimInFlightNodes(seedIds, root);
 
   const processNode = async (node) => {
     const key = String(node.distNo);
     if (visited.has(key)) return;
     visited.add(key);
 
-    if (!fullTree && scanned >= DELTA_SCAN_LIMIT) return;
+    if (key !== String(root)) {
+      if (isNodeClaimedByOtherCrawl(key, root)) {
+        return;
+      }
+      const legPvChanged = Boolean(changedLegIds && changedLegIds.has(key));
+      if (!node.deepBranch && !legPvChanged && (await isBranchFreshlyShielded(key))) {
+        return;
+      }
+    }
+
+    if (!node.deepBranch && scanned >= DELTA_SCAN_LIMIT) return;
     if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) return;
-    scanned += 1;
+    if (!node.deepBranch) scanned += 1;
+    crawledBranchNodes.push(key);
 
     try {
       const children = await fetchDownline(session, key);
+      if (DownlineNode && typeof DownlineNode.update === 'function') {
+        await dbRetry(
+          () => DownlineNode.update({ children_count: children.length, last_synced_at: new Date() }, { where: { buyer_id: key } }),
+          2,
+          200
+        ).catch(() => {});
+      }
+
       const parsedKids = [];
       for (let i = 0; i < children.length; i++) {
         const parsed = parseDownlineItem(children[i], i);
@@ -1915,18 +2158,21 @@ async function runStructureCrawl({
       const existingMap = await findExistingNodesMap(parsedKids.map((p) => p.id));
 
       for (const parsed of parsedKids) {
-        const existingNode = existingMap.get(String(parsed.id)) || null;
+        const childId = String(parsed.id);
+        const existingNode = existingMap.get(childId) || null;
         const existedBefore = Boolean(existingNode);
+        const childDeep = Boolean(node.deepBranch || (deepExpandLegIds && deepExpandLegIds.has(childId)));
 
         await persistParsedNode(parsed, key, node.depth + 1, root, monthKey, {
           isNew: !existedBefore,
-          isBaseline: fullTree,
-          existingMonthKey: existingNode?.month_key || null
+          isBaseline: Boolean(fullTree || childDeep),
+          existingMonthKey: existingNode?.month_key || null,
+          existingRootBuyerId: existingNode?.root_buyer_id || null
         });
 
         if (!existedBefore) {
           state.count += 1;
-          if (!fullTree && newJoiningsFound.length < 500) {
+          if (!fullTree && !childDeep && newJoiningsFound.length < 500) {
             const evt = {
               type: 'NEW_JOINING',
               rootBuyerId: root,
@@ -1947,12 +2193,11 @@ async function runStructureCrawl({
           }
         }
 
-        if (fullTree) {
-          if (parsed.status !== 0 && !visited.has(parsed.id) && visited.size < MAX_NESTED_SET_NODES) {
-            queue.push({ distNo: parsed.id, depth: node.depth + 1 });
+        if (parsed.status !== 0 && !visited.has(childId) && visited.size < MAX_NESTED_SET_NODES) {
+          if (childDeep || !existedBefore) {
+            claimInFlightNodes([childId], root);
+            queue.push({ distNo: childId, depth: node.depth + 1, deepBranch: childDeep });
           }
-        } else if (!existedBefore && parsed.status !== 0 && !visited.has(parsed.id) && scanned < DELTA_SCAN_LIMIT) {
-          queue.push({ distNo: parsed.id, depth: node.depth + 1 });
         }
       }
     } catch (err) {
@@ -1971,12 +2216,14 @@ async function runStructureCrawl({
     await sleep(randomBetween(NODE_DELAY_MIN_MS, NODE_DELAY_MAX_MS));
   }
 
+  releaseInFlightNodesByOwner(root);
   if (!aborted) {
-    if (fullTree) {
+    if (fullTree || hasDeepLegs) {
       await rebuildNestedSetForRoot(root);
     }
     triggerCacheRefresh(root);
     await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
+    await markBranchShielded(crawledBranchNodes, BRANCH_SHIELD_TTL_SEC);
   }
   return { aborted, newJoiningsFound };
 }
@@ -2027,6 +2274,7 @@ function startBackgroundTreeCrawler({
 
       wasShieldedBeforeRun = await isShieldedRecently(root);
       hasExistingTree = await hasExistingSubtree(root);
+      claimInFlightNodes([root], root);
 
       const pvSnap = await fetchPvOnlyFull(session, root, m, y);
       const effectiveMacroPv = round2(Math.max(pvSnap.ok ? pvSnap.groupPv : 0, parseNum(knownMacroPv)));
@@ -2034,6 +2282,9 @@ function startBackgroundTreeCrawler({
       const topPvRows = effectiveMacroPv > 0
         ? await fetchPvChildren(session, root, m, y).catch(() => [])
         : [];
+
+      const { missingLegIds } = await detectMissingDirectLegs(session, root, directLegs, topPvRows);
+      const hasMissingLegs = missingLegIds.size > 0;
       const legSigParts = topPvRows.map((r) => `${r.id}:${round2(r.groupPv)}`);
       const prevLegSig = await getLastPvSig(`${root}:legs`, monthKey);
       const currLegSig = legSigParts.join('|');
@@ -2076,13 +2327,37 @@ function startBackgroundTreeCrawler({
       }
 
       const hasLegChange = Boolean(changedLegIds && changedLegIds.size > 0);
-      const pvUnchanged = Boolean(currentSig && prevSig && currentSig === prevSig && hasExistingTree && !hasProcessedGap && !hasLegChange && wasShieldedBeforeRun);
+      const branchRecentlySynced = await isBranchFreshlyShielded(root);
+      const activeAncestor = await findActiveAncestorCrawl(root);
+      const coalescedToRunningUpline = Boolean(
+        activeAncestor &&
+        activeAncestor.mode === 'FULL' &&
+        !hasMissingLegs &&
+        !hasLegChange &&
+        forceFullCrawl !== true
+      );
 
-      if (pvUnchanged && forceFullCrawl !== true) {
-        state.phase = 'SKELETON_SKIPPED_PV_UNCHANGED';
+      const pvUnchanged = Boolean(
+        currentSig &&
+        prevSig &&
+        currentSig === prevSig &&
+        hasExistingTree &&
+        !hasMissingLegs &&
+        !hasProcessedGap &&
+        !hasLegChange &&
+        (wasShieldedBeforeRun || branchRecentlySynced)
+      );
+
+      if ((pvUnchanged || coalescedToRunningUpline) && forceFullCrawl !== true) {
+        state.phase = coalescedToRunningUpline ? 'COALESCED_TO_ACTIVE_UPLINE' : 'SKELETON_SKIPPED_PV_UNCHANGED';
         state.skeletonDone = true;
         triggerCacheRefresh(root);
       } else {
+        const targetedSkeletonLegs =
+          hasExistingTree && !hasMissingLegs && !hasProcessedGap && hasLegChange && forceFullCrawl !== true
+            ? changedLegIds
+            : null;
+
         const r = await runSkeletonSync({
           session,
           root,
@@ -2091,7 +2366,7 @@ function startBackgroundTreeCrawler({
           state,
           io,
           knownMacroPv: effectiveMacroPv,
-          allowedLegIds: null
+          allowedLegIds: targetedSkeletonLegs
         });
         aborted = r.aborted;
         if (!aborted && currentSig && r.skeleton?.state === 'VERIFIED') {
@@ -2113,7 +2388,19 @@ function startBackgroundTreeCrawler({
     if (!aborted) {
       const isFirstTimeTree = !hasExistingTree;
       const runFull = forceFullCrawl === true || isFirstTimeTree;
-      const shouldRunStructure = runFull || !wasShieldedBeforeRun || Boolean(changedLegIds && changedLegIds.size > 0);
+      state.mode = runFull ? 'FULL' : (hasMissingLegs ? 'PARTIAL_LEGS' : 'DELTA');
+
+      const activeAncestorAfterSkeleton = await findActiveAncestorCrawl(root);
+      const skipDueToAncestorFull = Boolean(
+        activeAncestorAfterSkeleton &&
+        activeAncestorAfterSkeleton.mode === 'FULL' &&
+        !hasMissingLegs &&
+        !runFull
+      );
+
+      const shouldRunStructure =
+        !skipDueToAncestorFull &&
+        (runFull || hasMissingLegs || !wasShieldedBeforeRun || Boolean(changedLegIds && changedLegIds.size > 0));
 
       if (shouldRunStructure) {
         try {
@@ -2129,6 +2416,8 @@ function startBackgroundTreeCrawler({
             io,
             fullTree: runFull,
             prioritySeeds,
+            deepExpandLegIds: hasMissingLegs ? missingLegIds : null,
+            changedLegIds,
             onActivityEvent
           });
         } catch (err) {
@@ -2138,7 +2427,10 @@ function startBackgroundTreeCrawler({
 
       triggerCacheRefresh(root);
       await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
+      await markBranchShielded([root], BRANCH_SHIELD_TTL_SEC);
     }
+
+    releaseInFlightNodesByOwner(root);
 
     state.running = false;
     state.finishedAt = new Date();
