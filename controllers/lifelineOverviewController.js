@@ -178,7 +178,7 @@ exports.getLifelinesOverview = async (req, res) => {
     const isPastReq = Boolean(cleanReq && cleanReq !== currentKey);
 
     const forceRefresh = isForceRefreshReq(req);
-    const OVERVIEW_COLD_SOFT_MS = 2500;
+    const OVERVIEW_COLD_SOFT_MS = 5500;
     const treePromise = loadTree(rootId, { fresh: forceRefresh });
     let settledTree = null;
     let treeTimedOut = false;
@@ -203,53 +203,159 @@ exports.getLifelinesOverview = async (req, res) => {
     const tree = settledTree || raceTree;
     if (!tree) {
       treePromise.catch(() => {});
-      const [idRows, stRows] = await Promise.all([
+      const activeMk = cleanReq || currentKey;
+      const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows] = await Promise.all([
+        typeof loadIdentities === 'function'
+          ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 2000, new Map())
+          : Promise.resolve(new Map()),
         withTimeout(
           select(
-            'SELECT buyer_id, name, curr_pin, highest_pin, photo_url, kyc_status, join_date FROM rcm_identities WHERE buyer_id = :id LIMIT 1',
+            'SELECT buyers, total_members, inactive_members, terminated_members, macro_pv FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
+            { id: Number(rootId), mk: activeMk }
+          ).catch(() => []),
+          2000,
+          []
+        ),
+        withTimeout(
+          select(
+            'SELECT leg, COUNT(*) AS active_cnt, COALESCE(SUM(self_pv), 0) AS pv_sum, COALESCE(SUM(amt), 0) AS amt_sum FROM rcm_active_view WHERE owner_id = :id AND month_key = :mk AND self_pv > 0 AND buyer_id != :id GROUP BY leg',
+            { id: Number(rootId), mk: activeMk }
+          ).catch(() => []),
+          2000,
+          []
+        ),
+        typeof fetchChildrenRows === 'function'
+          ? withTimeout(fetchChildrenRows(rootId, isPastReq ? activeMk : null).catch(() => []), 2000, [])
+          : Promise.resolve([]),
+        withTimeout(
+          select(
+            'SELECT buyer_id, name, pv, self_pv, group_pv, total_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
             { id: Number(rootId) }
           ).catch(() => []),
           1500,
           []
         ),
-        withTimeout(
-          select(
-            'SELECT macro_pv, verified_amt, total_members, inactive_members, terminated_members, buyers FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
-            { id: Number(rootId), mk: cleanReq || currentKey }
-          ).catch(() => []),
-          1500,
-          []
-        )
+        typeof fetchTurnoverRows === 'function'
+          ? withTimeout(fetchTurnoverRows(rootId, historyMonths).catch(() => []), 1500, [])
+          : Promise.resolve([])
       ]);
-      const idRow = idRows[0] || {};
+
+      const idInfo = (idMap && typeof idMap.get === 'function' ? (idMap.get(Number(rootId)) || idMap.get(String(rootId))) : null) || {};
       const stRow = stRows[0] || {};
-      const fallbackPv = round2(Math.max(safeNumber(liveSummary?.totalGroupPv, 0), safeNumber(stRow.macro_pv, 0)));
+      const rootRow = rootNodeRows[0] || {};
+      const legAggMap = new Map();
+      let sumLegAmt = 0;
+      let sumLegActive = 0;
+      for (const r of (Array.isArray(legAggRows) ? legAggRows : [])) {
+        const lk = String(r.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
+        if (!lk) continue;
+        legAggMap.set(lk, r);
+        sumLegAmt += safeNumber(r.amt_sum, 0);
+        sumLegActive += safeNumber(r.active_cnt, 0);
+      }
+
+      const directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
+        const lk = String(ch.leg || ch.root_leg || String.fromCharCode(65 + idx)).toUpperCase().replace(/^LEG\s*/, '').trim() || String.fromCharCode(65 + idx);
+        const agg = legAggMap.get(lk) || {};
+        const legPv = round2(Math.max(safeNumber(ch.group_pv, 0), safeNumber(ch.total_pv, 0), safeNumber(ch.pv, 0), safeNumber(agg.pv_sum, 0)));
+        return {
+          leg: lk,
+          leg_letter: lk,
+          leg_type: `Leg ${lk}`,
+          buyer_id: Number(ch.buyer_id),
+          head_id: Number(ch.buyer_id),
+          name: ch.name || `Associate #${ch.buyer_id}`,
+          head_name: ch.name || `Associate #${ch.buyer_id}`,
+          pv: legPv,
+          total_pv: legPv,
+          group_pv: legPv,
+          self_pv: round2(safeNumber(ch.self_pv, 0)),
+          active_purchasers: safeNumber(agg.active_cnt, 0),
+          repurchase_amt: round2(safeNumber(agg.amt_sum, 0))
+        };
+      });
+
+      const activeByLegFallback = directLegsFallback.length > 0
+        ? directLegsFallback.map((l) => ({
+            leg: l.leg,
+            leg_type: l.leg_type,
+            active_purchasers: l.active_purchasers,
+            total_pv: l.total_pv
+          }))
+        : Array.from(legAggMap.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([lk, r]) => ({
+              leg: lk,
+              leg_type: `Leg ${lk}`,
+              active_purchasers: safeNumber(r.active_cnt, 0),
+              total_pv: round2(safeNumber(r.pv_sum, 0))
+            }));
+
+      const legsPvSum = round2(directLegsFallback.reduce((s, l) => s + safeNumber(l.total_pv, 0), 0));
+      const selfPvVal = round2(Math.max(safeNumber(liveSummary?.selfPv, 0), safeNumber(rootRow.self_pv, 0)));
+      const fallbackPv = round2(Math.max(
+        safeNumber(liveSummary?.totalGroupPv, 0),
+        safeNumber(stRow.macro_pv, 0),
+        safeNumber(rootRow.total_pv, 0),
+        safeNumber(rootRow.group_pv, 0),
+        legsPvSum + selfPvVal
+      ));
+      const totalRepurchase = round2(Math.max(safeNumber(liveSummary?.repurchaseAmt, 0), sumLegAmt, safeNumber(rootRow.repurchase_amt, 0)));
+      const activeCnt = Math.max(safeNumber(stRow.buyers, 0), sumLegActive);
+      const inactiveCnt = safeNumber(stRow.inactive_members, 0);
+      const terminatedCnt = safeNumber(stRow.terminated_members, 0);
+      const totalTeamCnt = Math.max(safeNumber(stRow.total_members, 0), activeCnt + inactiveCnt + terminatedCnt);
+      const resolvedName = idInfo.name || rootRow.name || `Leader #${rootId}`;
+      const resolvedPhoto = idInfo.custom_photo_url || idInfo.profile_photo_url || idInfo.photo_url || null;
+      const resolvedHighestPin = idInfo.highest_pin || idInfo.max_pin || idInfo.curr_pin || 'ASSOCIATE BUYER';
+      const resolvedCurrPin = idInfo.curr_pin || resolvedHighestPin;
       const crawlSt = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
+
       return sendSafe(res, 200, {
         success: true,
-        warming: treeTimedOut,
+        warming: true,
         data: {
+          warming: true,
+          buyer_id: Number(rootId),
           buyerId: Number(rootId),
-          associateName: idRow.name || `Associate #${rootId}`,
-          currPin: idRow.curr_pin || idRow.highest_pin || 'ASSOCIATE BUYER',
-          highestPin: idRow.highest_pin || idRow.curr_pin || 'ASSOCIATE BUYER',
-          photoUrl: idRow.photo_url || null,
-          kycStatus: idRow.kyc_status || null,
-          joinDate: idRow.join_date || null,
-          selectedMonthKey: cleanReq || currentKey,
+          identity: {
+            buyer_id: Number(rootId),
+            name: resolvedName,
+            photo_url: resolvedPhoto,
+            custom_photo_url: idInfo.custom_photo_url || null,
+            profile_photo_url: idInfo.profile_photo_url || null,
+            curr_pin: resolvedCurrPin,
+            max_pin: resolvedHighestPin,
+            highest_pin: resolvedHighestPin
+          },
+          selectedMonthKey: activeMk,
           isViewingPastMonth: isPastReq,
-          totalPv: fallbackPv,
-          totalGroupPv: fallbackPv,
-          selfPv: round2(safeNumber(liveSummary?.selfPv, 0)),
-          repurchaseAmt: round2(Math.max(safeNumber(liveSummary?.repurchaseAmt, 0), safeNumber(stRow.verified_amt, 0))),
-          totalMembers: safeNumber(stRow.total_members, 0),
-          activeMembersCount: safeNumber(stRow.buyers, 0),
-          inactiveMembersCount: safeNumber(stRow.inactive_members, 0),
-          terminatedMembersCount: safeNumber(stRow.terminated_members, 0),
-          directLegs: [],
-          monthlyHistory: [],
+          total_pv: fallbackPv,
+          self_pv: selfPvVal,
+          self_purchased: selfPvVal > 0,
+          total_repurchase_amt: totalRepurchase,
+          self_repurchase_amt: round2(safeNumber(rootRow.repurchase_amt, 0)),
+          active_purchasers: activeCnt,
+          inactive_members: inactiveCnt,
+          terminated_members: terminatedCnt,
+          total_team: totalTeamCnt,
+          totals: {
+            totalPv: fallbackPv,
+            selfPv: selfPvVal,
+            totalRepurchaseAmt: totalRepurchase,
+            activePurchasers: activeCnt,
+            active: activeCnt,
+            inactive: inactiveCnt,
+            zeroPv: inactiveCnt,
+            terminated: terminatedCnt,
+            totalMembers: totalTeamCnt
+          },
+          directLegs: directLegsFallback,
+          legs: directLegsFallback,
+          active_purchasers_by_leg: activeByLegFallback,
+          monthlyHistory: Array.isArray(historyRows) ? historyRows : [],
           recentJoinings: [],
-          crawl: { running: Boolean(crawlSt?.running || treeTimedOut) }
+          crawl: { running: Boolean(crawlSt?.running) }
         }
       });
     }

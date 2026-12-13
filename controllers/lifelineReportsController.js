@@ -14,7 +14,7 @@ async function getAvailableMonthKeysFast(rootId) {
   }
   return Array.isArray(keys) ? keys : [];
 }
-const ACTIVE_PURCHASERS_SOFT_MS = 10000;
+const ACTIVE_PURCHASERS_SOFT_MS = 3500;
 const safeTimeout = (promise, ms, fallback) =>
   core && typeof core.withTimeout === 'function'
     ? core.withTimeout(promise, ms, fallback)
@@ -710,7 +710,7 @@ exports.getActivePurchasers = async (req, res) => {
                 LIMIT 5000`,
               { rootId: Number(rootId), monthKey: currentKey }
             ).catch(() => []),
-            2500,
+            4500,
             []
           ),
           safeTimeout(
@@ -1410,17 +1410,23 @@ exports.getGroupAlerts = async (req, res) => {
     let { alerts, unreadCount } = await alertService.getAlertsForOwner(rootId, { type, limit });
     const hasJoiningAlert = alerts.some((a) => String(a.alert_type || '').toUpperCase() === 'NEW_JOINING');
     if (!hasJoiningAlert && typeof alertService.syncJoiningsFromTree === 'function') {
-      const tree = await safeTimeout(loadTree(rootId), 3000, null);
-      if (tree && tree.nodeMap && tree.nodeMap.size > 0) {
-        const addedJoinings = await safeTimeout(alertService.syncJoiningsFromTree(rootId, tree), 3500, 0);
-        if (addedJoinings > 0) {
-          const refreshed = await alertService.getAlertsForOwner(rootId, { type, limit });
-          alerts = refreshed.alerts;
-          unreadCount = refreshed.unreadCount;
-        }
+      global.__rcmJoiningBackfillAt = global.__rcmJoiningBackfillAt || new Map();
+      const lastAt = global.__rcmJoiningBackfillAt.get(String(rootId)) || 0;
+      if (Date.now() - lastAt > 10 * 60 * 1000) {
+        global.__rcmJoiningBackfillAt.set(String(rootId), Date.now());
+        setImmediate(() => {
+          safeTimeout(loadTree(rootId), 4000, null)
+            .then((tree) => {
+              if (tree && tree.nodeMap && tree.nodeMap.size > 0) {
+                return safeTimeout(alertService.syncJoiningsFromTree(rootId, tree), 5000, 0);
+              }
+              return 0;
+            })
+            .catch(() => {});
+        });
       }
     }
-    const autoBackfilledJoinings = true;
+    const autoBackfilledJoinings = false;
 
     return sendSafe(res, 200, {
       success: true,

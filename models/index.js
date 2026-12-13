@@ -170,8 +170,16 @@ db.connectDB = async (retries = 5) => {
             console.log(`✅ [TITAN DB] Connection Pool Established.`);
 
             // Step B: Idempotent Schema Guard (safe on both dev & production)
-            await db.ensureLifelineSchema();
-            console.log(`🛡️ [SCHEMA GUARD] Lifeline tables & indexes verified.`);
+            if (String(process.env.RUN_SCHEMA_GUARD || 'false').toLowerCase() === 'true') {
+                const sgTimer = setTimeout(() => {
+                    db.ensureLifelineSchema()
+                        .then(() => console.log('??? [SCHEMA GUARD] Lifeline tables & indexes verified.'))
+                        .catch((err) => console.warn('?? [SCHEMA GUARD BG NOTICE]:', err.message));
+                }, 8000);
+                if (typeof sgTimer.unref === 'function') sgTimer.unref();
+            } else {
+                console.log('? [SCHEMA GUARD] Skipped at boot (tables verified; set RUN_SCHEMA_GUARD=true to re-run).');
+            }
 
             // Step C: Environment Specific Logic
             if (env === 'development' && process.env.ALTER_DB === 'true') {

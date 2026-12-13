@@ -940,7 +940,11 @@ async function buildGlobalGraph() {
   const childrenMap = new Map();
   const joinIndex = new Map();
 
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    if (i > 0 && i % 4000 === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const row = rows[i];
     const key = String(row.buyer_id);
     const node = normalizeNode(row, 0);
     nodeMap.set(key, node);
@@ -990,12 +994,15 @@ function isGraphStale(entry) {
   return entry.seq !== graphInvalidationSeq || Date.now() - entry.at >= GRAPH_TTL_MS;
 }
 
-// PREWARM_GLOBAL_GRAPH_ON_BOOT: warm tree graph shortly after server boot so first /overview never cold-timeouts
-setTimeout(() => {
-  if (!globalGraph && !globalGraphInflight) {
-    refreshGlobalGraph().catch(() => {});
-  }
-}, 2500);
+// PREWARM_GLOBAL_GRAPH_ON_BOOT: opt-in only (LIFELINES_WARM_GRAPH=true) to prevent 500MB+ boot RAM spikes
+if (String(process.env.LIFELINES_WARM_GRAPH || 'false').toLowerCase() === 'true' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
+  const prewarmTimer = setTimeout(() => {
+    if (!globalGraph && !globalGraphInflight) {
+      refreshGlobalGraph().catch(() => {});
+    }
+  }, 15000);
+  if (typeof prewarmTimer.unref === 'function') prewarmTimer.unref();
+}
 
 function triggerBackgroundRefresh() {
   if (globalGraphInflight || graphRefreshTimer) return;
@@ -1193,7 +1200,7 @@ function invalidateTree(rootId, opts = {}) {
   }
 }
 
-if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
+if (String(process.env.LIFELINES_WARM_GRAPH || 'false').toLowerCase() === 'true' && process.env.NODE_ENV !== 'test' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
   const warmTimer = setTimeout(() => {
     refreshGlobalGraph().catch((err) => console.warn('[GRAPH WARM NOTICE]:', err.message));
   }, 15000);

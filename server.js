@@ -443,10 +443,15 @@ const startServer = async () => {
         await connectDB();
 
         // Run patchColumns strictly once at startup
-        const patchColumns = require("./scripts/patchColumns");
-        await patchColumns().catch((err) =>
-            logger.warn({ err: err.message }, "Startup patchColumns warning")
-        );
+        if (String(process.env.RUN_DB_PATCH || "false").toLowerCase() === "true" && String(process.env.SERVER_ROLE || "all").toLowerCase() !== "api") {
+            const patchTimer = setTimeout(() => {
+                const patchColumns = require("./scripts/patchColumns");
+                patchColumns().catch((err) =>
+                    logger.warn({ err: err.message }, "Startup patchColumns warning")
+                );
+            }, 4000);
+            if (typeof patchTimer.unref === "function") patchTimer.unref();
+        }
 
         await runMigrationsIfEnabled();
         await checkDb(); // so /ready is correct immediately, not after 30s
