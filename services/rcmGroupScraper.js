@@ -2790,6 +2790,8 @@ function startBackgroundTreeCrawler({
     let wasShieldedBeforeRun = false;
     let hasExistingTree = false;
     let changedLegIds = null;
+    let missingLegIds = new Set();
+    let hasMissingLegs = false;
     const ist = getIstCalendarParts();
     const m = Number(month) || ist.month;
     const y = Number(year) || ist.year;
@@ -2818,8 +2820,9 @@ function startBackgroundTreeCrawler({
         ? await fetchPvChildren(session, root, m, y).catch(() => [])
         : [];
 
-      const { missingLegIds } = await detectMissingDirectLegs(session, root, directLegs, topPvRows);
-      const hasMissingLegs = missingLegIds.size > 0;
+      const detectedLegs = await detectMissingDirectLegs(session, root, directLegs, topPvRows);
+      missingLegIds = detectedLegs && detectedLegs.missingLegIds ? detectedLegs.missingLegIds : new Set();
+      hasMissingLegs = missingLegIds.size > 0;
       const legSigParts = topPvRows.map((r) => `${r.id}:${round2(r.groupPv)}`);
       const prevLegSig = await getLastPvSig(`${root}:legs`, monthKey);
       const currLegSig = legSigParts.join('|');
