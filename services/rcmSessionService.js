@@ -447,6 +447,195 @@ function buildSessionObject({ buyerId, token = '', refreshToken = '', baseUrl = 
   return sessionInstance;
 }
 
+
+// ===========================================================================
+// TiDB Shared Encrypted Sessions (Enables Multi-Device Split + PV Watcher)
+// ===========================================================================
+const nodeCrypto = require('crypto');
+const activityTouchCache = new Map();
+let sharedSessionTableReady = null;
+
+function getSessionSequelize() {
+  try {
+    const models = require('../models');
+    return models && models.sequelize ? models.sequelize : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSessionEncKey() {
+  const secret = process.env.SESSION_ENC_SECRET || process.env.LIFELINES_TOKEN_SECRET || process.env.JWT_SECRET || 'rcm-titan-shared-session-key';
+  return nodeCrypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function encryptSessionJson(obj) {
+  const iv = nodeCrypto.randomBytes(12);
+  const cipher = nodeCrypto.createCipheriv('aes-256-gcm', getSessionEncKey(), iv);
+  const enc = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, enc]).toString('base64');
+}
+
+function decryptSessionJson(b64) {
+  if (!b64 || typeof b64 !== 'string') return null;
+  try {
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length <= 28) return null;
+    const iv = buf.subarray(0, 12);
+    const tag = buf.subarray(12, 28);
+    const data = buf.subarray(28);
+    const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', getSessionEncKey(), iv);
+    decipher.setAuthTag(tag);
+    const dec = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    return JSON.parse(dec);
+  } catch {
+    return null;
+  }
+}
+
+async function ensureSessionTable() {
+  if (sharedSessionTableReady) return sharedSessionTableReady;
+  const seq = getSessionSequelize();
+  if (!seq) return false;
+  sharedSessionTableReady = seq.query(`
+    CREATE TABLE IF NOT EXISTS rcm_shared_sessions (
+      buyer_id        BIGINT NOT NULL PRIMARY KEY,
+      payload_enc     TEXT NOT NULL,
+      last_active_at  DATETIME(3) NOT NULL,
+      last_checked_at DATETIME(3) NULL,
+      next_check_at   DATETIME(3) NULL,
+      last_macro_pv   DECIMAL(14,2) NOT NULL DEFAULT 0,
+      needs_relogin   TINYINT NOT NULL DEFAULT 0,
+      saved_at        DATETIME(3) NOT NULL,
+      expires_at      DATETIME(3) NOT NULL,
+      KEY idx_watcher_due (needs_relogin, expires_at, next_check_at),
+      KEY idx_last_active (last_active_at)
+    )
+  `).then(() => true).catch(() => { sharedSessionTableReady = null; return false; });
+  return sharedSessionTableReady;
+}
+
+async function saveDbSession(buyerId, serialized) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0 || !serialized || !serialized.token) return;
+  const ok = await ensureSessionTable();
+  if (!ok) return;
+  const seq = getSessionSequelize();
+  const now = new Date();
+  const ttlMs = typeof SESSION_TTL_MS === 'number' ? SESSION_TTL_MS : 12 * 60 * 60 * 1000;
+  const expiresAt = new Date(now.getTime() + ttlMs);
+  const nextCheckAt = new Date(now.getTime() + 2 * 60 * 1000);
+  const enc = encryptSessionJson(serialized);
+  await seq.query(
+    `INSERT INTO rcm_shared_sessions (buyer_id, payload_enc, last_active_at, next_check_at, needs_relogin, saved_at, expires_at)
+     VALUES (:buyerId, :enc, :now, :nextCheckAt, 0, :now, :expiresAt)
+     ON DUPLICATE KEY UPDATE
+       payload_enc = VALUES(payload_enc),
+       last_active_at = VALUES(last_active_at),
+       next_check_at = LEAST(COALESCE(next_check_at, VALUES(next_check_at)), VALUES(next_check_at)),
+       needs_relogin = 0,
+       saved_at = VALUES(saved_at),
+       expires_at = VALUES(expires_at)`,
+    { replacements: { buyerId: numId, enc, now, nextCheckAt, expiresAt } }
+  ).catch(() => {});
+}
+
+async function readDbSession(buyerId) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0) return null;
+  const ok = await ensureSessionTable();
+  if (!ok) return null;
+  const seq = getSessionSequelize();
+  const [rows] = await seq.query(
+    `SELECT payload_enc, saved_at FROM rcm_shared_sessions
+      WHERE buyer_id = :buyerId AND needs_relogin = 0 AND expires_at > :now LIMIT 1`,
+    { replacements: { buyerId: numId, now: new Date() } }
+  ).catch(() => [[]]);
+  if (!rows || !rows[0]) return null;
+  const parsed = decryptSessionJson(rows[0].payload_enc);
+  if (!parsed || !parsed.token) return null;
+  return { ...parsed, savedAt: new Date(rows[0].saved_at).getTime() || Date.now() };
+}
+
+function touchSessionActivity(buyerId) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0) return;
+  const nowMs = Date.now();
+  const prev = activityTouchCache.get(numId) || 0;
+  if (nowMs - prev < 5 * 60 * 1000) return;
+  activityTouchCache.set(numId, nowMs);
+  if (activityTouchCache.size > 3000) activityTouchCache.clear();
+  ensureSessionTable().then((ok) => {
+    if (!ok) return;
+    const seq = getSessionSequelize();
+    seq.query(
+      'UPDATE rcm_shared_sessions SET last_active_at = :now WHERE buyer_id = :buyerId',
+      { replacements: { now: new Date(nowMs), buyerId: numId } }
+    ).catch(() => {});
+  }).catch(() => {});
+}
+
+async function bumpSessionCheckNow(buyerId) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0) return false;
+  const ok = await ensureSessionTable();
+  if (!ok) return false;
+  const seq = getSessionSequelize();
+  await seq.query(
+    'UPDATE rcm_shared_sessions SET next_check_at = :now, last_active_at = :now WHERE buyer_id = :buyerId AND needs_relogin = 0',
+    { replacements: { now: new Date(), buyerId: numId } }
+  ).catch(() => {});
+  return true;
+}
+
+async function getDueWatcherSessions(limit = 5) {
+  const ok = await ensureSessionTable();
+  if (!ok) return [];
+  const seq = getSessionSequelize();
+  const now = new Date();
+  const dormantCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const safeLim = Math.max(1, Math.min(20, Number(limit) || 5));
+  const [rows] = await seq.query(
+    `SELECT buyer_id, last_active_at, last_checked_at, last_macro_pv
+       FROM rcm_shared_sessions
+      WHERE needs_relogin = 0
+        AND expires_at > :now
+        AND last_active_at >= :dormantCutoff
+        AND (next_check_at IS NULL OR next_check_at <= :now)
+      ORDER BY COALESCE(next_check_at, saved_at) ASC
+      LIMIT ${safeLim}`,
+    { replacements: { now, dormantCutoff } }
+  ).catch(() => [[]]);
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function updateWatcherSessionMeta(buyerId, { nextCheckAt, lastMacroPv, needsRelogin } = {}) {
+  const numId = Number(buyerId);
+  if (!Number.isFinite(numId) || numId <= 0) return;
+  const ok = await ensureSessionTable();
+  if (!ok) return;
+  const seq = getSessionSequelize();
+  const sets = ['last_checked_at = :now'];
+  const replacements = { buyerId: numId, now: new Date() };
+  if (nextCheckAt) {
+    sets.push('next_check_at = :nextCheckAt');
+    replacements.nextCheckAt = nextCheckAt;
+  }
+  if (typeof lastMacroPv === 'number' && Number.isFinite(lastMacroPv)) {
+    sets.push('last_macro_pv = :lastMacroPv');
+    replacements.lastMacroPv = lastMacroPv;
+  }
+  if (typeof needsRelogin === 'boolean') {
+    sets.push('needs_relogin = :needsRelogin');
+    replacements.needsRelogin = needsRelogin ? 1 : 0;
+  }
+  await seq.query(
+    `UPDATE rcm_shared_sessions SET ${sets.join(', ')} WHERE buyer_id = :buyerId`,
+    { replacements }
+  ).catch(() => {});
+}
+
 async function saveSession(buyerIdOrSession, maybeSession) {
   try {
     let bId = '';
@@ -475,6 +664,7 @@ async function saveSession(buyerIdOrSession, maybeSession) {
 
     if (serialized.token) {
       writeDiskSession(bId, { ...serialized, savedAt: now });
+      saveDbSession(bId, { ...serialized, savedAt: now }).catch(() => {});
     }
 
     if (redisClient && typeof redisClient.set === 'function' && redisClient.status === 'ready') {
@@ -488,7 +678,7 @@ async function saveSession(buyerIdOrSession, maybeSession) {
   }
 }
 
-async function getSession(buyerId) {
+async function getSession(buyerId, opts = {}) {
   const bId = String(buyerId || '').trim();
   if (!bId) return null;
 
@@ -496,6 +686,7 @@ async function getSession(buyerId) {
   const cached = sessionCache.get(bId);
   if (cached && cached.session) {
     if (Date.now() - Number(cached.savedAt || 0) < SESSION_TTL_MS) {
+      if (!opts || !opts.fromWatcher) touchSessionActivity(bId);
       return cached.session;
     }
     sessionCache.delete(bId);
@@ -537,6 +728,24 @@ async function getSession(buyerId) {
     return rebuilt;
   }
 
+  try {
+    const dbEntry = await readDbSession(bId);
+    if (dbEntry && dbEntry.token) {
+      const rebuilt = buildSessionObject({
+        buyerId: bId,
+        token: dbEntry.token,
+        refreshToken: dbEntry.refreshToken,
+        baseUrl: dbEntry.baseUrl
+      });
+      sessionCache.set(bId, { session: rebuilt, savedAt: Number(dbEntry.savedAt) || Date.now() });
+      pruneSessionCache();
+      if (!opts || !opts.fromWatcher) touchSessionActivity(bId);
+      return rebuilt;
+    }
+  } catch (err) {
+    console.warn('[SESSION DB READ WARN]:', err.message);
+  }
+
   return null;
 }
 
@@ -545,6 +754,7 @@ async function clearSession(buyerId) {
   if (bId) {
     sessionCache.delete(bId);
     writeDiskSession(bId, null);
+    updateWatcherSessionMeta(bId, { needsRelogin: true }).catch(() => {});
     try {
       if (redisClient && typeof redisClient.del === 'function' && redisClient.status === 'ready') {
         await redisClient.del(redisKey(bId)).catch(() => null);
@@ -575,6 +785,11 @@ module.exports = {
   saveSession,
   getSession,
   clearSession,
+  ensureSessionTable,
+  touchSessionActivity,
+  bumpSessionCheckNow,
+  getDueWatcherSessions,
+  updateWatcherSessionMeta,
   RcmAuthError,
   RcmUnavailableError,
   RcmParseError

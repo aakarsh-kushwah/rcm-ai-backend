@@ -211,6 +211,7 @@ exports.syncLifelines = async (req, res) => {
     }
 
     clearAttempts(idKey);
+    session._instantLogin = true;
     await persistSessionSafely(buyerId, session);
     const token = issueToken(buyerId);
 
@@ -490,19 +491,33 @@ exports.triggerClosingSnapshotAdmin = async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /live-check/:buyerId
 // ---------------------------------------------------------------------------
+const liveCheckResultCache = new Map();
+const LIVE_CHECK_FRESH_MS = 90 * 1000;
+
 exports.liveCheckLifelines = async (req, res) => {
   try {
     setNoStore(res);
     const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
     if (!rootId) return undefined;
 
-    const now = new Date();
-    const month = now.getMonth() + 1;
-    const year = now.getFullYear();
+    const istParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit'
+    }).formatToParts(new Date());
+    const year = Number(istParts.find((p) => p.type === 'year')?.value) || new Date().getFullYear();
+    const month = Number(istParts.find((p) => p.type === 'month')?.value) || (new Date().getMonth() + 1);
     const monthKey = `${year}${String(month).padStart(2, '0')}`;
     const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
 
-    const session = await retrieveSessionSafely(rootId);
+    const forceLiveCheck = String(req.query.force || '') === '1' || String(req.query.checkJoinings || '') === '1';
+    const cacheKey = `${rootId}:${monthKey}`;
+    const cachedLive = liveCheckResultCache.get(cacheKey);
+    if (!forceLiveCheck && cachedLive && Date.now() - cachedLive.at < LIVE_CHECK_FRESH_MS) {
+      return sendSafe(res, 200, { ...cachedLive.payload, cachedFresh: true });
+    }
+
+    const session = await withTimeout(retrieveSessionSafely(rootId), 3000, null);
     if (!session) {
       return sendSafe(res, 200, {
         success: true, hasSession: false, sessionExpired: true, pvChanged: false, deltaTriggered: false
@@ -510,27 +525,35 @@ exports.liveCheckLifelines = async (req, res) => {
     }
 
     if (typeof session.isAuthenticated === 'function') {
-      const authed = await Promise.race([
-        Promise.resolve(session.isAuthenticated()).catch(() => true),
-        new Promise((resolve) => setTimeout(() => resolve(true), 2500))
-      ]);
+      const authed = await withTimeout(Promise.resolve(session.isAuthenticated()).catch(() => true), 2000, true);
       if (!authed) {
         removeSessionSafely(rootId);
+        liveCheckResultCache.delete(cacheKey);
         return sendSafe(res, 200, {
           success: true, hasSession: false, sessionExpired: true, pvChanged: false, deltaTriggered: false
         });
       }
     }
 
-    const [pvSnap, selfInfoSnap, directKidsSnap] = await Promise.all([
+    const [pvSnap, selfInfoSnap, directKidsSnap, stRows] = await Promise.all([
       typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
-        ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year), 4200, { ok: false })
+        ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year), 4000, { ok: false })
         : Promise.resolve({ ok: false }),
       typeof rcmGroupScraper.fetchDistributorInfo === 'function'
-        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(session, rootId), 4200, { ok: false })
+        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(session, rootId), 3500, { ok: false })
         : Promise.resolve({ ok: false }),
       typeof rcmGroupScraper.fetchPvChildren === 'function'
-        ? withTimeout(rcmGroupScraper.fetchPvChildren(session, rootId, month, year), 4200, [])
+        ? withTimeout(rcmGroupScraper.fetchPvChildren(session, rootId, month, year), 3500, [])
+        : Promise.resolve([]),
+      sequelize
+        ? withTimeout(
+            select(
+              'SELECT state, macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
+              { owner: Number(rootId), monthKey }
+            ).catch(() => []),
+            1500,
+            []
+          )
         : Promise.resolve([])
     ]);
 
@@ -542,99 +565,15 @@ exports.liveCheckLifelines = async (req, res) => {
 
     const livePv = round2(pvSnap.groupPv || 0);
     const liveSelfPv = round2(pvSnap.selfPv || 0);
-
-    let prevMacroPv = 0;
-    let prevProcessedPv = 0;
-    let prevState = '';
-    if (sequelize) {
-      const stRows = await select(
-        'SELECT state, macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
-        { owner: Number(rootId), monthKey }
-      ).catch(() => []);
-      if (stRows[0]) {
-        prevState = String(stRows[0].state || '');
-        prevMacroPv = round2(stRows[0].macro_pv || 0);
-        prevProcessedPv = round2(stRows[0].processed_pv || 0);
-      }
-    }
-
-    const pvChanged = livePv > 0 && Math.abs(livePv - prevMacroPv) > 0.05;
-    const hasGap = livePv > 0 && (prevState !== 'VERIFIED' || Math.abs(livePv - prevProcessedPv) > 0.05);
-
-    if (livePv > 0 && sequelize) {
-      await sequelize.query(
-        `UPDATE rcm_sync_state
-            SET macro_pv = :macroPv,
-                residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
-                state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
-                updated_at = :now
-          WHERE owner_id = :owner AND month_key = :monthKey`,
-        { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
-      ).catch(() => {});
-
-      if (RcmMonthlyTurnoverHistory) {
-        const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
-        const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
-        if (monthCol) {
-          const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
-          const hist = await RcmMonthlyTurnoverHistory.findOne({
-            where: { buyer_id: Number(rootId), [monthCol]: monthVal }
-          }).catch(() => null);
-          if (hist) {
-            await hist.update({
-              total_pv: livePv,
-              ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
-              updated_at: new Date()
-            }).catch(() => {});
-          }
-        }
-      }
-    }
-
     const exactSelfPv = round2(selfInfoSnap && selfInfoSnap.ok && selfInfoSnap.selfPv > 0 ? selfInfoSnap.selfPv : liveSelfPv);
     const exactSelfAmt = round2(selfInfoSnap && selfInfoSnap.ok ? (selfInfoSnap.amt || 0) : 0);
 
-    if (DownlineNode && (livePv > 0 || exactSelfPv > 0 || exactSelfAmt > 0)) {
-      await DownlineNode.update(
-        {
-          total_group_pv: livePv,
-          ...(exactSelfPv > 0 ? { self_pv: exactSelfPv, current_pv: exactSelfPv } : {}),
-          ...(exactSelfAmt > 0 ? { repurchase_amt: exactSelfAmt, self_repurchase_amt: exactSelfAmt } : {}),
-          month_key: monthKey,
-          last_synced_at: new Date()
-        },
-        { where: { buyer_id: Number(rootId) } }
-      ).catch(() => {});
+    const prevState = stRows[0] ? String(stRows[0].state || '') : '';
+    const prevMacroPv = stRows[0] ? round2(stRows[0].macro_pv || 0) : 0;
+    const prevProcessedPv = stRows[0] ? round2(stRows[0].processed_pv || 0) : 0;
 
-      if (Array.isArray(directKidsSnap) && directKidsSnap.length > 0) {
-        for (const kid of directKidsSnap) {
-          if (!kid || !kid.id) continue;
-          await DownlineNode.update(
-            {
-              total_group_pv: round2(kid.groupPv || 0),
-              month_key: monthKey,
-              last_synced_at: new Date()
-            },
-            { where: { buyer_id: Number(kid.id), root_buyer_id: Number(rootId) } }
-          ).catch(() => {});
-        }
-      }
-      invalidateTree(rootId);
-    }
-
-    let joiningsResult = null;
-    let backfilledJoinings = 0;
-    if (String(req.query.checkJoinings || "") === "1" && alertService && typeof alertService.syncCurrentMonthJoiningAlerts === "function") {
-      backfilledJoinings = await withTimeout(alertService.syncCurrentMonthJoiningAlerts(rootId, monthKey), 3500, 0);
-    }
-    const shouldCheckJoinings = String(req.query.checkJoinings || '') === '1' || pvChanged;
-    if (shouldCheckJoinings && typeof rcmGroupScraper.syncRecentJoiningsGentle === 'function') {
-      joiningsResult = await withTimeout(
-        rcmGroupScraper.syncRecentJoiningsGentle({ session, rootId, monthKey }),
-        4500,
-        null
-      );
-    }
+    const pvChanged = livePv > 0 && Math.abs(livePv - prevMacroPv) > 0.05;
+    const hasGap = livePv > 0 && (prevState !== 'VERIFIED' || Math.abs(livePv - prevProcessedPv) > 0.05);
 
     let deltaTriggered = false;
     /* SMART_FAST_DELTA_TRIGGER */
@@ -642,19 +581,95 @@ exports.liveCheckLifelines = async (req, res) => {
       deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: exactSelfPv });
     }
 
-    return sendSafe(res, 200, {
+    const responsePayload = {
       success: true,
       hasSession: true,
       sessionExpired: false,
       totalPv: livePv,
       selfPv: exactSelfPv,
       selfAmt: exactSelfAmt,
-      newJoiningsDetected: ((joiningsResult && joiningsResult.newJoinings) || 0) + (backfilledJoinings || 0),
+      newJoiningsDetected: 0,
       pvChanged,
       hasGap,
       deltaTriggered,
       checkedAt: new Date().toISOString()
-    });
+    };
+    liveCheckResultCache.set(cacheKey, { at: Date.now(), payload: responsePayload });
+    if (liveCheckResultCache.size > 2000) liveCheckResultCache.clear();
+
+    // Send instant response first; persist macro PV updates & joining checks asynchronously
+    sendSafe(res, 200, responsePayload);
+
+    (async () => {
+      if (livePv > 0 && sequelize) {
+        await sequelize.query(
+          `UPDATE rcm_sync_state
+              SET macro_pv = :macroPv,
+                  residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+                  state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+                  updated_at = :now
+            WHERE owner_id = :owner AND month_key = :monthKey`,
+          { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
+        ).catch(() => {});
+
+        if (RcmMonthlyTurnoverHistory) {
+          const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
+          const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
+          if (monthCol) {
+            const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
+            const hist = await RcmMonthlyTurnoverHistory.findOne({
+              where: { buyer_id: Number(rootId), [monthCol]: monthVal }
+            }).catch(() => null);
+            if (hist) {
+              await hist.update({
+                total_pv: livePv,
+                ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
+                updated_at: new Date()
+              }).catch(() => {});
+            }
+          }
+        }
+      }
+
+      if (DownlineNode && (pvChanged || exactSelfPv > 0 || exactSelfAmt > 0)) {
+        await DownlineNode.update(
+          {
+            ...(livePv > 0 ? { total_group_pv: livePv } : {}),
+            ...(exactSelfPv > 0 ? { self_pv: exactSelfPv, current_pv: exactSelfPv } : {}),
+            ...(exactSelfAmt > 0 ? { repurchase_amt: exactSelfAmt, self_repurchase_amt: exactSelfAmt } : {}),
+            month_key: monthKey,
+            last_synced_at: new Date()
+          },
+          { where: { buyer_id: Number(rootId) } }
+        ).catch(() => {});
+
+        if (Array.isArray(directKidsSnap) && directKidsSnap.length > 0) {
+          await Promise.all(
+            directKidsSnap
+              .filter((kid) => kid && kid.id)
+              .map((kid) =>
+                DownlineNode.update(
+                  { total_group_pv: round2(kid.groupPv || 0), month_key: monthKey, last_synced_at: new Date() },
+                  { where: { buyer_id: Number(kid.id), root_buyer_id: Number(rootId) } }
+                ).catch(() => {})
+              )
+          );
+        }
+
+        if (pvChanged) {
+          invalidateTree(rootId, { keepResponseCache: false });
+        }
+      }
+
+      if (String(req.query.checkJoinings || '') === '1' && alertService && typeof alertService.syncCurrentMonthJoiningAlerts === 'function') {
+        await withTimeout(alertService.syncCurrentMonthJoiningAlerts(rootId, monthKey), 3500, 0);
+      }
+      if ((String(req.query.checkJoinings || '') === '1' || pvChanged) && typeof rcmGroupScraper.syncRecentJoiningsGentle === 'function') {
+        await withTimeout(rcmGroupScraper.syncRecentJoiningsGentle({ session, rootId, monthKey }), 4500, null);
+      }
+    })().catch((bgErr) => console.warn('[LIVE-CHECK BG WARN]:', bgErr.message));
+
+    return undefined;
   } catch (error) {
     console.warn('Error in liveCheckLifelines:', error.message);
     return sendSafe(res, 200, {

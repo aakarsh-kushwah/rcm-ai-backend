@@ -30,6 +30,7 @@ const { allowedOrigins } = require("./config/cors");
 const { globalLimiter, getClientIp } = require("./middleware/rateLimiter");
 const { metricsMiddleware, metricsHandler } = require("./middleware/metrics");
 const { initClosingCronJobs, stopClosingCronJobs } = require("./services/closingCronService");
+const { initPvWatcher, stopPvWatcher } = require("./services/pvWatcherService");
 
 // ============================================================
 // ⚙️ CONFIG
@@ -452,7 +453,13 @@ const startServer = async () => {
         await attachSocketRedisAdapter();
 
         // Initialize automated Month-End Closing Snapshot scheduler (23:30 & 23:58 IST + 1st day 06:00 IST)
-        initClosingCronJobs();
+        const serverRole = String(process.env.SERVER_ROLE || "all").toLowerCase();
+        if (serverRole !== "api") {
+            initClosingCronJobs();
+            initPvWatcher();
+        } else {
+            console.log("? [SERVER_ROLE=api] Running lean API-only mode (background crons & PV watcher offloaded to worker).");
+        }
 
         if (!healthTimer) {
             healthTimer = setInterval(checkDb, DB_HEALTH_INTERVAL_MS);
@@ -497,6 +504,7 @@ const shutdown = async (signal, exitCode = 0, { drain = true } = {}) => {
 
     try {
         stopClosingCronJobs();
+        stopPvWatcher();
 
         if (healthTimer) {
             clearInterval(healthTimer);

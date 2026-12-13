@@ -31,6 +31,7 @@ const { emitProgress } = require('../services/socketService');
 const { issueToken, revokeToken, allowAttempt, clearAttempts } = require('../services/lifelinesAuth');
 const activeView = require('../services/rcmActiveView');
 const { runMonthEndClosingJob, syncSingleRootSnapshot } = require('../services/closingCronService');
+const postSyncSnapshotCooldown = new Map();
 
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
@@ -168,16 +169,82 @@ function removeSessionSafely(buyerId) {
   return null;
 }
 
+async function fetchInstantLoginMacro(session, buyerId, timeoutMs = 3500) {
+  const { month, year } = getIstYearMonth();
+  let cachedName = '';
+  let cachedTotalPv = 0;
+  let cachedSelfPv = 0;
+  let cachedPin = '';
+  try {
+    const idRows = await select(
+      'SELECT name, curr_pin, highest_pin, photo_url, kyc_status, join_date, proposer_id, proposer_name, sponsor_id, sponsor_name FROM rcm_identities WHERE buyer_id = :id LIMIT 1',
+      { id: Number(buyerId) }
+    ).catch(() => []);
+    const stRows = await select(
+      'SELECT macro_pv FROM rcm_sync_state WHERE owner_id = :id ORDER BY updated_at DESC LIMIT 1',
+      { id: Number(buyerId) }
+    ).catch(() => []);
+    if (idRows[0]) {
+      cachedName = idRows[0].name || '';
+      cachedPin = idRows[0].curr_pin || idRows[0].highest_pin || '';
+    }
+    if (stRows[0]) {
+      cachedTotalPv = safeNumber(stRows[0].macro_pv, 0);
+    }
+  } catch {}
+
+  const liveSnap = await withTimeout(
+    typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
+      ? rcmGroupScraper.fetchPvOnlyFull(session, buyerId, month, year)
+      : Promise.resolve({ ok: false }),
+    timeoutMs,
+    { ok: false }
+  );
+
+  const totalPv = liveSnap?.ok ? round2(liveSnap.groupPv || 0) : cachedTotalPv;
+  const selfPv = liveSnap?.ok ? round2(liveSnap.selfPv || 0) : cachedSelfPv;
+  const name = cachedName || `Associate #${buyerId}`;
+  const pin = cachedPin || 'ASSOCIATE BUYER';
+
+  return {
+    buyerId,
+    associateName: name,
+    currPin: pin,
+    maxPin: pin,
+    pinLevel: pin,
+    totalPv,
+    selfPv,
+    directLegs: [],
+    identity: {
+      name,
+      curr_pin: pin,
+      highest_pin: pin,
+      buyer_id: buyerId
+    }
+  };
+}
 async function fetchMacroSafe(session, buyerId) {
   if (typeof rcmGroupScraper.fetchMacroPvAndProfile === 'function') {
     return await rcmGroupScraper.fetchMacroPvAndProfile(session, buyerId);
   }
   if (typeof rcmGroupScraper.syncOverviewFast === 'function') {
+    // Instant login path: return quickly with live PV + DB cache, run full overview in background
+    if (session && session._instantLogin) {
+      setImmediate(() => {
+        rcmGroupScraper.syncOverviewFast({
+          session,
+          buyerId,
+          month: getIstYearMonth().month,
+          year: getIstYearMonth().year
+        }).then(() => invalidateTree(buyerId)).catch(() => {});
+      });
+      return await fetchInstantLoginMacro(session, buyerId, 3200);
+    }
     const overview = await rcmGroupScraper.syncOverviewFast({
       session,
       buyerId,
-      month: new Date().getMonth() + 1,
-      year: new Date().getFullYear()
+      month: getIstYearMonth().month,
+      year: getIstYearMonth().year
     });
     return {
       identity: {
@@ -221,6 +288,15 @@ const activeBackgroundCrawls = new Set();
 const MAX_CONCURRENT_CRAWLS = 2;
 
 function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
+  if (String(process.env.OFFLOAD_CRAWLS_TO_WORKER || '').toLowerCase() === 'true') {
+    try {
+      const sessSvc = require('./rcmSessionService');
+      if (sessSvc && typeof sessSvc.bumpSessionCheckNow === 'function') {
+        sessSvc.bumpSessionCheckNow(buyerId).catch(() => {});
+      }
+    } catch {}
+    return true;
+  }
   const crawlKey = String(buyerId);
   if (activeBackgroundCrawls.has(crawlKey)) return false;
   if (activeBackgroundCrawls.size >= MAX_CONCURRENT_CRAWLS) return false;
@@ -228,8 +304,16 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   setImmediate(async () => {
     try {
       await scrapeGroupSafe(session, buyerId, macroInfo);
-      if (typeof syncSingleRootSnapshot === 'function') {
-        await syncSingleRootSnapshot(buyerId).catch(() => {});
+      if (typeof syncSingleRootSnapshot === 'function' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
+        const snapKey = String(buyerId);
+        const lastSnapAt = postSyncSnapshotCooldown.get(snapKey) || 0;
+        if (Date.now() - lastSnapAt > 6 * 60 * 60 * 1000) {
+          postSyncSnapshotCooldown.set(snapKey, Date.now());
+          const snapTimer = setTimeout(() => {
+            syncSingleRootSnapshot(buyerId).catch(() => {});
+          }, 25000);
+          if (typeof snapTimer.unref === 'function') snapTimer.unref();
+        }
       }
     } catch (err) {
       console.error('[BACKGROUND CRAWL ERROR]:', err.message);
@@ -259,8 +343,8 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
       buyerId,
       directLegs: macroInfo?.legs || macroInfo?.directLegs || [],
       knownMacroPv: firstDefined(macroInfo?.totalPv, macroInfo?.total_pv, 0),
-      month: new Date().getMonth() + 1,
-      year: new Date().getFullYear(),
+      month: getIstYearMonth().month,
+      year: getIstYearMonth().year,
       forceFullCrawl: null,
       onComplete: ({ phase, count, isComplete, error }) => {
         invalidateTree(buyerId);
@@ -366,6 +450,21 @@ function parseLegLetter(value) {
   return m ? m[1].toUpperCase() : null;
 }
 
+function getIstYearMonth(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit'
+    }).formatToParts(d);
+    const year = Number(parts.find((p) => p.type === 'year')?.value);
+    const month = Number(parts.find((p) => p.type === 'month')?.value);
+    if (year && month) return { year, month };
+  } catch {}
+  const ist = new Date(d.getTime() + 19800000);
+  return { year: ist.getUTCFullYear(), month: ist.getUTCMonth() + 1 };
+}
 const monthKeyOf = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}`;
 const monthLabelOf = (d) => d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
 
@@ -417,9 +516,11 @@ function resolveEffectiveJoinDate(identity = {}, node = null) {
 }
 
 function getCurrentAndClosedMonthKeys() {
-  const now = new Date();
-  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  return { currentKey: monthKeyOf(now), closedKey: monthKeyOf(prev) };
+  const { year, month } = getIstYearMonth(new Date());
+  const currentKey = `${year}${String(month).padStart(2, '0')}`;
+  const prev = new Date(Date.UTC(year, month - 2, 1));
+  const closedKey = `${prev.getUTCFullYear()}${String(prev.getUTCMonth() + 1).padStart(2, '0')}`;
+  return { currentKey, closedKey };
 }
 
 function resolveRoot(req, res, suppliedRoot) {
@@ -889,6 +990,13 @@ function isGraphStale(entry) {
   return entry.seq !== graphInvalidationSeq || Date.now() - entry.at >= GRAPH_TTL_MS;
 }
 
+// PREWARM_GLOBAL_GRAPH_ON_BOOT: warm tree graph shortly after server boot so first /overview never cold-timeouts
+setTimeout(() => {
+  if (!globalGraph && !globalGraphInflight) {
+    refreshGlobalGraph().catch(() => {});
+  }
+}, 2500);
+
 function triggerBackgroundRefresh() {
   if (globalGraphInflight || graphRefreshTimer) return;
   const now = Date.now();
@@ -1068,22 +1176,27 @@ async function loadTree(rootId, { fresh = false } = {}) {
   return startTreeBuild(key, rootId, false);
 }
 
-function invalidateTree(rootId) {
+let lastBgGraphRefreshAt = 0;
+function invalidateTree(rootId, opts = {}) {
   graphInvalidationSeq += 1;
   if (rootId !== undefined && rootId !== null) {
-    invalidateResponseCache(rootId);
+    if (!opts.keepResponseCache) invalidateResponseCache(rootId);
   } else {
     treeCache.clear();
     pastTreeCache.clear();
-    invalidateResponseCache();
+    if (!opts.keepResponseCache) invalidateResponseCache();
   }
-  if (globalGraph) triggerBackgroundRefresh();
+  const now = Date.now();
+  if (globalGraph && now - lastBgGraphRefreshAt > 60000) {
+    lastBgGraphRefreshAt = now;
+    triggerBackgroundRefresh();
+  }
 }
 
-if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test') {
+if (process.env.LIFELINES_WARM_GRAPH !== 'false' && process.env.NODE_ENV !== 'test' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
   const warmTimer = setTimeout(() => {
     refreshGlobalGraph().catch((err) => console.warn('[GRAPH WARM NOTICE]:', err.message));
-  }, 3000);
+  }, 15000);
   if (typeof warmTimer.unref === 'function') warmTimer.unref();
 }
 
@@ -1714,7 +1827,7 @@ async function buildSubtreeOverview({
 
   const [historyRows, historicalSnapshot, identityMap, recentJoinMap] = await Promise.all([
     isRoot
-      ? fetchTurnoverRows(focusNum, Math.max(historyMonths, 12)).catch(() => [])
+      ? withTimeout(fetchTurnoverRows(focusNum, Math.max(historyMonths, 12)).catch(() => []), 3000, [])
       : Promise.resolve([]),
     isViewingPastMonth && isRoot
       ? loadHistoricalMonthData(rootId, cleanRequestedMonth).catch(() => null)

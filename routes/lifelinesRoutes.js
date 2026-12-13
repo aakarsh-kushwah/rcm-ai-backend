@@ -80,7 +80,7 @@ function safe(handlerName, fallbackAliases = []) {
 // 3. ENTERPRISE GUARDS: Request Timeout, Anti-Cache & Param Sanitization
 // ---------------------------------------------------------------------------
 const routeTimeout = (ms = 18000) => (req, res, next) => {
-  res.setTimeout(ms, () => {
+  const timer = setTimeout(() => {
     if (!res.headersSent && !res.writableEnded) {
       res.status(504).json({
         success: false,
@@ -88,7 +88,10 @@ const routeTimeout = (ms = 18000) => (req, res, next) => {
         message: 'Downline operation timed out under heavy load. Please retry.'
       });
     }
-  });
+  }, ms);
+  const clear = () => clearTimeout(timer);
+  res.on('finish', clear);
+  res.on('close', clear);
   next();
 };
 
@@ -118,7 +121,7 @@ router.param('buyerId', (req, res, next, idVal) => {
 // ---------------------------------------------------------------------------
 // 4. PUBLIC TIER (Portal Sync & Auth Initialization)
 // ---------------------------------------------------------------------------
-router.post('/sync', routeTimeout(25000), safe('syncLifelines'));
+router.post('/sync', routeTimeout(45000), safe('syncLifelines'));
 
 // ---------------------------------------------------------------------------
 // 4B. ADMIN TIER (Admin JWT + Role Check — MUST stay above buyer authMiddleware)
@@ -133,24 +136,24 @@ router.use(authMiddleware);
 // --- Session, Live Check & Real-Time Sync Status ---
 router.post('/logout', safe('logoutLifelines'));
 router.post('/credentials/save', saveLifelineCredential);
-router.get('/live-check/:buyerId', routeTimeout(8000), safe('liveCheckLifelines'));
-router.get('/live-check', routeTimeout(8000), safe('liveCheckLifelines'));
+router.get('/live-check/:buyerId', routeTimeout(22000), safe('liveCheckLifelines'));
+router.get('/live-check', routeTimeout(22000), safe('liveCheckLifelines'));
 router.get('/status/:buyerId', safe('getSyncStatus'));
 router.get('/status', safe('getSyncStatus'));
 
 // --- Core Overview, Member Full Overview & Active Builders ---
-router.get('/overview/:buyerId', routeTimeout(15000), safe('getLifelinesOverview', ['getOverview']));
-router.get('/overview', routeTimeout(15000), safe('getLifelinesOverview', ['getOverview']));
-router.get('/member-overview/:buyerId', routeTimeout(15000), safe('getMemberOverview', ['getLifelinesOverview']));
-router.get('/member-overview', routeTimeout(15000), safe('getMemberOverview', ['getLifelinesOverview']));
-router.get('/active-builders/:buyerId', routeTimeout(15000), safe('getActiveBuilders'));
-router.get('/active-builders', routeTimeout(15000), safe('getActiveBuilders'));
-router.get('/active-purchasers/:buyerId', routeTimeout(15000), safe('getActivePurchasers', ['activePurchasers']));
-router.get('/active-purchasers', routeTimeout(15000), safe('getActivePurchasers', ['activePurchasers']));
+router.get('/overview/:buyerId', routeTimeout(35000), safe('getLifelinesOverview', ['getOverview']));
+router.get('/overview', routeTimeout(35000), safe('getLifelinesOverview', ['getOverview']));
+router.get('/member-overview/:buyerId', routeTimeout(35000), safe('getMemberOverview', ['getLifelinesOverview']));
+router.get('/member-overview', routeTimeout(35000), safe('getMemberOverview', ['getLifelinesOverview']));
+router.get('/active-builders/:buyerId', routeTimeout(35000), safe('getActiveBuilders'));
+router.get('/active-builders', routeTimeout(35000), safe('getActiveBuilders'));
+router.get('/active-purchasers/:buyerId', routeTimeout(35000), safe('getActivePurchasers', ['activePurchasers']));
+router.get('/active-purchasers', routeTimeout(35000), safe('getActivePurchasers', ['activePurchasers']));
 
 // --- Recent Team Joinings Tracker (Current + Past Months History, Leg Breakdown) ---
-router.get('/new-joinings/:buyerId', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
-router.get('/new-joinings', routeTimeout(15000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
+router.get('/new-joinings/:buyerId', routeTimeout(35000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
+router.get('/new-joinings', routeTimeout(35000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 
 router.get('/alerts/:buyerId', routeTimeout(10000), safe('getGroupAlerts'));
 router.get('/alerts', routeTimeout(10000), safe('getGroupAlerts'));
