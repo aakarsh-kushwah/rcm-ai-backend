@@ -178,13 +178,20 @@ exports.getLifelinesOverview = async (req, res) => {
     const isPastReq = Boolean(cleanReq && cleanReq !== currentKey);
 
     const forceRefresh = isForceRefreshReq(req);
-    const [tree, liveSummary] = await Promise.all([
-      loadTree(rootId, { fresh: forceRefresh }),
+    const OVERVIEW_COLD_SOFT_MS = 2500;
+    const treePromise = loadTree(rootId, { fresh: forceRefresh });
+    let settledTree = null;
+    let treeTimedOut = false;
+    const [raceTree, liveSummary] = await Promise.all([
+      Promise.race([
+        treePromise.then((t) => { settledTree = t; return t; }),
+        new Promise((resolve) => setTimeout(() => { treeTimedOut = true; resolve(null); }, OVERVIEW_COLD_SOFT_MS))
+      ]),
       (async () => {
         if (isPastReq) return { exists: false };
         try {
           if (activeView && typeof activeView.getSummary === 'function') {
-            return await withTimeout(activeView.getSummary(rootId, currentKey), 4000, { exists: false });
+            return await withTimeout(activeView.getSummary(rootId, currentKey), 3500, { exists: false });
           }
         } catch (err) {
           console.warn('[ACTIVE VIEW LOAD NOTICE]:', err.message);
@@ -192,6 +199,60 @@ exports.getLifelinesOverview = async (req, res) => {
         return { exists: false };
       })()
     ]);
+
+    const tree = settledTree || raceTree;
+    if (!tree) {
+      treePromise.catch(() => {});
+      const [idRows, stRows] = await Promise.all([
+        withTimeout(
+          select(
+            'SELECT buyer_id, name, curr_pin, highest_pin, photo_url, kyc_status, join_date FROM rcm_identities WHERE buyer_id = :id LIMIT 1',
+            { id: Number(rootId) }
+          ).catch(() => []),
+          1500,
+          []
+        ),
+        withTimeout(
+          select(
+            'SELECT macro_pv, verified_amt, total_members, inactive_members, terminated_members, buyers FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
+            { id: Number(rootId), mk: cleanReq || currentKey }
+          ).catch(() => []),
+          1500,
+          []
+        )
+      ]);
+      const idRow = idRows[0] || {};
+      const stRow = stRows[0] || {};
+      const fallbackPv = round2(Math.max(safeNumber(liveSummary?.totalGroupPv, 0), safeNumber(stRow.macro_pv, 0)));
+      const crawlSt = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
+      return sendSafe(res, 200, {
+        success: true,
+        warming: treeTimedOut,
+        data: {
+          buyerId: Number(rootId),
+          associateName: idRow.name || `Associate #${rootId}`,
+          currPin: idRow.curr_pin || idRow.highest_pin || 'ASSOCIATE BUYER',
+          highestPin: idRow.highest_pin || idRow.curr_pin || 'ASSOCIATE BUYER',
+          photoUrl: idRow.photo_url || null,
+          kycStatus: idRow.kyc_status || null,
+          joinDate: idRow.join_date || null,
+          selectedMonthKey: cleanReq || currentKey,
+          isViewingPastMonth: isPastReq,
+          totalPv: fallbackPv,
+          totalGroupPv: fallbackPv,
+          selfPv: round2(safeNumber(liveSummary?.selfPv, 0)),
+          repurchaseAmt: round2(Math.max(safeNumber(liveSummary?.repurchaseAmt, 0), safeNumber(stRow.verified_amt, 0))),
+          totalMembers: safeNumber(stRow.total_members, 0),
+          activeMembersCount: safeNumber(stRow.buyers, 0),
+          inactiveMembersCount: safeNumber(stRow.inactive_members, 0),
+          terminatedMembersCount: safeNumber(stRow.terminated_members, 0),
+          directLegs: [],
+          monthlyHistory: [],
+          recentJoinings: [],
+          crawl: { running: Boolean(crawlSt?.running || treeTimedOut) }
+        }
+      });
+    }
 
     if (res.headersSent || res.writableEnded) return undefined;
 

@@ -304,7 +304,7 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   setImmediate(async () => {
     try {
       await scrapeGroupSafe(session, buyerId, macroInfo);
-      if (typeof syncSingleRootSnapshot === 'function' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
+      if (typeof syncSingleRootSnapshot === 'function' && String(process.env.ENABLE_POST_SYNC_SNAPSHOT || 'false').toLowerCase() === 'true' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
         const snapKey = String(buyerId);
         const lastSnapAt = postSyncSnapshotCooldown.get(snapKey) || 0;
         if (Date.now() - lastSnapAt > 6 * 60 * 60 * 1000) {

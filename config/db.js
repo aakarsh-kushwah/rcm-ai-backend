@@ -123,8 +123,7 @@ const sequelize = new Sequelize(DB_NAME, DB_USER, DB_PASS, {
     ssl: buildSslConfig(),
     enableKeepAlive: true,
     keepAliveInitialDelay: 10000,
-    connectTimeout: connectTimeoutMs,
-    readTimeout: connectTimeoutMs
+    connectTimeout: connectTimeoutMs
   },
 
   retry: {
