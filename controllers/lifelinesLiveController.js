@@ -341,7 +341,7 @@ exports.getLiveSummary = async (req, res) => {
             const refreshRes = startRefresh(rootId, session, {
               knownMacroPv: live.livePv || num(summary?.macroPv, 0),
               includeStructure: true,
-              forceFullCrawl: false,
+              forceFullCrawl: truthy(req.query.forceFullCrawl),
               bypassCooldown: force
             });
             live.refreshing = refreshRes.refreshing;

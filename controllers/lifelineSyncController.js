@@ -510,7 +510,8 @@ exports.liveCheckLifelines = async (req, res) => {
     const monthKey = `${year}${String(month).padStart(2, '0')}`;
     const yearMonth = `${year}-${String(month).padStart(2, '0')}`;
 
-    const forceLiveCheck = String(req.query.force || '') === '1' || String(req.query.checkJoinings || '') === '1';
+    const forceFullCrawl = String(req.query.forceFullCrawl || '') === '1';
+    const forceLiveCheck = forceFullCrawl || String(req.query.force || '') === '1' || String(req.query.checkJoinings || '') === '1';
     const cacheKey = `${rootId}:${monthKey}`;
     const cachedLive = liveCheckResultCache.get(cacheKey);
     if (!forceLiveCheck && cachedLive && Date.now() - cachedLive.at < LIVE_CHECK_FRESH_MS) {
@@ -577,8 +578,8 @@ exports.liveCheckLifelines = async (req, res) => {
 
     let deltaTriggered = false;
     /* SMART_FAST_DELTA_TRIGGER */
-    if (pvChanged || hasGap) {
-      deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: exactSelfPv });
+    if (forceFullCrawl || pvChanged || hasGap) {
+      deltaTriggered = triggerBackgroundDeltaCrawl(session, rootId, { totalPv: livePv, selfPv: exactSelfPv, forceFullCrawl });
     }
 
     const responsePayload = {
@@ -620,10 +621,25 @@ exports.liveCheckLifelines = async (req, res) => {
             const hist = await RcmMonthlyTurnoverHistory.findOne({
               where: { buyer_id: Number(rootId), [monthCol]: monthVal }
             }).catch(() => null);
+            const legAPvSnap = Array.isArray(directKidsSnap) && directKidsSnap[0] ? round2(directKidsSnap[0].groupPv || 0) : null;
+            const legBPvSnap = Array.isArray(directKidsSnap) && directKidsSnap[1] ? round2(directKidsSnap[1].groupPv || 0) : null;
+            const turnPatch = {
+              total_group_pv: livePv,
+              ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
+              ...(legAPvSnap !== null ? { leg_a_pv: legAPvSnap } : {}),
+              ...(legBPvSnap !== null ? { leg_b_pv: legBPvSnap } : {}),
+              updated_at: new Date()
+            };
             if (hist) {
-              await hist.update({
-                total_pv: livePv,
-                ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
+              await hist.update(turnPatch).catch(() => {});
+            } else {
+              await RcmMonthlyTurnoverHistory.create({
+                buyer_id: Number(rootId),
+                [monthCol]: monthVal,
+                self_pv: liveSelfPv > 0 ? liveSelfPv : 0,
+                leg_a_pv: legAPvSnap || 0,
+                leg_b_pv: legBPvSnap || 0,
+                total_group_pv: livePv,
                 updated_at: new Date()
               }).catch(() => {});
             }

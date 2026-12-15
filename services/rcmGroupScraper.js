@@ -59,7 +59,7 @@ try {
 }
 
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
-const DOWNLINE_API_URL = `${ECOM_BASE}/user/downline/get-distributor-downline`;
+const DOWNLINE_API_URL = `${ECOM_BASE}/user/profile/get-distributor-downline`;
 const DIST_INFO_URL = `${ECOM_BASE}/user/profile/get-distributor-info`;
 const PERSONAL_INFO_URL = `${ECOM_BASE}/user/profile/get-personal-info`;
 const USER_DATA_URL = `${ECOM_BASE}/user/cart/user-data`;
@@ -71,20 +71,20 @@ const envNum = (key, fallback) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-const CRAWL_CONCURRENCY = Math.max(1, Math.min(5, envNum('RCM_CRAWL_CONCURRENCY', 3)));
-const NODE_DELAY_MIN_MS = Math.max(50, envNum('RCM_NODE_DELAY_MIN_MS', 80));
-const NODE_DELAY_MAX_MS = Math.max(NODE_DELAY_MIN_MS, envNum('RCM_NODE_DELAY_MAX_MS', 200));
+const CRAWL_CONCURRENCY = Math.max(1, Math.min(16, envNum('RCM_CRAWL_CONCURRENCY', 10)));
+const NODE_DELAY_MIN_MS = Math.max(5, envNum('RCM_NODE_DELAY_MIN_MS', 10));
+const NODE_DELAY_MAX_MS = Math.max(NODE_DELAY_MIN_MS, envNum('RCM_NODE_DELAY_MAX_MS', 25));
 const FETCH_TRIES = Math.max(1, Math.min(5, envNum('RCM_FETCH_TRIES', 3)));
 const BACKOFF_STEP_MS = Math.max(250, envNum('RCM_BACKOFF_STEP_MS', 600));
 
-const GAP_START_MS = Math.max(60, envNum('RCM_GAP_START_MS', 110));
-const GAP_MIN_MS = Math.max(50, envNum('RCM_GAP_MIN_MS', 70));
+const GAP_START_MS = Math.max(10, envNum('RCM_GAP_START_MS', 25));
+const GAP_MIN_MS = Math.max(10, envNum('RCM_GAP_MIN_MS', 15));
 const GAP_MAX_MS = Math.max(1000, envNum('RCM_GAP_MAX_MS', 3500));
 const SKELETON_WORKERS = Math.max(1, Math.min(6, envNum('RCM_SKELETON_WORKERS', 4)));
 const PV_PAGE_SIZE = Math.max(10, Math.min(50, envNum('RCM_PV_PAGE_SIZE', 25)));
 const MAX_PV_PAGES = Math.max(100, envNum('RCM_MAX_PV_PAGES', 5000));
 const MONEY_EPS = 0.05;
-const DELTA_SCAN_LIMIT = Math.max(100, Math.min(3000, envNum('RCM_DELTA_SCAN_LIMIT', 800)));
+const DELTA_SCAN_LIMIT = Math.max(100, Math.min(20000, envNum('RCM_DELTA_SCAN_LIMIT', 5000)));
 
 const STREAM_BATCH_SIZE = 25;
 const STREAM_FLUSH_MS = 1000;
@@ -94,7 +94,8 @@ const MAX_VIEW_ROWS = Math.max(1000, envNum('RCM_MAX_VIEW_ROWS', 25000));
 const MAX_RATIOS = Math.max(100, envNum('RCM_MAX_RATIOS', 2000));
 const MAX_NESTED_SET_NODES = Math.max(5000, envNum('RCM_MAX_NESTED_SET_NODES', 150000));
 const MAX_SKELETON_MS = Math.max(15000, envNum('RCM_MAX_SKELETON_MS', 240000));
-const MAX_STRUCTURE_MS = Math.max(15000, envNum('RCM_MAX_STRUCTURE_MS', 240000));
+const MAX_STRUCTURE_MS = Math.max(15000, envNum('RCM_MAX_STRUCTURE_MS', 600000));
+const MAX_FULL_STRUCTURE_MS = Math.max(MAX_STRUCTURE_MS, envNum('RCM_FULL_STRUCTURE_MS', 7200000));
 const MAX_ACTIVE_CRAWL_ENTRIES = 2000;
 
 const activeCrawls = new Map();
@@ -945,6 +946,7 @@ async function upsertTurnoverHistorySafe({ buyerId, yearMonth, totalPv, selfPv, 
       buyer_id: Number(buyerId),
       [monthCol]: monthVal,
       total_pv: round2(totalPv),
+      total_group_pv: round2(totalPv),
       self_pv: round2(selfPv),
       leg_a_pv: round2(legAPv),
       leg_b_pv: round2(legBPv),
@@ -1324,6 +1326,26 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
     fetchVolumeTable(session, buyerId, prevMonth, prevYear),
     fetchDistributorInfo(session, buyerId)
   ]);
+
+  if (directLegs.length === 0 && Array.isArray(currentRows) && currentRows.length > 0) {
+    directLegs = currentRows
+      .map((r, index) => {
+        const id = getRawId(r);
+        if (!id || String(id) === String(buyerId)) return null;
+        return {
+          distno: String(id),
+          name: sanitizeName(r.dist_name || r.name || r.title) || `Associate #${id}`,
+          status: normalizeNumericStatus(r),
+          statusLabel: normalizeNumericStatus(r) === 1 ? 'ACTIVE' : 'TERMINATED',
+          kyc_status: r.kyc_status || 'A',
+          self_pv: parseNum(r.self_pv ?? r.current_pv ?? 0),
+          repurchase_amt: parseNum(r.repurchase_amt ?? r.amt ?? 0),
+          leg: r.leg || legLabel(index),
+          parsed: null
+        };
+      })
+      .filter(Boolean);
+  }
 
   const associateName = profile.name || `Associate #${buyerId}`;
   const pinLevel = profile.curr_pin || 'ASSOCIATE BUYER';
@@ -1870,6 +1892,7 @@ async function runSkeletonSync({
         deferredWork.push({
           type: 'amt',
           id: item.id,
+          groupPv: item.groupPv,
           selfPv,
           leg: item.leg,
           level: item.level,
@@ -1982,6 +2005,7 @@ async function runSkeletonSync({
             deferredWork.push({
               type: 'amt',
               id: k.id,
+              groupPv: leafSelf,
               selfPv: leafSelf,
               leg,
               level: item.level + 1,
@@ -2075,6 +2099,8 @@ async function runSkeletonSync({
       repurchase_amt: round2(info.amt),
       self_pv: finalPv,
       current_pv: finalPv,
+      total_group_pv: round2(Math.max(parseNum(item.groupPv), finalPv)),
+      level: Number(item.level || 0),
       status: dbStatus,
       terminated: dbStatus === 0 ? 1 : 0
     };
@@ -2184,6 +2210,31 @@ async function runSkeletonSync({
             rows: slice,
             deleteStale: i === 0 && isExactVerified && !useDeltaCheckpoints && allViewList.length <= MAX_VIEW_ROWS
           });
+        }
+      }
+      if (useDeltaCheckpoints && sequelize) {
+        const aggRows = await dbRetry(
+          () =>
+            sequelize.query(
+              `SELECT COUNT(*) AS buyers_cnt,
+                      SUM(CASE WHEN amt_known = 1 THEN 1 ELSE 0 END) AS amt_done_cnt,
+                      COALESCE(SUM(amt), 0) AS total_amt
+                 FROM rcm_active_view
+                WHERE owner_id = :owner AND month_key = :monthKey`,
+              {
+                replacements: { owner: Number(root), monthKey },
+                type: sequelize.QueryTypes.SELECT
+              }
+            ),
+          2,
+          200
+        ).catch(() => []);
+        const agg = aggRows?.[0];
+        if (agg && Number(agg.buyers_cnt || 0) > sk.buyers) {
+          sk.buyers = Number(agg.buyers_cnt || 0);
+          sk.amountsDone = Number(agg.amt_done_cnt || 0);
+          sk.verifiedAmt = round2(parseNum(agg.total_amt));
+          refresh();
         }
       }
       await activeView.saveSyncState({ ownerId: root, monthKey, sk });
@@ -2522,7 +2573,12 @@ async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT, excludeLegI
         if (depth === 0 && excludeLegIds && excludeLegIds.has(id)) continue;
         seenNodes.add(id);
 
-        if (Number(r.status) === 0) continue;
+        if (Number(r.status) === 0) {
+          if (Number(r.children_count || 0) > 0 && frontier.length < 3000) {
+            frontier.push(id);
+          }
+          continue;
+        }
 
         const ckpt = ckptMap ? ckptMap.get(id) : null;
         const cntMismatch = ckpt && Number(r.children_count || 0) !== Number(ckpt.memberCnt || 0) ? 0 : 1;
@@ -2577,6 +2633,7 @@ async function runStructureCrawl({
   state.phase = fullTree ? 'STRUCTURE_INITIAL' : (hasDeepLegs ? 'STRUCTURE_PARTIAL_LEGS' : 'STRUCTURE_DELTA');
   const monthKey = buildMonthKey(month, year);
   const startedAtMs = Date.now();
+  const effectiveMaxStructureMs = fullTree ? MAX_FULL_STRUCTURE_MS : MAX_STRUCTURE_MS;
 
   const [ckptMap, ownerMeta] = await Promise.all([
     loadOwnerBranchCheckpoints(root, monthKey),
@@ -2628,7 +2685,7 @@ async function runStructureCrawl({
     }
 
     if (!node.deepBranch && scanned >= DELTA_SCAN_LIMIT) return;
-    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) return;
+    if (Date.now() - startedAtMs > effectiveMaxStructureMs) return;
     if (!node.deepBranch) scanned += 1;
     crawledBranchNodes.push(key);
 
@@ -2712,10 +2769,11 @@ async function runStructureCrawl({
           }
         }
 
-        if (parsed.status !== 0 && !visited.has(childId) && visited.size < MAX_NESTED_SET_NODES) {
+        if (!visited.has(childId) && visited.size < MAX_NESTED_SET_NODES) {
           const prevCkpt = ckptMap.get(childId);
           const memberCntChanged = Boolean(prevCkpt && Number(existingNode?.children_count || 0) !== Number(prevCkpt.memberCnt || 0));
-          if (childDeep || !existedBefore || memberCntChanged) {
+          const allowTerminatedTraverse = Boolean(fullTree || childDeep || !existedBefore || Number(existingNode?.children_count || 0) > 0);
+          if ((parsed.status !== 0 || allowTerminatedTraverse) && (fullTree || childDeep || !existedBefore || memberCntChanged || Number(existingNode?.children_count || 0) === 0)) {
             claimInFlightNodes([childId], root);
             queue.push({ distNo: childId, depth: node.depth + 1, deepBranch: childDeep });
           }
@@ -2731,11 +2789,34 @@ async function runStructureCrawl({
     }
   };
 
+  let lastLiveUiSyncAt = Date.now();
   while (queue.length > 0 && !aborted) {
     if (!fullTree && scanned >= DELTA_SCAN_LIMIT) break;
-    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) break;
+    if (Date.now() - startedAtMs > effectiveMaxStructureMs) break;
     const batch = queue.splice(0, CRAWL_CONCURRENCY);
     await Promise.all(batch.map(processNode));
+    if (Date.now() - lastLiveUiSyncAt >= 25000) {
+      lastLiveUiSyncAt = Date.now();
+      if (sequelize && typeof sequelize.query === 'function') {
+        sequelize.query(
+          `UPDATE rcm_sync_state s
+              JOIN (
+                SELECT COUNT(*) AS total_cnt,
+                       SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS term_cnt,
+                       SUM(CASE WHEN status <> 0 AND COALESCE(self_pv, 0) <= 0 AND COALESCE(repurchase_amt, 0) <= 0 THEN 1 ELSE 0 END) AS inact_cnt
+                  FROM rcm_downline_nodes
+                 WHERE root_buyer_id = :root
+              ) d ON 1=1
+              SET s.total_members = d.total_cnt,
+                  s.terminated_members = COALESCE(d.term_cnt, 0),
+                  s.inactive_members = COALESCE(d.inact_cnt, 0),
+                  s.updated_at = NOW()
+            WHERE s.owner_id = :root AND s.month_key = :monthKey`,
+          { replacements: { root: Number(root), monthKey } }
+        ).catch(() => {});
+      }
+      triggerCacheRefresh(root);
+    }
     await sleep(randomBetween(NODE_DELAY_MIN_MS, NODE_DELAY_MAX_MS));
   }
 

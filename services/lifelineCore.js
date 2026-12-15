@@ -345,7 +345,7 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
       knownMacroPv: firstDefined(macroInfo?.totalPv, macroInfo?.total_pv, 0),
       month: getIstYearMonth().month,
       year: getIstYearMonth().year,
-      forceFullCrawl: null,
+      forceFullCrawl: Boolean(macroInfo?.forceFullCrawl === true || String(process.env.FORCE_FULL_CRAWL || '').toLowerCase() === 'true'),
       onComplete: ({ phase, count, isComplete, error }) => {
         invalidateTree(buyerId);
         if (typeof emitProgress === 'function' && isComplete) {

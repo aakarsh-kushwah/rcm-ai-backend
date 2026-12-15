@@ -178,7 +178,7 @@ exports.getLifelinesOverview = async (req, res) => {
     const isPastReq = Boolean(cleanReq && cleanReq !== currentKey);
 
     const forceRefresh = isForceRefreshReq(req);
-    const OVERVIEW_COLD_SOFT_MS = 5500;
+    const OVERVIEW_COLD_SOFT_MS = 15000;
     const treePromise = loadTree(rootId, { fresh: forceRefresh });
     let settledTree = null;
     let treeTimedOut = false;
