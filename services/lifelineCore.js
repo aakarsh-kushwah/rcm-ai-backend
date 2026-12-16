@@ -287,6 +287,9 @@ async function fetchMacroSafe(session, buyerId) {
 const activeBackgroundCrawls = new Set();
 const MAX_CONCURRENT_CRAWLS = 2;
 
+const deltaCrawlGateMap = new Map();
+const DELTA_GATE_COOLDOWN_MS = Number(process.env.DELTA_GATE_COOLDOWN_MS || 15 * 60 * 1000);
+
 function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   if (String(process.env.OFFLOAD_CRAWLS_TO_WORKER || '').toLowerCase() === 'true') {
     try {
@@ -302,8 +305,66 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   if (activeBackgroundCrawls.size >= MAX_CONCURRENT_CRAWLS) return false;
   activeBackgroundCrawls.add(crawlKey);
   setImmediate(async () => {
+    let didMutate = false;
     try {
+      const forceSync = Boolean(macroInfo?.force || macroInfo?.forceFullCrawl);
+      const liveTotalPv = Number(firstDefined(macroInfo?.totalPv, macroInfo?.total_pv, 0)) || 0;
+      const liveSelfPv = Number(firstDefined(macroInfo?.selfPv, macroInfo?.self_pv, 0)) || 0;
+
+      if (!forceSync) {
+        const gateHit = deltaCrawlGateMap.get(crawlKey);
+        if (gateHit && Date.now() - gateHit.at < DELTA_GATE_COOLDOWN_MS) {
+          if (liveTotalPv <= 0 || (Math.abs(liveTotalPv - gateHit.totalPv) <= 0.05 && Math.abs(liveSelfPv - gateHit.selfPv) <= 0.05)) {
+            emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'completed', percent: 100, isComplete: true, message: 'Data is already up to date.' });
+            return;
+          }
+        }
+
+        const ym = getIstYearMonth();
+        const mKey = `${ym.year}${String(ym.month).padStart(2, '0')}`;
+        const [[stRow]] = await sequelize.query(
+          'SELECT macro_pv, processed_pv, buyers, updated_at FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
+          { replacements: { id: Number(buyerId), mk: mKey } }
+        ).catch(() => [[]]);
+        const [[rootRow]] = await sequelize.query(
+          'SELECT self_pv FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+          { replacements: { id: Number(buyerId) } }
+        ).catch(() => [[]]);
+
+        const dbMacroPv = Number(stRow?.macro_pv || 0);
+        const dbProcessedPv = Number(stRow?.processed_pv || 0);
+        const dbSelfPv = Number(rootRow?.self_pv || 0);
+
+        if (stRow && Number(stRow.buyers || 0) > 0 && liveTotalPv > 0) {
+          const pvSame = Math.abs(liveTotalPv - dbMacroPv) <= 0.05 && Math.abs(liveTotalPv - dbProcessedPv) <= 0.05;
+          const selfSame = Math.abs(liveSelfPv - dbSelfPv) <= 0.05;
+          if (pvSame && selfSame) {
+            deltaCrawlGateMap.set(crawlKey, { at: Date.now(), totalPv: liveTotalPv, selfPv: liveSelfPv });
+            if (deltaCrawlGateMap.size > 3000) deltaCrawlGateMap.clear();
+            emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'completed', percent: 100, isComplete: true, message: 'Data is already up to date.' });
+            return;
+          }
+        }
+
+        if (liveTotalPv > 0 && Math.abs(liveTotalPv - dbMacroPv) > 0.05) {
+          await sequelize.query(
+            `UPDATE rcm_sync_state
+                SET macro_pv = :macroPv,
+                    residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+                    state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+                    updated_at = NOW()
+              WHERE owner_id = :id AND month_key = :mk`,
+            { replacements: { macroPv: liveTotalPv, id: Number(buyerId), mk: mKey } }
+          ).catch(() => {});
+        }
+      }
+
+      didMutate = true;
       await scrapeGroupSafe(session, buyerId, macroInfo);
+      if (liveTotalPv > 0) {
+        deltaCrawlGateMap.set(crawlKey, { at: Date.now(), totalPv: liveTotalPv, selfPv: liveSelfPv });
+        if (deltaCrawlGateMap.size > 3000) deltaCrawlGateMap.clear();
+      }
       if (typeof syncSingleRootSnapshot === 'function' && String(process.env.ENABLE_POST_SYNC_SNAPSHOT || 'false').toLowerCase() === 'true' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
         const snapKey = String(buyerId);
         const lastSnapAt = postSyncSnapshotCooldown.get(snapKey) || 0;
@@ -327,7 +388,7 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
       } catch { /* ignore socket errors */ }
     } finally {
       activeBackgroundCrawls.delete(crawlKey);
-      invalidateTree(buyerId);
+      if (didMutate) invalidateTree(buyerId);
     }
   });
   return true;
@@ -546,23 +607,23 @@ const select = (sql, replacements = {}) =>
 // ---------------------------------------------------------------------------
 // Cache configuration
 // ---------------------------------------------------------------------------
-const GRAPH_TTL_MS = 5 * 60 * 1000;
-const GRAPH_MIN_RELOAD_MS = 5 * 1000;
-const GRAPH_FAIL_BACKOFF_MS = 15 * 1000;
-const TREE_TTL_MS = 3 * 60 * 1000;
-const PAST_TREE_TTL_MS = 3 * 60 * 1000;
+const GRAPH_TTL_MS = 6 * 60 * 60 * 1000;
+const GRAPH_MIN_RELOAD_MS = 30 * 1000;
+const GRAPH_FAIL_BACKOFF_MS = 60 * 1000;
+const TREE_TTL_MS = 6 * 60 * 60 * 1000;
+const PAST_TREE_TTL_MS = 12 * 60 * 60 * 1000;
 const EMPTY_TREE_RECHECK_MS = 10 * 1000;
 const FRESH_MISS_COOLDOWN_MS = 15 * 1000;
 const MAX_CACHED_TREES = Math.min(Math.max(Math.floor(safeNumber(process.env.LIFELINES_MAX_CACHED_TREES, 5)), 2), 20);
 const MAX_CACHED_PAST_TREES = 4;
 
 const RESPONSE_CACHE_MAX = 300;
-const SEARCH_CACHE_TTL_MS = 15 * 1000;
-const LIST_CACHE_TTL_MS = 30 * 1000;
-const HEAVY_CACHE_TTL_MS = 3 * 60 * 1000;
-const RECENT_JOIN_TTL_MS = 60 * 1000;
+const SEARCH_CACHE_TTL_MS = 60 * 1000;
+const LIST_CACHE_TTL_MS = 3 * 60 * 1000;
+const HEAVY_CACHE_TTL_MS = 15 * 60 * 1000;
+const RECENT_JOIN_TTL_MS = 5 * 60 * 1000;
 
-const IDENTITY_CACHE_TTL_MS = 2 * 60 * 1000;
+const IDENTITY_CACHE_TTL_MS = 30 * 60 * 1000;
 const IDENTITY_CACHE_MAX = 10000;
 const IDENTITY_BULK_THRESHOLD = 2000;
 
@@ -1187,6 +1248,7 @@ let lastBgGraphRefreshAt = 0;
 function invalidateTree(rootId, opts = {}) {
   graphInvalidationSeq += 1;
   if (rootId !== undefined && rootId !== null) {
+    treeCache.delete(String(rootId));
     if (!opts.keepResponseCache) invalidateResponseCache(rootId);
   } else {
     treeCache.clear();
@@ -1194,7 +1256,7 @@ function invalidateTree(rootId, opts = {}) {
     if (!opts.keepResponseCache) invalidateResponseCache();
   }
   const now = Date.now();
-  if (globalGraph && now - lastBgGraphRefreshAt > 60000) {
+  if (globalGraph && now - lastBgGraphRefreshAt > 30 * 60 * 1000) {
     lastBgGraphRefreshAt = now;
     triggerBackgroundRefresh();
   }
