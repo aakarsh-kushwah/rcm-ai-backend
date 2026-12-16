@@ -334,7 +334,7 @@ async function runWatcherTick() {
 
 function initPvWatcher() {
   if (watcherTimer) return;
-  if (String(process.env.ENABLE_PV_WATCHER || 'true').toLowerCase() === 'false') {
+  if (String(process.env.ENABLE_PV_WATCHER || 'false').toLowerCase() !== 'true') {
     console.log('?? [PV-WATCHER] Disabled via ENABLE_PV_WATCHER=false');
     return;
   }
