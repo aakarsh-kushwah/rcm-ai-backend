@@ -268,7 +268,7 @@ exports.getLifelinesOverview = async (req, res) => {
       const directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
         const lk = String(ch.leg || ch.root_leg || String.fromCharCode(65 + idx)).toUpperCase().replace(/^LEG\s*/, '').trim() || String.fromCharCode(65 + idx);
         const agg = legAggMap.get(lk) || {};
-        const legPv = round2(Math.max(safeNumber(ch.group_pv, 0), safeNumber(ch.total_pv, 0), safeNumber(ch.pv, 0), safeNumber(agg.pv_sum, 0)));
+        const _chPv = safeNumber(ch.group_pv, 0) > 0 ? safeNumber(ch.group_pv, 0) : (safeNumber(ch.total_pv, 0) > 0 ? safeNumber(ch.total_pv, 0) : safeNumber(ch.pv, 0)); const legPv = round2(_chPv > 0 ? _chPv : safeNumber(agg.pv_sum, 0));
         return {
           leg: lk,
           leg_letter: lk,
@@ -303,7 +303,7 @@ exports.getLifelinesOverview = async (req, res) => {
             }));
 
       const legsPvSum = round2(directLegsFallback.reduce((s, l) => s + safeNumber(l.total_pv, 0), 0));
-      const selfPvVal = round2(Math.max(safeNumber(liveSummary?.selfPv, 0), safeNumber(rootRow.self_pv, 0)));
+      const selfPvVal = round2(liveSummary && liveSummary.selfPv !== undefined && liveSummary.selfPv !== null ? safeNumber(liveSummary.selfPv, 0) : safeNumber(rootRow.self_pv, 0));
       const fallbackPv = round2(Math.max(
         safeNumber(liveSummary?.totalGroupPv, 0),
         safeNumber(stRow.macro_pv, 0),
@@ -311,7 +311,7 @@ exports.getLifelinesOverview = async (req, res) => {
         safeNumber(rootRow.group_pv, 0),
         legsPvSum + selfPvVal
       ));
-      const totalRepurchase = round2(Math.max(safeNumber(liveSummary?.repurchaseAmt, 0), sumLegAmt, safeNumber(rootRow.repurchase_amt, 0)));
+      const totalRepurchase = round2(safeNumber(liveSummary?.repurchaseAmt, 0) > 0 ? safeNumber(liveSummary.repurchaseAmt, 0) : (sumLegAmt > 0 ? sumLegAmt : safeNumber(rootRow.repurchase_amt, 0)));
       const activeCnt = Math.max(safeNumber(stRow.buyers, 0), sumLegActive);
       const inactiveCnt = safeNumber(stRow.inactive_members, 0);
       const terminatedCnt = safeNumber(stRow.terminated_members, 0);
