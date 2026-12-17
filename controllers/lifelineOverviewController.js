@@ -178,6 +178,17 @@ exports.getLifelinesOverview = async (req, res) => {
     const isPastReq = Boolean(cleanReq && cleanReq !== currentKey);
 
     const forceRefresh = isForceRefreshReq(req);
+    const _ovCache = global.__ovFastCache || (global.__ovFastCache = new Map());
+    const _ovKey = `${rootId}:${targetMemberId}:${cleanReq || currentKey}:${historyMonths}`;
+    const _ovHit = !forceRefresh ? _ovCache.get(_ovKey) : null;
+    if (_ovHit && (Date.now() - _ovHit.at) < 45000) {
+      return res.json(_ovHit.payload);
+    }
+    const _ovOrigJson = res.json.bind(res);
+    res.json = (body) => {
+      try { if (body && body.success !== false) _ovCache.set(_ovKey, { at: Date.now(), payload: body }); } catch {}
+      return _ovOrigJson(body);
+    };
     const OVERVIEW_COLD_SOFT_MS = 1500;
     const treePromise = loadTree(rootId, { fresh: forceRefresh });
     let settledTree = null;

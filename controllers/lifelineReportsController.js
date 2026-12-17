@@ -700,6 +700,17 @@ exports.getActivePurchasers = async (req, res) => {
     // FAST_SQL_ACTIVE_PURCHASERS_PRIMARY: Serve live month directly from indexed rcm_active_view (< 300ms, 0 tree rebuild)
     if (isLiveMonthReq) {
       try {
+        const _apCache = global.__apFastCache || (global.__apFastCache = new Map());
+        const _apKey = `${rootId}:${currentKey}:${legFilter || 'ALL'}:${limitPerLeg}`;
+        const _apHit = !forceRefresh ? _apCache.get(_apKey) : null;
+        if (_apHit && (Date.now() - _apHit.at) < 45000) {
+          return res.json(_apHit.payload);
+        }
+        const _origJson = res.json.bind(res);
+        res.json = (body) => {
+          try { if (body && body.success !== false) _apCache.set(_apKey, { at: Date.now(), payload: body }); } catch {}
+          return _origJson(body);
+        };
         const [viewRows, stateRows, availKeys] = await Promise.all([
           safeTimeout(
             select(
@@ -707,7 +718,7 @@ exports.getActivePurchasers = async (req, res) => {
                  FROM rcm_active_view
                 WHERE owner_id = :rootId AND month_key = :monthKey AND self_pv > 0
                 ORDER BY self_pv DESC, amt DESC, buyer_id ASC
-                LIMIT 1000`,
+                LIMIT 25000`,
               { rootId: Number(rootId), monthKey: currentKey }
             ).catch(() => []),
             4500,
