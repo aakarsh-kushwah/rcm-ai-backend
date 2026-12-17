@@ -187,6 +187,8 @@ let okStreak = 0;
 let nextRequestSlot = 0;
 let consecutivePortalErrors = 0;
 let portalCircuitOpenUntil = 0;
+let portalBackoffStep = 0;
+const PORTAL_BACKOFF_STEPS_MS = [90 * 1000, 3 * 60 * 1000, 10 * 60 * 1000, 15 * 60 * 1000];
 
 function hasSubtreePvChange(nodeId, prevMap, liveGroupPv = null) {
   if (!prevMap || prevMap.size === 0) return true;
@@ -203,14 +205,22 @@ function isPortalCircuitOpen() {
 }
 
 function notePortalStatus(status) {
-  if (status === 429 || status >= 500) {
+  if (status === 403 || status === 429) {
+    const pauseMs = 30 * 60 * 1000;
+    portalCircuitOpenUntil = Date.now() + pauseMs;
     consecutivePortalErrors += 1;
-    if (status === 429 || consecutivePortalErrors >= 4) {
-      portalCircuitOpenUntil = Date.now() + 90 * 1000;
-      console.warn('[RCM RISK SHIELD] Circuit breaker paused portal calls for 90s (status:', status, ')');
+    console.warn('[RCM RISK SHIELD] HARD PAUSE 30m on portal calls (status:', status, ')');
+  } else if (status >= 500) {
+    consecutivePortalErrors += 1;
+    if (consecutivePortalErrors >= 3) {
+      const pauseMs = PORTAL_BACKOFF_STEPS_MS[Math.min(portalBackoffStep, PORTAL_BACKOFF_STEPS_MS.length - 1)];
+      portalBackoffStep = Math.min(portalBackoffStep + 1, PORTAL_BACKOFF_STEPS_MS.length - 1);
+      portalCircuitOpenUntil = Date.now() + pauseMs;
+      console.warn('[RCM RISK SHIELD] Backoff pause ' + Math.round(pauseMs / 1000) + 's on portal calls (status:', status, ', streak:', consecutivePortalErrors, ')');
     }
   } else if (status === 200) {
     consecutivePortalErrors = 0;
+    portalBackoffStep = 0;
   }
   if (status === 429 || status >= 500) {
     gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));

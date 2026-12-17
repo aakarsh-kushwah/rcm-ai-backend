@@ -22,8 +22,8 @@ try {
 
 const MONEY_EPS = 0.05;
 const REFRESH_LOCK_TTL_MS = 10 * 60 * 1000;
-const REFRESH_COOLDOWN_MS = 30 * 1000;
-const MAX_CONCURRENT_REFRESHES = Math.max(1, Math.min(8, Number(process.env.RCM_MAX_CONCURRENT_REFRESHES) || 4));
+const REFRESH_COOLDOWN_MS = Math.max(60 * 1000, Number(process.env.RCM_REFRESH_COOLDOWN_MS) || (5 * 60 * 1000));
+const MAX_CONCURRENT_REFRESHES = Math.max(1, Math.min(2, Number(process.env.RCM_MAX_CONCURRENT_REFRESHES) || 1));
 const MAX_TRACKED_ENTRIES = 2000;
 const PORTAL_CHECK_TIMEOUT_MS = 4000;
 const DB_READ_TIMEOUT_MS = 5000;
