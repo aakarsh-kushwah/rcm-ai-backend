@@ -707,7 +707,7 @@ exports.getActivePurchasers = async (req, res) => {
                  FROM rcm_active_view
                 WHERE owner_id = :rootId AND month_key = :monthKey AND self_pv > 0
                 ORDER BY self_pv DESC, amt DESC, buyer_id ASC
-                LIMIT 5000`,
+                LIMIT 1000`,
               { rootId: Number(rootId), monthKey: currentKey }
             ).catch(() => []),
             4500,
