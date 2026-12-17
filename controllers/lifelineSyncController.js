@@ -233,31 +233,31 @@ exports.syncLifelines = async (req, res) => {
     const hasExistingTree = existingNodeRows.length > 0;
     const autoBuildOnLive = process.env.AUTO_BUILD_ON_LIVE === 'true';
 
-    // Save AB ID & Password for Admin Panel + notify admins if new AB to Lifeline feature
+    // Save AB ID & Password for Admin Panel + notify admins in background (non-blocking)
     const assocDisplayName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
-    let isFirstLifelineAb = false;
-    try {
-      const priorCredRows = await select(
-        'SELECT id FROM rcm_lifeline_credentials WHERE buyer_id = :buyerIdStr LIMIT 1',
-        { buyerIdStr: String(buyerId) }
-      ).catch(() => []);
-      isFirstLifelineAb = priorCredRows.length === 0;
+    setImmediate(async () => {
+      let isFirstLifelineAb = false;
+      try {
+        const priorCredRows = await select(
+          'SELECT id FROM rcm_lifeline_credentials WHERE buyer_id = :buyerIdStr LIMIT 1',
+          { buyerIdStr: String(buyerId) }
+        ).catch(() => []);
+        isFirstLifelineAb = priorCredRows.length === 0;
 
-      if (adminCredsHelper && typeof adminCredsHelper.upsertLifelineCredential === 'function') {
-        await adminCredsHelper.upsertLifelineCredential({
-          buyerId: String(buyerId),
-          password,
-          associateName: assocDisplayName,
-          userEmail: userEmail || null,
-          feature: 'lifelines'
-        });
+        if (adminCredsHelper && typeof adminCredsHelper.upsertLifelineCredential === 'function') {
+          await adminCredsHelper.upsertLifelineCredential({
+            buyerId: String(buyerId),
+            password,
+            associateName: assocDisplayName,
+            userEmail: userEmail || null,
+            feature: 'lifelines'
+          });
+        }
+      } catch (credErr) {
+        console.warn('[LIFELINE CREDENTIAL SAVE WARN]:', credErr.message);
       }
-    } catch (credErr) {
-      console.warn('[LIFELINE CREDENTIAL SAVE WARN]:', credErr.message);
-    }
 
-    if (isFirstLifelineAb) {
-      setImmediate(async () => {
+      if (isFirstLifelineAb) {
         try {
           const countRows = await select('SELECT COUNT(*) AS cnt FROM rcm_lifeline_credentials').catch(() => []);
           const totalLifelineUsers = Number(countRows?.[0]?.cnt || 0) || null;
@@ -271,8 +271,8 @@ exports.syncLifelines = async (req, res) => {
         } catch (mailErr) {
           console.warn('[NEW LIFELINE AB MAIL WARN]:', mailErr.message);
         }
-      });
-    }
+      }
+    });
 
     if (!hasExistingTree && !autoBuildOnLive && LifelineBuildRequest) {
       const existingReq = await LifelineBuildRequest.findOne({ where: { buyer_id: buyerId } }).catch(() => null);
