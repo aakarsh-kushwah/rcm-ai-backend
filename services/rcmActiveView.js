@@ -478,14 +478,14 @@ async function saveSyncState({ ownerId, monthKey, sk = {} }) {
     ]);
 
     const viewBuyers = avCountRows && avCountRows[0] ? num(avCountRows[0].cnt) : 0;
-    if (viewBuyers > 0) {
-      activeBuyers = Math.max(activeBuyers, viewBuyers);
+    if (avCountRows && avCountRows[0]) {
+      activeBuyers = viewBuyers;
     }
 
     if (dbCounts && dbCounts.totalCount > 0) {
       totalMem = Math.max(totalMem, dbCounts.totalCount);
       termMem = dbCounts.termCount;
-      activeBuyers = Math.max(activeBuyers, dbCounts.activeCount);
+      if (!(avCountRows && avCountRows[0])) activeBuyers = dbCounts.activeCount;
       inactMem = Math.max(0, totalMem - termMem - activeBuyers);
     }
   } catch (e) {

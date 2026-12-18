@@ -183,6 +183,8 @@ async function processMemberAlertDelta({
   newAmt = 0,
   prevPv = null,
   isNewJoining = false,
+  isPvDrop = false,
+  silentMode = false,
   sponsorId = null,
   sponsorName = '',
   parentId = null,
@@ -270,7 +272,7 @@ async function processMemberAlertDelta({
       if (joinAlert) created.push(joinAlert);
     }
 
-    if (cleanNewPv > 0.05 && cleanPrevPv !== null) {
+    if (!isPvDrop && !silentMode && cleanNewPv > 0.05 && cleanPrevPv !== null) {
       if (cleanPrevPv <= 0.05) {
         const newBill = await insertAlertRow({
           owner_id: owner,

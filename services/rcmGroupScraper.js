@@ -1,15 +1,18 @@
 ﻿'use strict';
 
 /**
- * rcmGroupScraper.js
- * Priority 3-Pass Delta Sync + Atomic Per-Owner Branch Checkpoints + Mid-Crawl Live Streaming:
- *  - Pass 0: Macro & direct-leg delta detection against per-owner `rcm_branch_ckpt`.
- *  - Pass 1 (3-5s): Traverses ONLY `liveGroupPV > ckptGroupPV` legs sorted by largest PV jump first,
- *            computes `self_pv` from child sums, detects 1st/Repeat bills & Terminated->Active
- *            reactivations transactionally, and streams active buyers every ~25 nodes / ~1s.
- *  - Pass 2: Traverses branches with member-count delta for new joinings (`parseDownlineItem` + chunked IN).
- *  - Pass 3: Skips zero-delta & terminated branches during fast sync (background 24h reconciliation).
- *  - Zero Deploy Spam: First post-upgrade sync per owner seeds baseline silently (`markOwnerBaselineSeeded`).
+ * rcmGroupScraper.js  (hardened build)
+ * Priority 3-Pass Delta Sync + Atomic Per-Owner Branch Checkpoints + Mid-Crawl Live Streaming.
+ *
+ * Fixes in this build:
+ *  - 2-step PV drop verification (no Math.max stale PV; returns/cancellations are applied once confirmed).
+ *  - rcm_active_view + rcm_sync_state.buyers finalized in ONE transaction; stale/zero-PV buyers are removed.
+ *  - Branch checkpoint counter bug fixed (self-amt item decremented the wrong node).
+ *  - Per-session 401/403 handling (no more global 30m pause from a single user's bad session);
+ *    local network errors are retried and never counted against the portal.
+ *  - Global crawl semaphore, bounded TTL caches, heap-based work queue, writer backpressure,
+ *    explicit event-loop yielding, iterative nested-set rebuild.
+ * All exported names/signatures are unchanged.
  */
 
 const axios = require('axios');
@@ -24,6 +27,9 @@ const { DownlineNode, MemberMonthlySnapshot, RcmIdentity, RcmMonthlyTurnoverHist
 
 let invalidateTreeCache = null;
 
+const RETRYABLE_DB_RE =
+  /ECONNRESET|ETIMEDOUT|EPIPE|PROTOCOL_CONNECTION_LOST|Connection lost|Deadlock|Lock wait timeout|Write conflict|9007|8028|1213|1205/i;
+
 const dbRetry =
   typeof models.withDbRetry === 'function'
     ? models.withDbRetry
@@ -35,10 +41,10 @@ const dbRetry =
           } catch (err) {
             lastErr = err;
             const msg = `${err?.code || ''} ${err?.message || ''}`;
-            if (!/ECONNRESET|ETIMEDOUT|EPIPE|PROTOCOL_CONNECTION_LOST|Connection lost/i.test(msg) || attempt === retries) {
+            if (!RETRYABLE_DB_RE.test(msg) || attempt === retries) {
               throw err;
             }
-            await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1)));
+            await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt - 1) + Math.random() * 150));
           }
         }
         throw lastErr;
@@ -88,16 +94,115 @@ const DELTA_SCAN_LIMIT = Math.max(100, Math.min(3000, envNum('RCM_DELTA_SCAN_LIM
 
 const STREAM_BATCH_SIZE = 25;
 const STREAM_FLUSH_MS = 1000;
+const COUNT_REFRESH_MS = 1500;
 const FULL_RECONCILE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const MAX_VIEW_ROWS = Math.max(1000, envNum('RCM_MAX_VIEW_ROWS', 25000));
 const MAX_RATIOS = Math.max(100, envNum('RCM_MAX_RATIOS', 2000));
 const MAX_NESTED_SET_NODES = Math.max(5000, envNum('RCM_MAX_NESTED_SET_NODES', 150000));
-const MAX_SKELETON_MS = Math.max(15000, envNum('RCM_MAX_SKELETON_MS', 240000));
+const MAX_SKELETON_MS = Math.max(15000, envNum('RCM_MAX_SKELETON_MS', 600000));
 const MAX_STRUCTURE_MS = Math.max(15000, envNum('RCM_MAX_STRUCTURE_MS', 240000));
 const MAX_ACTIVE_CRAWL_ENTRIES = 2000;
+const MAX_CONCURRENT_CRAWLS = Math.max(1, Math.min(6, envNum('RCM_MAX_CONCURRENT_CRAWLS', 2)));
+const WRITER_CONCURRENCY = Math.max(1, Math.min(6, envNum('RCM_WRITER_CONCURRENCY', 3)));
+const WRITER_MAX_QUEUE = Math.max(100, envNum('RCM_WRITER_MAX_QUEUE', 400));
 
 const activeCrawls = new Map();
+
+// ---------------------------------------------------------------------------
+// Small utilities: TTL cache (bounded), event-loop yield, max-heap, crawl semaphore
+// ---------------------------------------------------------------------------
+class TtlCache {
+  constructor(max = 5000) {
+    this.max = max;
+    this.m = new Map();
+  }
+  get(k) {
+    const e = this.m.get(k);
+    if (!e) return undefined;
+    if (e.exp <= Date.now()) {
+      this.m.delete(k);
+      return undefined;
+    }
+    return e.v;
+  }
+  set(k, v, ttlMs) {
+    if (this.m.size >= this.max) {
+      this.sweep();
+      while (this.m.size >= this.max) this.m.delete(this.m.keys().next().value);
+    }
+    this.m.delete(k);
+    this.m.set(k, { v, exp: Date.now() + ttlMs });
+  }
+  sweep() {
+    const now = Date.now();
+    for (const [k, e] of this.m) if (e.exp <= now) this.m.delete(k);
+  }
+}
+
+const yieldLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+class MaxHeap {
+  constructor() {
+    this.a = [];
+  }
+  get length() {
+    return this.a.length;
+  }
+  _s(i) {
+    const x = this.a[i];
+    return x.priorityScore ?? (x.type === 'amt' ? 1e12 + (x.selfPv || 0) : x.groupPv || 0);
+  }
+  push(...items) {
+    for (const it of items) {
+      this.a.push(it);
+      let i = this.a.length - 1;
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (this._s(i) <= this._s(p)) break;
+        [this.a[i], this.a[p]] = [this.a[p], this.a[i]];
+        i = p;
+      }
+    }
+  }
+  pop() {
+    const a = this.a;
+    if (!a.length) return null;
+    const top = a[0];
+    const last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      let i = 0;
+      const n = a.length;
+      for (;;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let mx = i;
+        if (l < n && this._s(l) > this._s(mx)) mx = l;
+        if (r < n && this._s(r) > this._s(mx)) mx = r;
+        if (mx === i) break;
+        [a[i], a[mx]] = [a[mx], a[i]];
+        i = mx;
+      }
+    }
+    return top;
+  }
+}
+
+let runningCrawls = 0;
+const crawlWaiters = [];
+async function acquireCrawlSlot() {
+  if (runningCrawls < MAX_CONCURRENT_CRAWLS) {
+    runningCrawls += 1;
+    return;
+  }
+  await new Promise((resolve) => crawlWaiters.push(resolve)); // slot handed over, counter unchanged
+}
+function releaseCrawlSlot() {
+  const next = crawlWaiters.shift();
+  if (next) next();
+  else runningCrawls = Math.max(0, runningCrawls - 1);
+}
 
 function setCacheInvalidator(fn) { invalidateTreeCache = typeof fn === 'function' ? fn : null; }
 function triggerCacheRefresh(rootId) { try { if (typeof invalidateTreeCache === 'function') invalidateTreeCache(String(rootId)); } catch {} }
@@ -182,6 +287,11 @@ function getPrevMonthKey(currentMonthKey) {
   return `${prev.getUTCFullYear()}${String(prev.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+// ---------------------------------------------------------------------------
+// Portal throttle + circuit breaker
+// 401/403 are per-session. Only an IP-level pattern (3 different sessions in 60s) or 429 opens the
+// global circuit. Local network errors (status 0) are retried but never counted against the portal.
+// ---------------------------------------------------------------------------
 let gapMs = GAP_START_MS;
 let okStreak = 0;
 let nextRequestSlot = 0;
@@ -189,43 +299,47 @@ let consecutivePortalErrors = 0;
 let portalCircuitOpenUntil = 0;
 let portalBackoffStep = 0;
 const PORTAL_BACKOFF_STEPS_MS = [90 * 1000, 3 * 60 * 1000, 10 * 60 * 1000, 15 * 60 * 1000];
-
-function hasSubtreePvChange(nodeId, prevMap, liveGroupPv = null) {
-  if (!prevMap || prevMap.size === 0) return true;
-  const prev = prevMap.get(String(nodeId));
-  if (!prev) return true;
-  if (liveGroupPv !== null && liveGroupPv !== undefined && Number.isFinite(Number(liveGroupPv))) {
-    if (Math.abs(Number(liveGroupPv) - Number(prev.groupPv || 0)) > MONEY_EPS) return true;
-  }
-  return false;
-}
+const recent403 = new Map();
+const sessionKeyOf = (s) => String(s?.buyerId || s?.distNo || s?.token || 'anon').slice(0, 40);
 
 function isPortalCircuitOpen() {
   return Date.now() < portalCircuitOpenUntil;
 }
 
-function notePortalStatus(status) {
-  if (status === 403 || status === 429) {
-    const pauseMs = 30 * 60 * 1000;
-    portalCircuitOpenUntil = Date.now() + pauseMs;
+function notePortalStatus(status, session = null) {
+  if (status === 401 || status === 0) return;
+  if (status === 403) {
+    const now = Date.now();
+    recent403.set(sessionKeyOf(session), now);
+    for (const [k, t] of recent403) if (now - t > 60000) recent403.delete(k);
+    if (recent403.size >= 3) {
+      portalCircuitOpenUntil = now + 30 * 60 * 1000;
+      console.warn('[RCM RISK SHIELD] 403 across multiple sessions -> HARD PAUSE 30m');
+    }
+    return;
+  }
+  if (status === 429) {
+    portalCircuitOpenUntil = Date.now() + 5 * 60 * 1000;
+    gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));
+    okStreak = 0;
+    console.warn('[RCM RISK SHIELD] 429 -> pause 5m');
+    return;
+  }
+  if (status >= 500) {
     consecutivePortalErrors += 1;
-    console.warn('[RCM RISK SHIELD] HARD PAUSE 30m on portal calls (status:', status, ')');
-  } else if (status >= 500) {
-    consecutivePortalErrors += 1;
-    if (consecutivePortalErrors >= 3) {
+    gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));
+    okStreak = 0;
+    if (consecutivePortalErrors >= 4) {
       const pauseMs = PORTAL_BACKOFF_STEPS_MS[Math.min(portalBackoffStep, PORTAL_BACKOFF_STEPS_MS.length - 1)];
       portalBackoffStep = Math.min(portalBackoffStep + 1, PORTAL_BACKOFF_STEPS_MS.length - 1);
       portalCircuitOpenUntil = Date.now() + pauseMs;
-      console.warn('[RCM RISK SHIELD] Backoff pause ' + Math.round(pauseMs / 1000) + 's on portal calls (status:', status, ', streak:', consecutivePortalErrors, ')');
+      console.warn('[RCM RISK SHIELD] Backoff pause ' + Math.round(pauseMs / 1000) + 's (status:', status, ', streak:', consecutivePortalErrors, ')');
     }
-  } else if (status === 200) {
+    return;
+  }
+  if (status === 200) {
     consecutivePortalErrors = 0;
     portalBackoffStep = 0;
-  }
-  if (status === 429 || status >= 500) {
-    gapMs = Math.min(GAP_MAX_MS, Math.max(gapMs * 2, 250));
-    okStreak = 0;
-  } else if (status === 200) {
     okStreak += 1;
     if (okStreak >= 40) {
       okStreak = 0;
@@ -356,6 +470,7 @@ async function loadOwnerMemberStateMap(ownerId, monthKey) {
 // ---------------------------------------------------------------------------
 let lastRolloverVerifiedMonth = null;
 let rolloverInFlight = null;
+let rolloverInFlightKey = null;
 let monthKeyColumnReady = false;
 
 async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {}) {
@@ -365,8 +480,9 @@ async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {})
   if (!force && lastRolloverVerifiedMonth === cleanKey) {
     return { resetCount: 0, monthKey: cleanKey, skipped: true };
   }
-  if (rolloverInFlight) return rolloverInFlight;
+  if (rolloverInFlight && rolloverInFlightKey === cleanKey) return rolloverInFlight;
 
+  rolloverInFlightKey = cleanKey;
   rolloverInFlight = (async () => {
     try {
       let desc = await dbRetry(
@@ -484,6 +600,7 @@ async function ensureMonthRolloverReset(currentMonthKey, { force = false } = {})
       return { resetCount: 0, monthKey: cleanKey, error: err.message };
     } finally {
       rolloverInFlight = null;
+      rolloverInFlightKey = null;
     }
   })();
 
@@ -621,6 +738,7 @@ async function hasExistingSubtree(rootId) {
   return Array.isArray(rows) && rows.length > 0;
 }
 
+// Iterative (no recursion => no stack overflow on deep chains) + yields to the event loop.
 async function rebuildNestedSetForRoot(rootId) {
   if (!sequelize) return;
   try {
@@ -645,44 +763,44 @@ async function rebuildNestedSetForRoot(rootId) {
     if (!rows || rows.length === 0 || rows.length >= MAX_NESTED_SET_NODES) return;
 
     const childrenMap = new Map();
-    const allIds = new Set();
+    let n = 0;
     for (const r of rows) {
       const id = String(r.buyer_id);
-      allIds.add(id);
       if (r.parent_id !== null && r.parent_id !== undefined && String(r.parent_id) !== id) {
         const pid = String(r.parent_id);
         if (!childrenMap.has(pid)) childrenMap.set(pid, []);
         childrenMap.get(pid).push(id);
       }
-    }
-
-    if (!allIds.has(rootStr)) {
-      allIds.add(rootStr);
+      if (++n % 5000 === 0) await yieldLoop();
     }
 
     const updates = [];
-    let counter = 1;
+    const lftOf = new Map();
     const visited = new Set();
+    let counter = 1;
+    const stack = [[rootStr, false]];
+    let steps = 0;
 
-    const walk = (id) => {
-      if (visited.has(id)) return;
-      visited.add(id);
-      const lft = counter++;
-      const kids = childrenMap.get(id) || [];
-      for (const kid of kids) {
-        walk(kid);
+    while (stack.length) {
+      const [id, exiting] = stack.pop();
+      if (exiting) {
+        updates.push({ id, lft: lftOf.get(id), rgt: counter++ });
+        continue;
       }
-      const rgt = counter++;
-      updates.push({ id, lft, rgt });
-    };
-
-    walk(rootStr);
+      if (visited.has(id)) continue;
+      visited.add(id);
+      lftOf.set(id, counter++);
+      stack.push([id, true]);
+      const kids = childrenMap.get(id) || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push([kids[i], false]);
+      if (++steps % 2000 === 0) await yieldLoop();
+    }
 
     const BATCH_SIZE = 400;
     for (let i = 0; i < updates.length; i += BATCH_SIZE) {
       const batch = updates.slice(i, i + BATCH_SIZE);
-      const caseLft = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${u.lft}`).join(' ');
-      const caseRgt = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${u.rgt}`).join(' ');
+      const caseLft = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${Number(u.lft)}`).join(' ');
+      const caseRgt = batch.map((u) => `WHEN buyer_id = ${Number(u.id)} THEN ${Number(u.rgt)}`).join(' ');
       const idList = batch.map((u) => Number(u.id)).join(',');
       await dbRetry(
         () =>
@@ -695,7 +813,7 @@ async function rebuildNestedSetForRoot(rootId) {
         2,
         250
       ).catch(() => {});
-      if (i + BATCH_SIZE < updates.length) await sleep(20);
+      await sleep(20);
     }
   } catch (err) {
     console.warn(`[NESTED SET WARN] ${rootId}:`, err.message);
@@ -808,6 +926,11 @@ function parseDownlineItem(item, index) {
 
 async function safeGet(session, url) {
   try {
+    const remain = portalCircuitOpenUntil - Date.now();
+    if (remain > 0) {
+      if (remain > 60000) throw new Error('PORTAL_PAUSED');
+      await sleep(remain);
+    }
     await throttle();
     const authHeader =
       session?.client?.defaults?.headers?.common?.['Authorization'] ||
@@ -834,13 +957,17 @@ async function safeGet(session, url) {
     } else {
       res = await axios.get(url, { headers, timeout: 15000, validateStatus: () => true });
     }
-    notePortalStatus(res.status);
+    notePortalStatus(res.status, session);
     return res;
   } catch (err) {
-    notePortalStatus(500);
-    return { status: 500, data: null, error: err.message };
+    if (err.message === 'PORTAL_PAUSED') throw err;
+    // local network error (Wi-Fi drop, NAT reset): retried by getWithRetry, never counted against the portal
+    return { status: 0, data: null, error: err.message };
   }
 }
+
+const safeGetSoft = (session, url) =>
+  safeGet(session, url).catch((e) => ({ status: 0, data: null, error: e.message }));
 
 async function getWithRetry(session, url, label, tries = FETCH_TRIES) {
   let lastStatus = 0;
@@ -851,11 +978,14 @@ async function getWithRetry(session, url, label, tries = FETCH_TRIES) {
     if (res.status === 401 || res.status === 403) throw new Error('SESSION_EXPIRED');
     if (res.status === 200) return res;
 
-    const retryable = res.status === 429 || res.status >= 500;
+    const retryable = res.status === 0 || res.status === 429 || res.status >= 500;
     if (!retryable) break;
 
     if (attempt < tries) {
-      const base = res.status === 429 ? attempt * BACKOFF_STEP_MS * 3 : attempt * BACKOFF_STEP_MS;
+      const base =
+        res.status === 429 ? attempt * BACKOFF_STEP_MS * 3
+        : res.status === 0 ? attempt * BACKOFF_STEP_MS * 2 + jitter(400)
+        : attempt * BACKOFF_STEP_MS;
       await sleep(base + jitter());
     }
   }
@@ -907,7 +1037,8 @@ function extractPv(obj) {
   );
 }
 
-async function safeUpsert(model, payload, label) {
+// rethrow=true is used by the batched writer so failed writes are counted (and the run can't end falsely VERIFIED).
+async function safeUpsert(model, payload, label, { rethrow = false } = {}) {
   if (!model || !model.upsert) return;
   try {
     await dbRetry(() => model.upsert(payload), 3, 250);
@@ -931,6 +1062,7 @@ async function safeUpsert(model, payload, label) {
     }
   } catch (err) {
     console.warn(`[DB UPSERT WARN] ${label}:`, err.message);
+    if (rethrow) throw err;
   }
 }
 
@@ -968,10 +1100,14 @@ async function upsertTurnoverHistorySafe({ buyerId, yearMonth, totalPv, selfPv, 
   }
 }
 
-function createWriter(limit = 6) {
+// Writer with BACKPRESSURE: `await writer.add(fn)` blocks the producer when the queue is full
+// (the old version silently dropped writes above 20000) and counts failed jobs.
+function createWriter(limit = WRITER_CONCURRENCY, maxQueue = WRITER_MAX_QUEUE) {
   const queue = [];
   let active = 0;
+  let failures = 0;
   const idleWaiters = [];
+  const spaceWaiters = [];
 
   const pump = () => {
     while (active < limit && queue.length > 0) {
@@ -979,9 +1115,13 @@ function createWriter(limit = 6) {
       active += 1;
       Promise.resolve()
         .then(fn)
-        .catch((err) => console.warn('[WRITER WARN]:', err.message))
+        .catch((err) => {
+          failures += 1;
+          console.warn('[WRITER WARN]:', err.message);
+        })
         .finally(() => {
           active -= 1;
+          if (queue.length < maxQueue) spaceWaiters.splice(0).forEach((r) => r());
           pump();
           if (active === 0 && queue.length === 0) idleWaiters.splice(0).forEach((r) => r());
         });
@@ -989,14 +1129,17 @@ function createWriter(limit = 6) {
   };
 
   return {
-    add(fn) {
-      if (queue.length > 20000) return;
+    async add(fn) {
+      while (queue.length >= maxQueue) await new Promise((resolve) => spaceWaiters.push(resolve));
       queue.push(fn);
       pump();
     },
     async drain() {
       if (active === 0 && queue.length === 0) return;
       await new Promise((resolve) => idleWaiters.push(resolve));
+    },
+    get failures() {
+      return failures;
     }
   };
 }
@@ -1101,12 +1244,14 @@ async function fetchPvOnlyFull(session, distNo, month, year) {
       growth: parseNum(d.growth)
     };
   } catch (err) {
+    if (err.message === 'SESSION_EXPIRED') throw err;
     return { ok: false, error: err.message };
   }
 }
 
 async function fetchPvChildren(session, distNo, month, year) {
   const out = [];
+  const seen = new Set(); // dedupe: overlapping pages during live changes would inflate kidsSum
   let page = 1;
   let total = null;
 
@@ -1119,7 +1264,8 @@ async function fetchPvChildren(session, distNo, month, year) {
 
     for (const r of rows) {
       const id = getRawId(r);
-      if (!id) continue;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
       out.push({
         id,
         name: sanitizeName(r.dist_name || r.name),
@@ -1150,7 +1296,8 @@ async function fetchDistributorInfo(session, distNo) {
       name: sanitizeName(row.dist_name || row.title),
       amt: parseNum(row.amt),
       pv: parseNum(row.pv),
-      selfPv: parseNum(row.self_pv ?? row.self_purchase ?? row.pv ?? 0),
+      // NOTE: no `?? row.pv` fallback any more - `pv` can be cumulative/group PV and caused inflated self PV.
+      selfPv: parseNum(row.self_pv ?? row.self_purchase ?? 0),
       terminated: Boolean(row.terminated),
       kycStatus: row.kyc_status || null
     };
@@ -1160,12 +1307,37 @@ async function fetchDistributorInfo(session, distNo) {
   }
 }
 
+/**
+ * 2-step PV drop verification.
+ * If the candidate PV is lower than what we stored (return / cancelled bill), re-read the portal once:
+ *  - second read confirms the lower value  -> commit it exactly
+ *  - second read is back at the old value  -> first read was flaky, keep old
+ *  - second read can't be obtained         -> keep old (don't overwrite on a single flaky response)
+ *  - two different lower reads             -> newest read wins
+ */
+async function resolveSelfPv({ session, id, month, year, candidatePv, storedPv }) {
+  if (!(storedPv > MONEY_EPS) || candidatePv >= storedPv - MONEY_EPS) {
+    return { pv: candidatePv, verified: true, dropped: false };
+  }
+  await sleep(350 + jitter(300));
+  const pvOnly = await fetchPvOnlyFull(session, id, month, year);
+  let second = pvOnly.ok ? pvOnly.selfPv : null;
+  if (second === null) {
+    const info = await fetchDistributorInfo(session, id);
+    second = info.ok ? info.selfPv : null;
+  }
+  if (second === null) return { pv: storedPv, verified: false, dropped: false };
+  if (Math.abs(second - candidatePv) <= MONEY_EPS) return { pv: candidatePv, verified: true, dropped: true };
+  if (second >= storedPv - MONEY_EPS) return { pv: storedPv, verified: true, dropped: false };
+  return { pv: round2(second), verified: true, dropped: true };
+}
+
 async function fetchVolumeTable(session, distNo, month, year) {
   const url = `${ECOM_BASE}/user/business-info/your-purchase-volume/all/1/10?distno=${distNo}&month=${month}&year=${year}`;
-  const res = await safeGet(session, url);
+  const res = await safeGetSoft(session, url);
   if (res.status !== 200) {
     const fallbackUrl = `${ECOM_BASE}/user/business-info/your-purchase-volume?distno=${distNo}&month=${month}&year=${year}`;
-    const fallbackRes = await safeGet(session, fallbackUrl);
+    const fallbackRes = await safeGetSoft(session, fallbackUrl);
     if (fallbackRes.status !== 200) return [];
     return extractPurchaseVolumeList(fallbackRes);
   }
@@ -1194,10 +1366,10 @@ async function fetchUserProfile(session, distNo, month, year) {
     const y = year || ist.year;
     const profileUrl = `${ECOM_BASE}/user/business-info/your-purchase-volume/profile?distno=${distNo}&month=${m}&year=${y}`;
     const [profileRes, personalRes, userDataRes, storeRes] = await Promise.all([
-      safeGet(session, profileUrl),
-      safeGet(session, PERSONAL_INFO_URL),
-      safeGet(session, USER_DATA_URL),
-      safeGet(session, `${ECOM_BASE}/user/profile/get-all-store`)
+      safeGetSoft(session, profileUrl),
+      safeGetSoft(session, PERSONAL_INFO_URL),
+      safeGetSoft(session, USER_DATA_URL),
+      safeGetSoft(session, `${ECOM_BASE}/user/profile/get-all-store`)
     ]);
 
     const pData = profileRes?.data?.data || {};
@@ -1307,7 +1479,7 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
 
   console.log(`[FAST SYNC] Starting overview sync for associate: ${buyerId}`);
 
-  const downlineRes = await safeGet(session, `${DOWNLINE_API_URL}?dist_no=${buyerId}`);
+  const downlineRes = await safeGetSoft(session, `${DOWNLINE_API_URL}?dist_no=${buyerId}`);
   const downlineList = extractDownlineList(downlineRes);
 
   const parsedLegs = downlineList
@@ -1350,7 +1522,7 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
 
   const rootAmounts = {
     repurchaseAmt: rootInfo.ok ? rootInfo.amt : 0,
-    selfPv: rootInfo.ok ? (rootInfo.selfPv || rootInfo.pv || 0) : 0
+    selfPv: rootInfo.ok ? (rootInfo.selfPv || 0) : 0
   };
 
   const selfPvCurrent = profile.self_pv || rootAmounts.selfPv || 0;
@@ -1358,14 +1530,17 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
   const legBCurrent = legPvFor(currentRows, legB, 1);
   const computedTotalPv = legACurrent + legBCurrent + selfPvCurrent;
 
-  const totalPvCurrent = Math.max(computedTotalPv, pvOnlyCurrent.ok ? pvOnlyCurrent.groupPv : 0, profile.group_pv || 0);
+  // Authoritative portal value wins (no Math.max) so returns/cancellations can lower the total.
+  const totalPvCurrent = pvOnlyCurrent.ok
+    ? pvOnlyCurrent.groupPv
+    : (computedTotalPv > 0 ? computedTotalPv : (profile.group_pv || 0));
 
   const selfPvPrevRow = prevRows.find((r) => String(getRawId(r)) === String(buyerId));
   const selfPvPrev = selfPvPrevRow ? parseNum(selfPvPrevRow.self_pv || selfPvPrevRow.current_pv) : 0;
   const legAPrev = legPvFor(prevRows, legA, 0);
   const legBPrev = legPvFor(prevRows, legB, 1);
   const computedTotalPvPrev = legAPrev + legBPrev + selfPvPrev;
-  const totalPvPrev = Math.max(computedTotalPvPrev, pvOnlyPrev.ok ? pvOnlyPrev.groupPv : 0);
+  const totalPvPrev = pvOnlyPrev.ok ? pvOnlyPrev.groupPv : computedTotalPvPrev;
 
   directLegs = directLegs.map((leg, index) => {
     const row = findLegRow(currentRows, leg, index);
@@ -1541,6 +1716,81 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
 }
 
 // ---------------------------------------------------------------------------
+// Atomic finalize: rcm_active_view + rcm_sync_state.buyers in ONE transaction.
+// buyers is DERIVED from rcm_active_view (never from the partial per-run counter), so
+// Overview and Reports can't disagree after a run. Zero-PV / returned-bill buyers are removed here.
+// ---------------------------------------------------------------------------
+async function refreshBuyerCount(ownerId, monthKey) {
+  if (!sequelize) return;
+  try {
+    await dbRetry(
+      () =>
+        sequelize.query(
+          `UPDATE rcm_sync_state
+              SET buyers = (SELECT COUNT(*) FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk),
+                  updated_at = :now
+            WHERE owner_id = :owner AND month_key = :mk`,
+          { replacements: { owner: Number(ownerId), mk: String(monthKey), now: new Date() } }
+        ),
+      2,
+      200
+    );
+  } catch {}
+}
+
+async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranchIds = [] }) {
+  if (!sequelize) return;
+  const owner = Number(root);
+  const mk = String(monthKey);
+  const stale = [...new Set(staleIds.map(String))];
+  const zeroed = [...new Set(zeroedBranchIds.map(String))];
+
+  await dbRetry(
+    () =>
+      sequelize.transaction(async (t) => {
+        // 1) whole branches whose group PV dropped to 0: zero the branch root and its subtree (needs lft/rgt)
+        for (const id of zeroed) {
+          await sequelize.query(
+            `UPDATE rcm_downline_nodes d JOIN rcm_downline_nodes a ON a.buyer_id = :id
+                SET d.self_pv = 0, d.current_pv = 0, d.total_group_pv = 0
+              WHERE a.lft IS NOT NULL AND d.root_buyer_id = :owner AND d.lft BETWEEN a.lft AND a.rgt`,
+            { replacements: { id, owner }, transaction: t }
+          );
+        }
+        // 2) explicit stale ids: zero node + remove from view (chunked)
+        for (let i = 0; i < stale.length; i += 300) {
+          const ids = stale.slice(i, i + 300);
+          await sequelize.query(
+            'UPDATE rcm_downline_nodes SET self_pv = 0, current_pv = 0 WHERE buyer_id IN (:ids) AND month_key = :mk',
+            { replacements: { ids, mk }, transaction: t }
+          );
+          await sequelize.query(
+            'DELETE FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk AND buyer_id IN (:ids)',
+            { replacements: { owner, mk, ids }, transaction: t }
+          );
+        }
+        // 3) any view row whose node is no longer active this month
+        await sequelize.query(
+          `DELETE av FROM rcm_active_view av
+             JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id
+            WHERE av.owner_id = :owner AND av.month_key = :mk AND COALESCE(n.self_pv, 0) <= :eps`,
+          { replacements: { owner, mk, eps: MONEY_EPS }, transaction: t }
+        );
+        // 4) buyers derived from the view itself, same transaction
+        await sequelize.query(
+          `UPDATE rcm_sync_state
+              SET buyers = (SELECT COUNT(*) FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk),
+                  updated_at = :now
+            WHERE owner_id = :owner AND month_key = :mk`,
+          { replacements: { owner, mk, now: new Date() }, transaction: t }
+        );
+      }),
+    3,
+    300
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Pass 1: Priority Delta Purchaser & Reactivation Sync with Atomic Checkpoints
 // ---------------------------------------------------------------------------
 async function runSkeletonSync({
@@ -1595,7 +1845,8 @@ async function runSkeletonSync({
     const prof = await fetchUserProfile(session, root, m, y);
     rootPv = { ok: true, groupPv: prof.group_pv || 0, selfPv: prof.self_pv || 0 };
   }
-  sk.macroPv = round2(Math.max(rootPv.groupPv || 0, parseNum(knownMacroPv)));
+  // Portal value is authoritative (no Math.max with a possibly stale knownMacroPv).
+  sk.macroPv = round2(rootPv.groupPv > 0 ? rootPv.groupPv : parseNum(knownMacroPv));
 
   const [ckptMap, memberStateMap, ownerMeta] = await Promise.all([
     loadOwnerBranchCheckpoints(root, monthKey),
@@ -1608,15 +1859,19 @@ async function runSkeletonSync({
   const isBaselineSeedRun = !(ownerMeta && ownerMeta.alerts_enabled_at) && ckptMap.size === 0;
   const useDeltaCheckpoints = isCurrentMonth && !forceFullDelta && ckptMap.size > 0;
 
-  const writer = createWriter(6);
+  const writer = createWriter();
   const ratios = [];
   const viewRows = new Map();
   const failed = [];
+  const staleBuyerIds = new Set();
+  const zeroedBranches = [];
+  const deltaNodeIds = new Set();
   let aborted = false;
   let timedOut = false;
 
   const streamPending = new Map();
   let lastStreamFlushMs = Date.now();
+  let lastCountRefreshMs = 0;
   let streamFlushChain = Promise.resolve();
 
   const flushLiveStream = async (force = false) => {
@@ -1630,6 +1885,14 @@ async function runSkeletonSync({
     lastStreamFlushMs = Date.now();
     streamFlushChain = streamFlushChain
       .then(() => activeView.upsertActiveViewBatch({ ownerId: root, monthKey, rows: batch, emitSocket: true }))
+      .then(() => {
+        // keep rcm_sync_state.buyers tightly in sync with the view during a live crawl (throttled)
+        if (Date.now() - lastCountRefreshMs >= COUNT_REFRESH_MS) {
+          lastCountRefreshMs = Date.now();
+          return refreshBuyerCount(root, monthKey);
+        }
+        return null;
+      })
       .catch(() => {});
     if (force) await streamFlushChain;
   };
@@ -1661,13 +1924,18 @@ async function runSkeletonSync({
     }
   };
 
+  // Scoped to THIS owner's subtree only (the old query also pulled every buyer with PV from all owners).
   const prevNodeMap = new Map();
   if (sequelize && isCurrentMonth) {
     try {
       const [prevRows] = await sequelize.query(
-        'SELECT buyer_id, self_pv, total_group_pv, repurchase_amt, parent_id, leg_type, level, name, status, root_buyer_id FROM rcm_downline_nodes WHERE month_key = :monthKey AND (root_buyer_id = :root OR root_buyer_id IS NULL OR self_pv > 0)',
-        { replacements: { root: Number(root), monthKey } }
+        `SELECT buyer_id, self_pv, total_group_pv, repurchase_amt, parent_id, leg_type, level, name, status, root_buyer_id
+           FROM rcm_downline_nodes
+          WHERE month_key = :monthKey AND root_buyer_id = :root
+          LIMIT :cap`,
+        { replacements: { root: Number(root), monthKey, cap: MAX_NESTED_SET_NODES } }
       );
+      let n = 0;
       for (const r of prevRows || []) {
         prevNodeMap.set(String(r.buyer_id), {
           selfPv: parseNum(r.self_pv),
@@ -1680,11 +1948,19 @@ async function runSkeletonSync({
           status: r.status !== undefined && r.status !== null ? Number(r.status) : 1,
           rootBuyerId: r.root_buyer_id ? Number(r.root_buyer_id) : null
         });
+        if (++n % 1000 === 0) await yieldLoop();
       }
     } catch {}
   }
 
-  // Atomic parent checkpoint tracking: commit parent ONLY after all its changed children complete
+  const priorSelfOf = (id) => {
+    const ms = memberStateMap.get(String(id));
+    if (ms) return ms.lastPv;
+    const pr = prevNodeMap.get(String(id));
+    return pr ? pr.selfPv : 0;
+  };
+
+  // Atomic parent checkpoint tracking: a node's checkpoint commits ONLY after all its pending work finished.
   const branchMeta = new Map();
   const markBranchDone = async (nodeId) => {
     let cur = String(nodeId || '');
@@ -1735,7 +2011,7 @@ async function runSkeletonSync({
       delete payload.parent_id;
       delete payload.parent_dist_no;
     }
-    await safeUpsert(DownlineNode, payload, `skeleton ${fields.buyer_id}`);
+    await safeUpsert(DownlineNode, payload, `skeleton ${fields.buyer_id}`, { rethrow: true });
   };
 
   const evaluateAndRecordBuyer = async ({
@@ -1747,7 +2023,8 @@ async function runSkeletonSync({
     selfPv,
     amt,
     amtKnown,
-    isTerminatedFlag
+    isTerminatedFlag,
+    pvDropped = false
   }) => {
     const idStr = String(buyerId);
     const mState = memberStateMap.get(idStr) || null;
@@ -1776,7 +2053,8 @@ async function runSkeletonSync({
         prevPv: priorSelfPv,
         prevState: priorState,
         isTerminated: Boolean(isTerminatedFlag),
-        silentMode: isBaselineSeedRun,
+        isPvDrop: Boolean(pvDropped),
+        silentMode: isBaselineSeedRun || Boolean(pvDropped),
         parentId: parentId || (prevRec && prevRec.parentId) || null,
         monthKey
       });
@@ -1796,6 +2074,12 @@ async function runSkeletonSync({
           reactivatedAt: evRes.state.reactivated ? new Date() : null
         });
       }
+    }
+
+    if (pvDropped) {
+      // A return/cancellation is NOT a purchase: never show the full PV as "last added".
+      prevPvOut = 0;
+      lastAddedPvOut = 0;
     }
 
     const viewEntry = {
@@ -1821,7 +2105,8 @@ async function runSkeletonSync({
     queueStreamRow(viewEntry);
   };
 
-  const stack = [{
+  const stack = new MaxHeap();
+  stack.push({
     type: 'live',
     id: root,
     groupPv: sk.macroPv,
@@ -1830,11 +2115,11 @@ async function runSkeletonSync({
     name: null,
     leg: null,
     priorityScore: 1e11
-  }];
+  });
   let inFlight = 0;
 
   const processLive = async (item) => {
-    if (Date.now() - startedAtMs > Math.max(MAX_SKELETON_MS, 600000)) {
+    if (Date.now() - startedAtMs > MAX_SKELETON_MS) {
       timedOut = true;
       failBranchAncestors(item.id);
       return;
@@ -1859,7 +2144,7 @@ async function runSkeletonSync({
     };
     if (item.parent) payload.parent_id = String(item.parent);
     if (item.leg) payload.leg_type = item.leg;
-    writer.add(() => writeNode(payload));
+    await writer.add(() => writeNode(payload));
 
     const prevRec = prevNodeMap.get(String(item.id));
     const mState = memberStateMap.get(String(item.id));
@@ -1872,6 +2157,11 @@ async function runSkeletonSync({
 
     const deferredWork = [];
     const deferredLeafMeta = [];
+
+    if (selfPv <= MONEY_EPS && priorSelf > MONEY_EPS) {
+      // buyer no longer has self PV (return / cancelled bill): must leave rcm_active_view
+      staleBuyerIds.add(String(item.id));
+    }
 
     if (selfPv > MONEY_EPS) {
       sk.buyers += 1;
@@ -1897,7 +2187,7 @@ async function runSkeletonSync({
           status: 1,
           terminated: 0
         };
-        writer.add(() => writeNode(reuseWrite));
+        await writer.add(() => writeNode(reuseWrite));
         await evaluateAndRecordBuyer({
           buyerId: item.id,
           name: item.name || prevRec?.name,
@@ -1920,11 +2210,23 @@ async function runSkeletonSync({
       return { k, idx, ckpt, prevK, pvJump };
     });
 
-    enrichedKids.sort((a, b) => b.pvJump - a.pvJump || b.k.groupPv - a.k.groupPv);
+    enrichedKids.sort((a, b) => Math.abs(b.pvJump) - Math.abs(a.pvJump) || b.k.groupPv - a.k.groupPv);
 
-    for (const { k, idx, ckpt, prevK, pvJump } of enrichedKids) {
-      if (k.groupPv <= 0) continue;
+    for (let ei = 0; ei < enrichedKids.length; ei += 1) {
+      const { k, idx, ckpt, prevK, pvJump } = enrichedKids[ei];
+      if (ei > 0 && ei % 200 === 0) await yieldLoop();
+
+      if (k.groupPv <= 0) {
+        // Whole branch dropped to 0 (all returned/cancelled): remove it instead of silently skipping.
+        if (priorSelfOf(k.id) > MONEY_EPS || (ckpt && ckpt.groupPv > MONEY_EPS) || (prevK && prevK.groupPv > MONEY_EPS)) {
+          staleBuyerIds.add(String(k.id));
+          zeroedBranches.push(String(k.id));
+          await commitBranchCheckpoint(root, monthKey, k.id, { groupPv: 0 });
+        }
+        continue;
+      }
       if (item.id === root && allowedLegIds && !allowedLegIds.has(String(k.id))) {
+        sk.processedPv = round2(sk.processedPv + k.groupPv);
         continue;
       }
 
@@ -1961,7 +2263,7 @@ async function runSkeletonSync({
           name: k.name || `Associate #${k.id}`
         };
         if (leg) leafPayload.leg_type = leg;
-        writer.add(() => writeNode(leafPayload));
+        await writer.add(() => writeNode(leafPayload));
 
         const leafState = memberStateMap.get(String(k.id));
         const leafPriorSelf = leafState ? leafState.lastPv : (prevK ? prevK.selfPv : 0);
@@ -2019,6 +2321,7 @@ async function runSkeletonSync({
           }
         }
       } else {
+        if (deltaNodeIds.size < 500) deltaNodeIds.add(String(k.id));
         deferredWork.push({
           type: 'live',
           id: k.id,
@@ -2054,7 +2357,7 @@ async function runSkeletonSync({
   };
 
   const processAmt = async (item) => {
-    if (Date.now() - startedAtMs > Math.max(MAX_SKELETON_MS, 600000)) {
+    if (Date.now() - startedAtMs > MAX_SKELETON_MS) {
       timedOut = true;
       failBranchAncestors(item.id);
       return;
@@ -2065,7 +2368,7 @@ async function runSkeletonSync({
     if (!info.ok) {
       sk.amountsFailed += 1;
       failBranchAncestors(item.id);
-      await markBranchDone(item.isLeafNode ? item.id : item.parent);
+      await markBranchDone(item.id);
       return;
     }
 
@@ -2075,13 +2378,26 @@ async function runSkeletonSync({
       ratios.push(info.amt / info.pv);
     }
 
-    const finalPv = round2(info.selfPv > 0 ? info.selfPv : item.selfPv);
+    // 2-step PV-drop verification (returns / cancelled bills): never Math.max, never overwrite on a single flaky read.
+    const priorStored = priorSelfOf(item.id);
+    const candidatePv = round2(info.selfPv > 0 ? info.selfPv : item.selfPv);
+    const pvRes = await resolveSelfPv({
+      session,
+      id: item.id,
+      month: m,
+      year: y,
+      candidatePv,
+      storedPv: priorStored
+    });
+    const finalPv = round2(pvRes.pv);
+    if (pvRes.dropped) sk.pvMismatch += 1;
+    if (!pvRes.verified) sk.anomalies += 1;
+
     const isTermFlag = Boolean(info.terminated || item.wasTerm);
     const dbStatus = finalPv > MONEY_EPS ? 1 : (isTermFlag ? 0 : 1);
 
-    const existingVr = viewRows.get(String(item.id));
     const nodeWrite = {
-      ...((existingVr && existingVr._node) || { buyer_id: item.id }),
+      buyer_id: item.id,
       repurchase_amt: round2(info.amt),
       self_pv: finalPv,
       current_pv: finalPv,
@@ -2091,21 +2407,29 @@ async function runSkeletonSync({
     if (item.parent) nodeWrite.parent_id = String(item.parent);
     if (item.leg) nodeWrite.leg_type = item.leg;
     if (info.name) nodeWrite.name = info.name;
-    writer.add(() => writeNode(nodeWrite));
+    await writer.add(() => writeNode(nodeWrite));
 
-    await evaluateAndRecordBuyer({
-      buyerId: item.id,
-      name: info.name || item.name || existingVr?.name || '',
-      leg: item.leg || existingVr?.leg || '',
-      level: item.level || 0,
-      parentId: item.parent || existingVr?.parent_id || null,
-      selfPv: finalPv,
-      amt: round2(info.amt),
-      amtKnown: true,
-      isTerminatedFlag: isTermFlag
-    });
+    if (finalPv <= MONEY_EPS) {
+      staleBuyerIds.add(String(item.id));
+    } else {
+      staleBuyerIds.delete(String(item.id));
+      const existingVr = viewRows.get(String(item.id));
+      await evaluateAndRecordBuyer({
+        buyerId: item.id,
+        name: info.name || item.name || existingVr?.name || '',
+        leg: item.leg || existingVr?.leg || '',
+        level: item.level || 0,
+        parentId: item.parent || existingVr?.parent_id || null,
+        selfPv: finalPv,
+        amt: round2(info.amt),
+        amtKnown: true,
+        isTerminatedFlag: isTermFlag,
+        pvDropped: pvRes.dropped
+      });
+    }
 
-    writer.add(() =>
+    const existingName = viewRows.get(String(item.id))?.name;
+    await writer.add(() =>
       safeUpsert(
         MemberMonthlySnapshot,
         {
@@ -2113,39 +2437,28 @@ async function runSkeletonSync({
           month_key: monthKey,
           month: m,
           year: y,
-          associate_name: info.name || item.name || existingVr?.name || `Associate #${item.id}`,
+          associate_name: info.name || item.name || existingName || `Associate #${item.id}`,
           pv: finalPv,
           self_pv: finalPv,
           repurchase_amt: round2(info.amt),
           status: dbStatus,
           last_synced_at: new Date()
         },
-        `MemberMonthlySnapshot ${item.id}`
+        `MemberMonthlySnapshot ${item.id}`,
+        { rethrow: true }
       )
     );
 
-    await markBranchDone(item.isLeafNode ? item.id : item.parent);
+    // FIX: decrement THIS node's own counter (was item.parent for non-leaf => premature/never checkpoint commits)
+    await markBranchDone(item.id);
   };
 
   const worker = async () => {
     while (!aborted && !timedOut) {
-      let item = null;
-      if (stack.length > 0) {
-        let bestIdx = stack.length - 1;
-        let bestScore = -1;
-        for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
-          const cand = stack[idx];
-          const score = cand.priorityScore ?? (cand.type === 'amt' ? 1e12 + (cand.selfPv || 0) : (cand.groupPv || 0));
-          if (score > bestScore) {
-            bestScore = score;
-            bestIdx = idx;
-          }
-        }
-        item = stack.splice(bestIdx, 1)[0];
-      }
+      const item = stack.pop();
       if (!item) {
         if (inFlight === 0) return;
-        await sleep(20);
+        await sleep(30);
         continue;
       }
       inFlight += 1;
@@ -2157,6 +2470,9 @@ async function runSkeletonSync({
         if (err.message === 'SESSION_EXPIRED') {
           aborted = true;
           state.error = 'SESSION_EXPIRED';
+        } else if (err.message === 'PORTAL_PAUSED') {
+          aborted = true;
+          state.error = 'PORTAL_PAUSED';
         } else if (item.type === 'live') {
           failed.push(item);
           sk.failedNodes += 1;
@@ -2175,6 +2491,7 @@ async function runSkeletonSync({
 
   await writer.drain();
   await flushLiveStream(true);
+  if (writer.failures > 0) sk.amountsFailed += writer.failures; // failed writes => never a false VERIFIED
   refresh();
 
   const isExactVerified = Math.abs(sk.macroPv - sk.processedPv) <= MONEY_EPS && sk.amountsFailed === 0 && !aborted && !timedOut;
@@ -2194,11 +2511,26 @@ async function runSkeletonSync({
             rows: slice,
             deleteStale: i === 0 && isExactVerified && !useDeltaCheckpoints && allViewList.length <= MAX_VIEW_ROWS
           });
+          await yieldLoop();
         }
       }
       await activeView.saveSyncState({ ownerId: root, monthKey, sk });
     } catch (err) {
       console.warn(`[ACTIVE VIEW WARN] ${root}:`, err.message);
+    }
+  }
+
+  // Atomic finalize: purge zero-PV buyers and derive rcm_sync_state.buyers from rcm_active_view (same txn).
+  if (!aborted && !timedOut && isCurrentMonth) {
+    try {
+      await finalizeOwnerCounts({
+        root,
+        monthKey,
+        staleIds: [...staleBuyerIds],
+        zeroedBranchIds: zeroedBranches
+      });
+    } catch (err) {
+      console.warn(`[FINALIZE COUNTS WARN] ${root}:`, err.message);
     }
   }
 
@@ -2214,7 +2546,7 @@ async function runSkeletonSync({
   if (io) {
     io.to(root).emit('tree:skeleton-complete', { ...sk, syncedCount: state.count, timedOut });
   }
-  return { aborted, timedOut, skeleton: sk };
+  return { aborted, timedOut, skeleton: sk, deltaNodeIds: [...deltaNodeIds] };
 }
 
 let _cachedScraperRedis = undefined;
@@ -2233,16 +2565,36 @@ function getScraperRedis() {
 const CONCURRENT_SHIELD_TTL_SEC = 45;
 const BRANCH_SHIELD_TTL_SEC = Math.max(60, envNum('RCM_BRANCH_SHIELD_TTL_SEC', 600));
 const PV_SIG_TTL_SEC = 300;
-const localShieldMap = new Map();
-const localPvSigMap = new Map();
+
+// Bounded TTL caches (production runs without Redis, so these must never grow unbounded).
+const localShieldMap = new TtlCache(8000);
+const localPvSigMap = new TtlCache(2000);
+const joiningScanCooldown = new TtlCache(2000);
 const inFlightBranchOwners = new Map();
+const inFlightClaimTs = new Map();
+const INFLIGHT_CLAIM_TTL_MS = 30 * 60 * 1000;
+
+setInterval(() => {
+  localShieldMap.sweep();
+  localPvSigMap.sweep();
+  joiningScanCooldown.sweep();
+  const now = Date.now();
+  for (const [k, ts] of inFlightClaimTs) {
+    if (now - ts > INFLIGHT_CLAIM_TTL_MS) {
+      inFlightClaimTs.delete(k);
+      inFlightBranchOwners.delete(k);
+    }
+  }
+}, 60 * 1000).unref();
 
 function claimInFlightNodes(nodeIds, ownerRootId) {
   const owner = String(ownerRootId);
+  const now = Date.now();
   for (const id of nodeIds || []) {
     const k = String(id || '').trim();
     if (k && !inFlightBranchOwners.has(k)) {
       inFlightBranchOwners.set(k, owner);
+      inFlightClaimTs.set(k, now);
     }
   }
 }
@@ -2250,7 +2602,10 @@ function claimInFlightNodes(nodeIds, ownerRootId) {
 function releaseInFlightNodesByOwner(ownerRootId) {
   const owner = String(ownerRootId);
   for (const [k, v] of inFlightBranchOwners.entries()) {
-    if (v === owner) inFlightBranchOwners.delete(k);
+    if (v === owner) {
+      inFlightBranchOwners.delete(k);
+      inFlightClaimTs.delete(k);
+    }
   }
 }
 
@@ -2260,10 +2615,7 @@ function isNodeClaimedByOtherCrawl(nodeId, selfRootId) {
 }
 
 async function isBranchFreshlyShielded(nodeId) {
-  const k = `branch:${String(nodeId)}`;
-  const exp = localShieldMap.get(k);
-  if (exp && exp > Date.now()) return true;
-  if (exp) localShieldMap.delete(k);
+  if (localShieldMap.get(`branch:${String(nodeId)}`)) return true;
 
   const r = getScraperRedis();
   if (!r) return false;
@@ -2277,11 +2629,10 @@ async function isBranchFreshlyShielded(nodeId) {
 async function markBranchShielded(nodeIds, ttlSec = BRANCH_SHIELD_TTL_SEC) {
   const clean = [...new Set((nodeIds || []).map((x) => String(x || '').trim()).filter(Boolean))];
   if (clean.length === 0) return;
-  const expMs = Date.now() + ttlSec * 1000;
-  const nowStr = String(Date.now());
   for (let i = 0; i < Math.min(clean.length, 2000); i++) {
-    localShieldMap.set(`branch:${clean[i]}`, expMs);
+    localShieldMap.set(`branch:${clean[i]}`, 1, ttlSec * 1000);
   }
+  const nowStr = String(Date.now());
   const r = getScraperRedis();
   if (!r) return;
   try {
@@ -2411,9 +2762,7 @@ async function detectMissingDirectLegs(session, rootId, directLegs = [], topPvRo
 
 async function isShieldedRecently(distNo) {
   const key = String(distNo);
-  const exp = localShieldMap.get(key);
-  if (exp && exp > Date.now()) return true;
-  if (exp) localShieldMap.delete(key);
+  if (localShieldMap.get(key)) return true;
 
   const r = getScraperRedis();
   if (!r) return false;
@@ -2427,11 +2776,9 @@ async function isShieldedRecently(distNo) {
 async function markShielded(ids, ttlSec = CONCURRENT_SHIELD_TTL_SEC) {
   if (!Array.isArray(ids) || ids.length === 0) return;
   const nowStr = String(Date.now());
-  const expMs = Date.now() + ttlSec * 1000;
 
-  if (localShieldMap.size > 15000) localShieldMap.clear();
   for (let i = 0; i < Math.min(ids.length, 5000); i++) {
-    localShieldMap.set(String(ids[i]), expMs);
+    localShieldMap.set(String(ids[i]), 1, ttlSec * 1000);
   }
 
   const r = getScraperRedis();
@@ -2461,8 +2808,7 @@ async function markShielded(ids, ttlSec = CONCURRENT_SHIELD_TTL_SEC) {
 async function getLastPvSig(distNo, monthKey) {
   const k = `${distNo}:${monthKey}`;
   const mem = localPvSigMap.get(k);
-  if (mem && mem.exp > Date.now()) return mem.sig;
-  if (mem) localPvSigMap.delete(k);
+  if (mem) return mem;
 
   const r = getScraperRedis();
   if (!r) return null;
@@ -2475,7 +2821,7 @@ async function getLastPvSig(distNo, monthKey) {
 
 async function setLastPvSig(distNo, monthKey, sig, ttlSec = PV_SIG_TTL_SEC) {
   const k = `${distNo}:${monthKey}`;
-  localPvSigMap.set(k, { sig: String(sig), exp: Date.now() + ttlSec * 1000 });
+  localPvSigMap.set(k, String(sig), ttlSec * 1000);
 
   const r = getScraperRedis();
   if (!r) return;
@@ -2489,7 +2835,7 @@ async function setLastPvSig(distNo, monthKey, sig, ttlSec = PV_SIG_TTL_SEC) {
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2 & Pass 3: Member-Count Delta Structure Crawl (Skips Terminated & Zero-Delta)
+// Pass 2 & Pass 3: Structure Crawl (Skips Terminated & Zero-Delta)
 // ---------------------------------------------------------------------------
 async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT, excludeLegIds = null, ckptMap = null) {
   const rootStr = String(rootId);
@@ -2548,6 +2894,7 @@ async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT, excludeLegI
           frontier.push(id);
         }
       }
+      await yieldLoop();
     }
 
     collected.sort(
@@ -2618,6 +2965,7 @@ async function runStructureCrawl({
   const crawledBranchNodes = [];
   const newJoiningsFound = [];
   let aborted = false;
+  let truncated = false;
   let scanned = 0;
 
   claimInFlightNodes(seedIds, root);
@@ -2638,7 +2986,10 @@ async function runStructureCrawl({
     }
 
     if (!node.deepBranch && scanned >= DELTA_SCAN_LIMIT) return;
-    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) return;
+    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) {
+      truncated = true;
+      return;
+    }
     if (!node.deepBranch) scanned += 1;
     crawledBranchNodes.push(key);
 
@@ -2664,7 +3015,9 @@ async function runStructureCrawl({
 
       const existingMap = await findExistingNodesMap(parsedKids.map((p) => p.id));
 
-      for (const parsed of parsedKids) {
+      for (let pi = 0; pi < parsedKids.length; pi += 1) {
+        const parsed = parsedKids[pi];
+        if (pi > 0 && pi % 100 === 0) await yieldLoop();
         const childId = String(parsed.id);
         const existingNode = existingMap.get(childId) || null;
         const existedBefore = Boolean(existingNode);
@@ -2722,10 +3075,11 @@ async function runStructureCrawl({
           }
         }
 
+        // NOTE: the old `memberCntChanged` test compared children_count with ckpt.memberCnt, which are
+        // written together => always equal => never true. New-joining discovery in deeper branches is now
+        // driven by skeleton PV deltas (prioritySeeds) + new/deep nodes.
         if (parsed.status !== 0 && !visited.has(childId) && visited.size < MAX_NESTED_SET_NODES) {
-          const prevCkpt = ckptMap.get(childId);
-          const memberCntChanged = Boolean(prevCkpt && Number(existingNode?.children_count || 0) !== Number(prevCkpt.memberCnt || 0));
-          if (childDeep || !existedBefore || memberCntChanged) {
+          if (childDeep || !existedBefore) {
             claimInFlightNodes([childId], root);
             queue.push({ distNo: childId, depth: node.depth + 1, deepBranch: childDeep });
           }
@@ -2737,19 +3091,26 @@ async function runStructureCrawl({
       if (err.message === 'SESSION_EXPIRED') {
         aborted = true;
         state.error = 'SESSION_EXPIRED';
+      } else if (err.message === 'PORTAL_PAUSED') {
+        aborted = true;
+        state.error = 'PORTAL_PAUSED';
       }
     }
   };
 
   while (queue.length > 0 && !aborted) {
     if (!fullTree && scanned >= DELTA_SCAN_LIMIT) break;
-    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) break;
+    if (Date.now() - startedAtMs > MAX_STRUCTURE_MS) {
+      truncated = queue.length > 0;
+      break;
+    }
     const batch = queue.splice(0, CRAWL_CONCURRENCY);
     await Promise.all(batch.map(processNode));
     await sleep(randomBetween(NODE_DELAY_MIN_MS, NODE_DELAY_MAX_MS));
   }
 
   releaseInFlightNodesByOwner(root);
+  state.structureTruncated = Boolean(truncated);
   if (!aborted) {
     if (fullTree || hasDeepLegs) {
       await rebuildNestedSetForRoot(root);
@@ -2759,9 +3120,12 @@ async function runStructureCrawl({
     }
     triggerCacheRefresh(root);
     await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
-    await markBranchShielded(crawledBranchNodes, BRANCH_SHIELD_TTL_SEC);
+    // an incomplete (time-truncated) crawl must NOT be shielded as if it were complete
+    if (!(fullTree && truncated)) {
+      await markBranchShielded(crawledBranchNodes, BRANCH_SHIELD_TTL_SEC);
+    }
   }
-  return { aborted, newJoiningsFound };
+  return { aborted, newJoiningsFound, truncated };
 }
 
 function startBackgroundTreeCrawler({
@@ -2788,217 +3152,238 @@ function startBackgroundTreeCrawler({
     startedAt: new Date(),
     finishedAt: null,
     error: null,
-    phase: 'STARTING',
+    phase: 'QUEUED',
+    mode: forceFullCrawl === true ? 'FULL' : 'DELTA', // set early so ancestor-coalescing sees it during the skeleton phase
     skeletonDone: false,
-    skeleton: null
+    skeleton: null,
+    structureTruncated: false
   };
 
   activeCrawls.set(root, state);
 
   setImmediate(async () => {
+    // Global crawl cap: protects the event loop / DB / portal when many users sync at once.
+    await acquireCrawlSlot();
+    state.phase = 'STARTING';
+
     let aborted = false;
     let wasShieldedBeforeRun = false;
     let hasExistingTree = false;
     let changedLegIds = null;
     let missingLegIds = new Set();
     let hasMissingLegs = false;
+    let skeletonDeltaIds = [];
     const ist = getIstCalendarParts();
     const m = Number(month) || ist.month;
     const y = Number(year) || ist.year;
     const monthKey = buildMonthKey(m, y);
 
     try {
-      await ensureDiscoveryColumns();
-      await ensureUpgradeSchemaReady();
-      await ensureMonthRolloverReset(monthKey);
+      try {
+        await ensureDiscoveryColumns();
+        await ensureUpgradeSchemaReady();
+        await ensureMonthRolloverReset(monthKey);
 
-      wasShieldedBeforeRun = await isShieldedRecently(root);
-      hasExistingTree = await hasExistingSubtree(root);
-      claimInFlightNodes([root], root);
+        wasShieldedBeforeRun = await isShieldedRecently(root);
+        hasExistingTree = await hasExistingSubtree(root);
+        claimInFlightNodes([root], root);
 
-      // Pass 0: Macro & direct-leg delta check against per-owner checkpoints
-      const [pvSnap, ckptMap, ownerMeta] = await Promise.all([
-        fetchPvOnlyFull(session, root, m, y),
-        loadOwnerBranchCheckpoints(root, monthKey),
-        alertService && typeof alertService.getOwnerSyncMeta === 'function'
-          ? alertService.getOwnerSyncMeta(root, { bypassCache: true })
-          : Promise.resolve(null)
-      ]);
-      const effectiveMacroPv = round2(Math.max(pvSnap.ok ? pvSnap.groupPv : 0, parseNum(knownMacroPv)));
+        // Pass 0: Macro & direct-leg delta check against per-owner checkpoints
+        const [pvSnap, ckptMap, ownerMeta] = await Promise.all([
+          fetchPvOnlyFull(session, root, m, y),
+          loadOwnerBranchCheckpoints(root, monthKey),
+          alertService && typeof alertService.getOwnerSyncMeta === 'function'
+            ? alertService.getOwnerSyncMeta(root, { bypassCache: true })
+            : Promise.resolve(null)
+        ]);
+        const effectiveMacroPv = round2(pvSnap.ok ? pvSnap.groupPv : parseNum(knownMacroPv));
 
-      const topPvRows = effectiveMacroPv > 0
-        ? await fetchPvChildren(session, root, m, y).catch(() => [])
-        : [];
+        const topPvRows = effectiveMacroPv > 0
+          ? await fetchPvChildren(session, root, m, y).catch((e) => {
+              if (e.message === 'SESSION_EXPIRED' || e.message === 'PORTAL_PAUSED') throw e;
+              return [];
+            })
+          : [];
 
-      const detectedLegs = await detectMissingDirectLegs(session, root, directLegs, topPvRows);
-      missingLegIds = detectedLegs && detectedLegs.missingLegIds ? detectedLegs.missingLegIds : new Set();
-      hasMissingLegs = missingLegIds.size > 0;
-      const legSigParts = topPvRows.map((r) => `${r.id}:${round2(r.groupPv)}`);
-      const prevLegSig = await getLastPvSig(`${root}:legs`, monthKey);
-      const currLegSig = legSigParts.join('|');
+        const detectedLegs = await detectMissingDirectLegs(session, root, directLegs, topPvRows);
+        missingLegIds = detectedLegs && detectedLegs.missingLegIds ? detectedLegs.missingLegIds : new Set();
+        hasMissingLegs = missingLegIds.size > 0;
+        const legSigParts = topPvRows.map((r) => `${r.id}:${round2(r.groupPv)}`);
+        const prevLegSig = await getLastPvSig(`${root}:legs`, monthKey);
+        const currLegSig = legSigParts.join('|');
 
-      const ckptChangedLegs = new Set();
-      for (const r of topPvRows) {
-        const legId = String(r.id);
-        const ckpt = ckptMap.get(legId);
-        if (!ckpt || Math.abs(parseNum(r.groupPv) - ckpt.groupPv) > MONEY_EPS) {
-          ckptChangedLegs.add(legId);
+        const ckptChangedLegs = new Set();
+        for (const r of topPvRows) {
+          const legId = String(r.id);
+          const ckpt = ckptMap.get(legId);
+          if (!ckpt || Math.abs(parseNum(r.groupPv) - ckpt.groupPv) > MONEY_EPS) {
+            ckptChangedLegs.add(legId);
+          }
         }
-      }
 
-      if (prevLegSig && currLegSig && prevLegSig !== currLegSig) {
-        const prevMap = new Map(prevLegSig.split('|').filter(Boolean).map((p) => {
-          const [id, pv] = p.split(':');
-          return [id, parseNum(pv)];
-        }));
-        changedLegIds = new Set(
-          topPvRows
-            .filter((r) => Math.abs(parseNum(r.groupPv) - (prevMap.get(String(r.id)) ?? 0)) > MONEY_EPS || ckptChangedLegs.has(String(r.id)))
-            .map((r) => String(r.id))
+        if (prevLegSig && currLegSig && prevLegSig !== currLegSig) {
+          const prevMap = new Map(prevLegSig.split('|').filter(Boolean).map((p) => {
+            const [id, pv] = p.split(':');
+            return [id, parseNum(pv)];
+          }));
+          changedLegIds = new Set(
+            topPvRows
+              .filter((r) => Math.abs(parseNum(r.groupPv) - (prevMap.get(String(r.id)) ?? 0)) > MONEY_EPS || ckptChangedLegs.has(String(r.id)))
+              .map((r) => String(r.id))
+          );
+        } else if (ckptChangedLegs.size > 0) {
+          changedLegIds = ckptChangedLegs;
+        }
+
+        const currentSig = effectiveMacroPv > 0
+          ? `${effectiveMacroPv}:${round2(pvSnap.ok ? pvSnap.selfPv : 0)}`
+          : null;
+        const prevSig = currentSig ? await getLastPvSig(root, monthKey) : null;
+
+        let hasProcessedGap = true;
+        if (sequelize && effectiveMacroPv > 0) {
+          const stRows = await dbRetry(
+            () =>
+              sequelize.query(
+                'SELECT state, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
+                {
+                  replacements: { owner: Number(root), monthKey },
+                  type: sequelize.QueryTypes.SELECT
+                }
+              ),
+            2,
+            200
+          ).catch(() => []);
+          const st = stRows[0];
+          if (st && st.state === 'VERIFIED' && Math.abs(effectiveMacroPv - parseNum(st.processed_pv)) <= MONEY_EPS) {
+            hasProcessedGap = false;
+          }
+        }
+
+        const lastFullAt = ownerMeta?.last_full_sync_at ? new Date(ownerMeta.last_full_sync_at).getTime() : 0;
+        const needsDailyReconcile = lastFullAt > 0 && (Date.now() - lastFullAt > FULL_RECONCILE_INTERVAL_MS);
+
+        const hasLegChange = Boolean(changedLegIds && changedLegIds.size > 0);
+        const branchRecentlySynced = await isBranchFreshlyShielded(root);
+        const activeAncestor = await findActiveAncestorCrawl(root);
+        const coalescedToRunningUpline = Boolean(
+          activeAncestor &&
+          activeAncestor.mode === 'FULL' &&
+          !hasMissingLegs &&
+          !hasLegChange &&
+          forceFullCrawl !== true
         );
-      } else if (ckptChangedLegs.size > 0) {
-        changedLegIds = ckptChangedLegs;
-      }
 
-      const currentSig = effectiveMacroPv > 0
-        ? `${effectiveMacroPv}:${round2(pvSnap.ok ? pvSnap.selfPv : 0)}`
-        : null;
-      const prevSig = currentSig ? await getLastPvSig(root, monthKey) : null;
+        const pvUnchanged = Boolean(
+          currentSig &&
+          prevSig &&
+          currentSig === prevSig &&
+          hasExistingTree &&
+          !hasMissingLegs &&
+          !hasProcessedGap &&
+          !hasLegChange &&
+          !needsDailyReconcile &&
+          (wasShieldedBeforeRun || branchRecentlySynced)
+        );
 
-      let hasProcessedGap = true;
-      if (sequelize && effectiveMacroPv > 0) {
-        const stRows = await dbRetry(
-          () =>
-            sequelize.query(
-              'SELECT state, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
-              {
-                replacements: { owner: Number(root), monthKey },
-                type: sequelize.QueryTypes.SELECT
-              }
-            ),
-          2,
-          200
-        ).catch(() => []);
-        const st = stRows[0];
-        if (st && st.state === 'VERIFIED' && Math.abs(effectiveMacroPv - parseNum(st.processed_pv)) <= MONEY_EPS) {
-          hasProcessedGap = false;
-        }
-      }
+        if ((pvUnchanged || coalescedToRunningUpline) && forceFullCrawl !== true) {
+          state.phase = coalescedToRunningUpline ? 'COALESCED_TO_ACTIVE_UPLINE' : 'SKELETON_SKIPPED_PV_UNCHANGED';
+          state.skeletonDone = true;
+          triggerCacheRefresh(root);
+        } else {
+          const targetedSkeletonLegs =
+            hasExistingTree && !hasMissingLegs && !hasProcessedGap && hasLegChange && !needsDailyReconcile && forceFullCrawl !== true
+              ? changedLegIds
+              : null;
 
-      const lastFullAt = ownerMeta?.last_full_sync_at ? new Date(ownerMeta.last_full_sync_at).getTime() : 0;
-      const needsDailyReconcile = lastFullAt > 0 && (Date.now() - lastFullAt > FULL_RECONCILE_INTERVAL_MS);
-
-      const hasLegChange = Boolean(changedLegIds && changedLegIds.size > 0);
-      const branchRecentlySynced = await isBranchFreshlyShielded(root);
-      const activeAncestor = await findActiveAncestorCrawl(root);
-      const coalescedToRunningUpline = Boolean(
-        activeAncestor &&
-        activeAncestor.mode === 'FULL' &&
-        !hasMissingLegs &&
-        !hasLegChange &&
-        forceFullCrawl !== true
-      );
-
-      const pvUnchanged = Boolean(
-        currentSig &&
-        prevSig &&
-        currentSig === prevSig &&
-        hasExistingTree &&
-        !hasMissingLegs &&
-        !hasProcessedGap &&
-        !hasLegChange &&
-        !needsDailyReconcile &&
-        (wasShieldedBeforeRun || branchRecentlySynced)
-      );
-
-      if ((pvUnchanged || coalescedToRunningUpline) && forceFullCrawl !== true) {
-        state.phase = coalescedToRunningUpline ? 'COALESCED_TO_ACTIVE_UPLINE' : 'SKELETON_SKIPPED_PV_UNCHANGED';
-        state.skeletonDone = true;
-        triggerCacheRefresh(root);
-      } else {
-        const targetedSkeletonLegs =
-          hasExistingTree && !hasMissingLegs && !hasProcessedGap && hasLegChange && !needsDailyReconcile && forceFullCrawl !== true
-            ? changedLegIds
-            : null;
-
-        const r = await runSkeletonSync({
-          session,
-          root,
-          month: m,
-          year: y,
-          state,
-          io,
-          knownMacroPv: effectiveMacroPv,
-          allowedLegIds: targetedSkeletonLegs,
-          forceFullDelta: Boolean(forceFullCrawl === true || needsDailyReconcile)
-        });
-        aborted = r.aborted;
-        if (!aborted && currentSig && r.skeleton?.state === 'VERIFIED') {
-          await setLastPvSig(root, monthKey, currentSig);
-        }
-      }
-
-      if (!aborted && currLegSig) {
-        await setLastPvSig(`${root}:legs`, monthKey, currLegSig);
-      }
-
-      if (typeof onComplete === 'function') {
-        try { await onComplete({ root, phase: 'SKELETON_DONE', count: state.count, isComplete: false }); } catch {}
-      }
-    } catch (err) {
-      state.error = err.message;
-    }
-
-    if (!aborted) {
-      const isFirstTimeTree = !hasExistingTree;
-      const runFull = forceFullCrawl === true || isFirstTimeTree;
-      state.mode = runFull ? 'FULL' : (hasMissingLegs ? 'PARTIAL_LEGS' : 'DELTA');
-
-      const activeAncestorAfterSkeleton = await findActiveAncestorCrawl(root);
-      const skipDueToAncestorFull = Boolean(
-        activeAncestorAfterSkeleton &&
-        activeAncestorAfterSkeleton.mode === 'FULL' &&
-        !hasMissingLegs &&
-        !runFull
-      );
-
-      const shouldRunStructure =
-        !skipDueToAncestorFull &&
-        (runFull || hasMissingLegs || !wasShieldedBeforeRun || Boolean(changedLegIds && changedLegIds.size > 0));
-
-      if (shouldRunStructure) {
-        try {
-          const prioritySeeds = changedLegIds && changedLegIds.size > 0
-            ? [root, ...changedLegIds]
-            : null;
-          await runStructureCrawl({
+          const r = await runSkeletonSync({
             session,
             root,
             month: m,
             year: y,
             state,
             io,
-            fullTree: runFull,
-            prioritySeeds,
-            deepExpandLegIds: hasMissingLegs ? missingLegIds : null,
-            changedLegIds,
-            onActivityEvent
+            knownMacroPv: effectiveMacroPv,
+            allowedLegIds: targetedSkeletonLegs,
+            forceFullDelta: Boolean(forceFullCrawl === true || needsDailyReconcile)
           });
-        } catch (err) {
-          state.error = err.message;
+          aborted = r.aborted;
+          skeletonDeltaIds = Array.isArray(r.deltaNodeIds) ? r.deltaNodeIds : [];
+          if (!aborted && currentSig && r.skeleton?.state === 'VERIFIED') {
+            await setLastPvSig(root, monthKey, currentSig);
+          }
         }
+
+        if (!aborted && currLegSig) {
+          await setLastPvSig(`${root}:legs`, monthKey, currLegSig);
+        }
+
+        if (typeof onComplete === 'function') {
+          try { await onComplete({ root, phase: 'SKELETON_DONE', count: state.count, isComplete: false }); } catch {}
+        }
+      } catch (err) {
+        state.error = err.message;
+        if (err.message === 'SESSION_EXPIRED' || err.message === 'PORTAL_PAUSED') aborted = true;
       }
 
-      triggerCacheRefresh(root);
-      await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
-      await markBranchShielded([root], BRANCH_SHIELD_TTL_SEC);
+      if (!aborted) {
+        const isFirstTimeTree = !hasExistingTree;
+        const runFull = forceFullCrawl === true || isFirstTimeTree;
+        state.mode = runFull ? 'FULL' : (hasMissingLegs ? 'PARTIAL_LEGS' : 'DELTA');
+
+        const activeAncestorAfterSkeleton = await findActiveAncestorCrawl(root);
+        const skipDueToAncestorFull = Boolean(
+          activeAncestorAfterSkeleton &&
+          activeAncestorAfterSkeleton.mode === 'FULL' &&
+          !hasMissingLegs &&
+          !runFull
+        );
+
+        const shouldRunStructure =
+          !skipDueToAncestorFull &&
+          (runFull || hasMissingLegs || !wasShieldedBeforeRun || Boolean(changedLegIds && changedLegIds.size > 0) || skeletonDeltaIds.length > 0);
+
+        if (shouldRunStructure) {
+          try {
+            // Seeds = changed legs + deeper branches whose group PV moved in the skeleton pass (new joinings live there).
+            const seedSet = new Set([root]);
+            if (changedLegIds) for (const id of changedLegIds) seedSet.add(String(id));
+            for (const id of skeletonDeltaIds.slice(0, 300)) seedSet.add(String(id));
+            const prioritySeeds = seedSet.size > 1 ? [...seedSet] : null;
+            await runStructureCrawl({
+              session,
+              root,
+              month: m,
+              year: y,
+              state,
+              io,
+              fullTree: runFull,
+              prioritySeeds,
+              deepExpandLegIds: hasMissingLegs ? missingLegIds : null,
+              changedLegIds,
+              onActivityEvent
+            });
+          } catch (err) {
+            state.error = err.message;
+          }
+        }
+
+        triggerCacheRefresh(root);
+        await markShielded([root], CONCURRENT_SHIELD_TTL_SEC);
+        if (!state.structureTruncated) {
+          await markBranchShielded([root], BRANCH_SHIELD_TTL_SEC);
+        }
+      }
+    } catch (fatal) {
+      state.error = state.error || fatal.message;
+    } finally {
+      releaseInFlightNodesByOwner(root);
+
+      state.running = false;
+      state.finishedAt = new Date();
+      state.phase = state.error ? 'ABORTED' : 'DONE';
+      releaseCrawlSlot();
     }
-
-    releaseInFlightNodesByOwner(root);
-
-    state.running = false;
-    state.finishedAt = new Date();
-    state.phase = state.error ? 'ABORTED' : 'DONE';
 
     if (typeof onComplete === 'function') {
       try { await onComplete({ root, phase: state.phase, count: state.count, isComplete: true, error: state.error }); } catch {}
@@ -3069,54 +3454,59 @@ async function fetchChildrenOnDemand(rootId, parentId) {
     }
 
     const activeKids = parsedKids.filter((p) => (pvById.get(String(p.id))?.groupPv || p.groupPv || 0) > MONEY_EPS);
-    if (activeKids.length > 0) {
-      await Promise.all(
-        activeKids.slice(0, 30).map(async (kid) => {
-          try {
-            const [dInfo, pFull] = await Promise.all([
-              fetchDistributorInfo(session, kid.id).catch(() => ({ ok: false })),
-              fetchPvOnlyFull(session, kid.id, m, y).catch(() => ({ ok: false }))
-            ]);
-            if (dInfo.ok || pFull.ok) {
-              const existingNode = existingMap.get(String(kid.id)) || null;
-              const liveSelf = round2(Math.max(pFull.selfPv || 0, dInfo.selfPv || 0));
-              const liveGroup = round2(Math.max(pFull.groupPv || 0, pvById.get(String(kid.id))?.groupPv || 0, liveSelf));
-              const liveAmt = dInfo.ok ? round2(dInfo.amt || 0) : 0;
-              const liveStatus = liveSelf > MONEY_EPS ? 1 : (dInfo.ok ? (dInfo.terminated ? 0 : 1) : 1);
-              await safeUpsert(DownlineNode, {
-                buyer_id: String(kid.id),
-                dist_no: String(kid.id),
-                root_buyer_id: existingNode?.root_buyer_id ? Number(existingNode.root_buyer_id) : Number(rootId),
-                parent_id: String(parentId),
-                parent_dist_no: String(parentId),
-                name: dInfo.name || kid.name || `Associate #${kid.id}`,
-                self_pv: liveSelf,
-                current_pv: liveSelf,
-                repurchase_amt: liveAmt,
-                total_group_pv: liveGroup,
-                status: liveStatus,
-                terminated: liveStatus === 0 ? 1 : 0,
-                month_key: monthKey,
-                last_synced_at: new Date()
-              }, `live-child ${kid.id}`);
-              await safeUpsert(MemberMonthlySnapshot, {
-                buyer_id: String(kid.id),
-                month_key: monthKey,
-                month: m,
-                year: y,
-                associate_name: dInfo.name || kid.name || `Associate #${kid.id}`,
-                pv: liveSelf,
-                self_pv: liveSelf,
-                total_pv: liveGroup,
-                total_group_pv: liveGroup,
-                repurchase_amt: liveAmt,
-                status: liveStatus,
-                last_synced_at: new Date()
-              }, `live-child-snap ${kid.id}`);
-            }
-          } catch {}
-        })
-      );
+
+    const refreshKid = async (kid) => {
+      try {
+        const [dInfo, pFull] = await Promise.all([
+          fetchDistributorInfo(session, kid.id).catch(() => ({ ok: false })),
+          fetchPvOnlyFull(session, kid.id, m, y).catch(() => ({ ok: false }))
+        ]);
+        if (!(dInfo.ok || pFull.ok)) return;
+        const existingNode = existingMap.get(String(kid.id)) || null;
+        // Portal value is authoritative (no Math.max): returns/cancellations must be able to LOWER PV.
+        const liveSelf = round2(pFull.ok ? pFull.selfPv : (dInfo.selfPv || 0));
+        const liveGroup = round2(
+          pFull.ok ? pFull.groupPv : (pvById.get(String(kid.id))?.groupPv || liveSelf)
+        );
+        const liveAmt = dInfo.ok ? round2(dInfo.amt || 0) : 0;
+        const liveStatus = liveSelf > MONEY_EPS ? 1 : (dInfo.ok ? (dInfo.terminated ? 0 : 1) : 1);
+        await safeUpsert(DownlineNode, {
+          buyer_id: String(kid.id),
+          dist_no: String(kid.id),
+          root_buyer_id: existingNode?.root_buyer_id ? Number(existingNode.root_buyer_id) : Number(rootId),
+          parent_id: String(parentId),
+          parent_dist_no: String(parentId),
+          name: dInfo.name || kid.name || `Associate #${kid.id}`,
+          self_pv: liveSelf,
+          current_pv: liveSelf,
+          repurchase_amt: liveAmt,
+          total_group_pv: liveGroup,
+          status: liveStatus,
+          terminated: liveStatus === 0 ? 1 : 0,
+          month_key: monthKey,
+          last_synced_at: new Date()
+        }, `live-child ${kid.id}`);
+        await safeUpsert(MemberMonthlySnapshot, {
+          buyer_id: String(kid.id),
+          month_key: monthKey,
+          month: m,
+          year: y,
+          associate_name: dInfo.name || kid.name || `Associate #${kid.id}`,
+          pv: liveSelf,
+          self_pv: liveSelf,
+          total_pv: liveGroup,
+          total_group_pv: liveGroup,
+          repurchase_amt: liveAmt,
+          status: liveStatus,
+          last_synced_at: new Date()
+        }, `live-child-snap ${kid.id}`);
+      } catch {}
+    };
+
+    // bounded concurrency (3) instead of a 30x2 request burst
+    const liveBatch = activeKids.slice(0, 30);
+    for (let i = 0; i < liveBatch.length; i += 3) {
+      await Promise.all(liveBatch.slice(i, i + 3).map(refreshKid));
     }
 
     triggerCacheRefresh(rootId);
@@ -3137,37 +3527,33 @@ function getCrawlStatus(rootId) {
     finishedAt: state.finishedAt,
     error: state.error,
     phase: state.phase,
+    mode: state.mode,
     skeletonDone: state.skeletonDone,
     skeleton: state.skeleton
   };
 }
 
-const joiningScanCooldown = new Map();
-
 async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
   const root = String(rootId);
   if (!session || !sequelize || isPortalCircuitOpen()) return { scanned: 0, newJoinings: 0 };
 
-  const lastAt = joiningScanCooldown.get(root) || 0;
-  if (Date.now() - lastAt < 30 * 1000) {
+  if (joiningScanCooldown.get(root)) {
     return { scanned: 0, newJoinings: 0, cooldown: true };
   }
-  joiningScanCooldown.set(root, Date.now());
+  joiningScanCooldown.set(root, 1, 30 * 1000);
 
   const ist = getIstCalendarParts();
   const mKey = monthKey || ist.monthKey;
 
-  const [knownRows] = await sequelize.query(
-    'SELECT buyer_id, name, parent_id, leg_type, level FROM rcm_downline_nodes WHERE root_buyer_id = :root',
-    { replacements: { root: Number(root) } }
+  // Targeted queries only (the old version loaded EVERY node of the root just for a membership test).
+  const [rootKids] = await sequelize.query(
+    'SELECT buyer_id, leg_type, level FROM rcm_downline_nodes WHERE parent_id = :root LIMIT 5',
+    { replacements: { root } }
   ).catch(() => [[]]);
 
-  const knownMap = new Map();
-  for (const r of knownRows || []) knownMap.set(String(r.buyer_id), r);
-
   const targets = [{ id: root, leg: null, level: 0 }];
-  for (const r of knownRows || []) {
-    if (String(r.parent_id) === root && targets.length < 5) {
+  for (const r of rootKids || []) {
+    if (targets.length < 5) {
       targets.push({ id: String(r.buyer_id), leg: r.leg_type || null, level: Number(r.level || 1) });
     }
   }
@@ -3181,6 +3567,7 @@ async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
     }
   }
 
+  const justAdded = new Set();
   let scanned = 0;
   let newJoinings = 0;
 
@@ -3191,11 +3578,26 @@ async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
       const rawChildren = await fetchDownline(session, target.id, 1);
       scanned += 1;
 
+      const parsedChildren = [];
       for (let idx = 0; idx < (rawChildren || []).length; idx += 1) {
         const c = parseDownlineItem(rawChildren[idx], idx);
-        if (!c) continue;
+        if (c && c.id) parsedChildren.push({ c, idx });
+      }
+      if (parsedChildren.length === 0) continue;
+
+      const existingSet = new Set();
+      const idsToCheck = parsedChildren.map((p) => String(p.c.id));
+      for (let i = 0; i < idsToCheck.length; i += 250) {
+        const rows = await sequelize.query(
+          'SELECT CAST(buyer_id AS CHAR) AS buyer_id FROM rcm_downline_nodes WHERE buyer_id IN (:ids)',
+          { replacements: { ids: idsToCheck.slice(i, i + 250) }, type: sequelize.QueryTypes.SELECT }
+        ).catch(() => []);
+        for (const r of rows || []) existingSet.add(String(r.buyer_id));
+      }
+
+      for (const { c, idx } of parsedChildren) {
         const cid = String(c.id || '').trim();
-        if (!cid || cid === root || knownMap.has(cid)) continue;
+        if (!cid || cid === root || existingSet.has(cid) || justAdded.has(cid)) continue;
 
         const leg = target.id === root ? legLabel(idx) : (target.leg || '');
         const lvl = target.level + 1;
@@ -3248,11 +3650,10 @@ async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
           );
         }
 
-        knownMap.set(cid, { buyer_id: cid, name: memberName, parent_id: target.id, leg_type: leg, level: lvl });
+        justAdded.add(cid);
         newJoinings += 1;
 
         if (alertService && typeof alertService.recordMemberEvent === 'function') {
-          const parentInfo = knownMap.get(target.id);
           await alertService.recordMemberEvent({
             ownerId: root,
             buyerId: cid,
@@ -3266,14 +3667,14 @@ async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
             sponsorId: c.sponsor_id || target.id,
             sponsorName: c.sponsor_name || '',
             parentId: target.id,
-            parentName: (parentInfo && parentInfo.name) || '',
+            parentName: '',
             joinDate: joinIso,
             monthKey: mKey
           });
         }
       }
     } catch (err) {
-      if (err.message === 'SESSION_EXPIRED') break;
+      if (err.message === 'SESSION_EXPIRED' || err.message === 'PORTAL_PAUSED') break;
     }
   }
 
