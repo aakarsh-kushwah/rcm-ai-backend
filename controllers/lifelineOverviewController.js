@@ -181,12 +181,17 @@ exports.getLifelinesOverview = async (req, res) => {
     const _ovCache = global.__ovFastCache || (global.__ovFastCache = new Map());
     const _ovKey = `${rootId}:${targetMemberId}:${cleanReq || currentKey}:${historyMonths}`;
     const _ovHit = !forceRefresh ? _ovCache.get(_ovKey) : null;
-    if (_ovHit && (Date.now() - _ovHit.at) < 45000) {
+    if (_ovHit && (Date.now() - _ovHit.at) < 15000) {
       return res.json(_ovHit.payload);
     }
     const _ovOrigJson = res.json.bind(res);
     res.json = (body) => {
-      try { if (body && body.success !== false) _ovCache.set(_ovKey, { at: Date.now(), payload: body }); } catch {}
+      try {
+        const isWarming = body && (body.warming || (body.data && body.data.warming));
+        if (body && body.success !== false && !isWarming) {
+          _ovCache.set(_ovKey, { at: Date.now(), payload: body });
+        }
+      } catch {}
       return _ovOrigJson(body);
     };
     const OVERVIEW_COLD_SOFT_MS = 1500;

@@ -6,6 +6,8 @@ const alertService = require('../services/rcmAlertService');
 const availKeysMemCache = new Map();
 const ACTIVE_PURCHASERS_SOFT_MS = 4500;
 const AP_FAST_CACHE_TTL_MS = 30 * 1000;
+const apCrawlKickAt = new Map();
+const AP_CRAWL_KICK_COOLDOWN_MS = 5 * 60 * 1000;
 
 const safeTimeout = (promise, ms, fallback) =>
   core && typeof core.withTimeout === 'function'
@@ -574,8 +576,14 @@ exports.getActivePurchasers = async (req, res) => {
     const isLiveMonthReq = !requestedMonthKey || requestedMonthKey === currentKey;
     const forceRefresh = isForceRefreshReq(req);
 
-    // Non-blocking background sync trigger
-    if (isLiveMonthReq && typeof retrieveSessionSafely === 'function') {
+    // Non-blocking background sync trigger (with 5 min cooldown unless forced)
+    const _lastKick = apCrawlKickAt.get(String(rootId)) || 0;
+    if (
+      isLiveMonthReq &&
+      typeof retrieveSessionSafely === 'function' &&
+      (forceRefresh || Date.now() - _lastKick > AP_CRAWL_KICK_COOLDOWN_MS)
+    ) {
+      apCrawlKickAt.set(String(rootId), Date.now());
       setImmediate(() => {
         retrieveSessionSafely(rootId)
           .then((sess) => {
@@ -963,6 +971,11 @@ exports.getAssistantQuery = async (req, res) => {
       (!queryString || /^(all|active|purchasers?|buyers?|leg\s*[a-z]|pv\s*[><=]+\s*\d+)$/i.test(queryString.trim()));
 
     if (isSimpleActiveSqlQuery) {
+      const aqCache = global.__aqFastCache || (global.__aqFastCache = new Map());
+      const aqKey = `${rootId}:${actualCurrentKey}:${legFilter || 'ALL'}:${queryString.toLowerCase()}:${page}:${limit}:${monthCount}`;
+      const aqHit = !isForceRefreshReq(req) ? aqCache.get(aqKey) : null;
+      if (aqHit && Date.now() - aqHit.at < 20000) return sendSafe(res, 200, aqHit.payload);
+
       try {
         const whereParts = ['owner_id = :rootId', 'month_key = :mKey', 'buyer_id <> :rootId', 'self_pv > 0'];
         const params = { rootId: Number(rootId), mKey: actualCurrentKey };
@@ -1079,7 +1092,7 @@ exports.getAssistantQuery = async (req, res) => {
             };
           });
 
-          return sendSafe(res, 200, {
+          const aqPayload = {
             success: true,
             fastSql: true,
             rootBuyerId: rootId,
@@ -1090,7 +1103,10 @@ exports.getAssistantQuery = async (req, res) => {
             hasMore: offset + fastRows.length < totalCount && fastRows.length === limit,
             count: totalCount,
             data: fastRows
-          });
+          };
+          if (aqCache.size > 200) aqCache.clear();
+          aqCache.set(aqKey, { at: Date.now(), payload: aqPayload });
+          return sendSafe(res, 200, aqPayload);
         }
       } catch (fastAqErr) {
         console.warn('[FAST ASSISTANT QUERY SQL FALLBACK]:', fastAqErr.message);
@@ -1313,7 +1329,7 @@ exports.getGroupAlerts = async (req, res) => {
     const limit = Math.min(Math.max(safeNumber(req.query.limit, 120), 1), 250);
     const _alCache = global.__alertsFastCache || (global.__alertsFastCache = new Map());
     const _alKey = `${rootId}:${type}:${limit}`;
-    const _alHit = _alCache.get(_alKey);
+    const _alHit = isForceRefreshReq(req) ? null : _alCache.get(_alKey);
     let alerts, unreadCount;
     if (_alHit && Date.now() - _alHit.at < 15000) {
       alerts = _alHit.alerts;
