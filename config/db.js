@@ -63,6 +63,7 @@ const isTransientDbError = (err) => {
 };
 
 const buildSslConfig = () => {
+  if (String(process.env.DB_SSL || '').toLowerCase() === 'false') return false;
   const sslConfig = {
     require: true,
     rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
