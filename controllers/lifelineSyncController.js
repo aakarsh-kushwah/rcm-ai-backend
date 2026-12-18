@@ -649,7 +649,7 @@ exports.liveCheckLifelines = async (req, res) => {
               .filter((kid) => kid && kid.id)
               .map((kid) =>
                 DownlineNode.update(
-                  { total_group_pv: round2(kid.groupPv || 0), month_key: monthKey, last_synced_at: new Date() },
+                  { total_group_pv: round2(kid.groupPv || 0), group_pv: round2(kid.groupPv || 0), month_key: monthKey, last_synced_at: new Date() },
                   { where: { buyer_id: Number(kid.id), root_buyer_id: Number(rootId) } }
                 ).catch(() => {})
               )

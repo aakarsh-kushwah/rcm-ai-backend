@@ -273,7 +273,7 @@ exports.getLifelinesOverview = async (req, res) => {
       const directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
         const lk = String(ch.leg || ch.root_leg || String.fromCharCode(65 + idx)).toUpperCase().replace(/^LEG\s*/, '').trim() || String.fromCharCode(65 + idx);
         const agg = legAggMap.get(lk) || {};
-        const _chPv = safeNumber(ch.group_pv, 0) > 0 ? safeNumber(ch.group_pv, 0) : (safeNumber(ch.total_pv, 0) > 0 ? safeNumber(ch.total_pv, 0) : safeNumber(ch.pv, 0)); const legPv = round2(_chPv > 0 ? _chPv : safeNumber(agg.pv_sum, 0));
+        const _chPv = safeNumber(ch.total_group_pv, 0) > 0 ? safeNumber(ch.total_group_pv, 0) : (safeNumber(ch.group_pv, 0) > 0 ? safeNumber(ch.group_pv, 0) : (safeNumber(ch.total_pv, 0) > 0 ? safeNumber(ch.total_pv, 0) : safeNumber(ch.pv, 0))); const legPv = round2(_chPv > 0 ? _chPv : safeNumber(agg.pv_sum, 0));
         return {
           leg: lk,
           leg_letter: lk,
