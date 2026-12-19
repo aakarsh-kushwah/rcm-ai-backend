@@ -1,3 +1,4 @@
+const { getSmartCache: _ovRedisGet, setSmartCache: _ovRedisSet } = require('../config/redis');
 'use strict';
 
 const core = require('../services/lifelineCore');
@@ -181,16 +182,27 @@ exports.getLifelinesOverview = async (req, res) => {
     const forceRefresh = isForceRefreshReq(req);
     const _ovCache = global.__ovFastCache || (global.__ovFastCache = new Map());
     const _ovKey = `${rootId}:${targetMemberId}:${cleanReq || currentKey}:${historyMonths}`;
+    const _ovRedisKey = `ov:v1:${_ovKey}`;
     const _ovHit = !forceRefresh ? _ovCache.get(_ovKey) : null;
-    if (_ovHit && (Date.now() - _ovHit.at) < 15000) {
+    if (_ovHit && (Date.now() - _ovHit.at) < 20000) {
       return res.json(_ovHit.payload);
+    }
+    if (!forceRefresh) {
+      const _ovRedisHit = await _ovRedisGet(_ovRedisKey);
+      if (_ovRedisHit) {
+        if (_ovCache.size >= 300) _ovCache.delete(_ovCache.keys().next().value);
+        _ovCache.set(_ovKey, { at: Date.now(), payload: _ovRedisHit });
+        return res.json(_ovRedisHit);
+      }
     }
     const _ovOrigJson = res.json.bind(res);
     res.json = (body) => {
       try {
         const isWarming = body && (body.warming || (body.data && body.data.warming));
         if (body && body.success !== false && !isWarming) {
+          if (_ovCache.size >= 300) _ovCache.delete(_ovCache.keys().next().value);
           _ovCache.set(_ovKey, { at: Date.now(), payload: body });
+          _ovRedisSet(_ovRedisKey, body, 25).catch(() => {});
         }
       } catch {}
       return _ovOrigJson(body);

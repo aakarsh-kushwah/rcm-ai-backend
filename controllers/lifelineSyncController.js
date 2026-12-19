@@ -1,3 +1,4 @@
+const { getSmartCache: _lcRedisGet, setSmartCache: _lcRedisSet } = require('../config/redis');
 'use strict';
 
 const core = require('../services/lifelineCore');
@@ -523,6 +524,13 @@ exports.liveCheckLifelines = async (req, res) => {
     if (!forceLiveCheck && cachedLive && Date.now() - cachedLive.at < LIVE_CHECK_FRESH_MS) {
       return sendSafe(res, 200, { ...cachedLive.payload, cachedFresh: true });
     }
+    if (!forceLiveCheck) {
+      const redisLive = await _lcRedisGet(`lc:v1:${cacheKey}`);
+      if (redisLive) {
+        liveCheckResultCache.set(cacheKey, { at: Date.now(), payload: redisLive });
+        return sendSafe(res, 200, { ...redisLive, cachedFresh: true });
+      }
+    }
 
     const session = await withTimeout(retrieveSessionSafely(rootId), 3000, null);
     if (!session) {
@@ -553,7 +561,7 @@ exports.liveCheckLifelines = async (req, res) => {
         )
       : [];
 
-    const liveMacro = await syncLivePortalMacro({ rootId, session, force: forceLiveCheck, month, year });
+    const liveMacro = await withTimeout(syncLivePortalMacro({ rootId, session, force: forceLiveCheck, month, year }).catch(() => null), 4000, null);
     if (!liveMacro || !liveMacro.ok) {
       return sendSafe(res, 200, {
         success: true, hasSession: true, sessionExpired: false, liveCheckSkipped: true, pvChanged: false, deltaTriggered: false
@@ -592,6 +600,7 @@ exports.liveCheckLifelines = async (req, res) => {
       checkedAt: liveMacro.checkedAt || new Date().toISOString()
     };
     liveCheckResultCache.set(cacheKey, { at: Date.now(), payload: responsePayload });
+    _lcRedisSet(`lc:v1:${cacheKey}`, responsePayload, 15).catch(() => {});
     if (liveCheckResultCache.size > 2000) liveCheckResultCache.clear();
 
     // DB + turnover + RAM graph are already atomically updated before responding

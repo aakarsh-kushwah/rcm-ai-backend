@@ -529,8 +529,18 @@ function initClosingCronJobs() {
   logger.info({}, '⏰ [CLOSING-CRON] Built-in IST scheduler initialized (23:58 & 23:59 IST month-end + 06:00 IST reconcile).');
 }
 
+
+function stopClosingCronJobs() {
+  if (schedulerTimer) {
+    clearInterval(schedulerTimer);
+    schedulerTimer = null;
+    logger.info("?? [CLOSING-CRON] Scheduler stopped cleanly.");
+  }
+}
+
 module.exports = {
   initClosingCronJobs,
+  stopClosingCronJobs,
   runMonthEndClosingJob,
   syncSingleRootSnapshot,
   getCurrentMonthKey,

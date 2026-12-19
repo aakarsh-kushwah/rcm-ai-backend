@@ -1106,18 +1106,40 @@ function createWriter(limit = WRITER_CONCURRENCY, maxQueue = WRITER_MAX_QUEUE) {
   const queue = [];
   let active = 0;
   let failures = 0;
+  let consecutiveConnFails = 0;
+  let circuitOpenUntil = 0;
+  let retryTimer = null;
   const idleWaiters = [];
   const spaceWaiters = [];
 
   const pump = () => {
+    const now = Date.now();
+    if (circuitOpenUntil > now) {
+      if (!retryTimer && queue.length > 0) {
+        retryTimer = setTimeout(() => { retryTimer = null; pump(); }, circuitOpenUntil - now);
+      }
+      return;
+    }
     while (active < limit && queue.length > 0) {
       const fn = queue.shift();
       active += 1;
       Promise.resolve()
         .then(fn)
+        .then(() => {
+          consecutiveConnFails = 0;
+        })
         .catch((err) => {
           failures += 1;
-          console.warn('[WRITER WARN]:', err.message);
+          const msg = String(err && err.message || '');
+          if (/ETIMEDOUT|ECONNRESET|ECONNREFUSED|PROTOCOL_CONNECTION_LOST|ConnectionAcquireTimeout/i.test(msg)) {
+            consecutiveConnFails += 1;
+            if (consecutiveConnFails >= 5) {
+              circuitOpenUntil = Date.now() + 15000;
+              consecutiveConnFails = 0;
+              console.warn('[WRITER CIRCUIT OPEN] 5 DB timeouts in a row; pausing writes for 15s');
+            }
+          }
+          console.warn('[WRITER WARN]:', msg);
         })
         .finally(() => {
           active -= 1;
@@ -1993,6 +2015,63 @@ async function runSkeletonSync({
     }
   };
 
+  const NODE_BATCH_SIZE = Math.max(25, Number(process.env.RCM_NODE_BATCH_SIZE || 150));
+  const NODE_BATCH_MS = 1500;
+  const nodeBatchMap = new Map();
+  let lastNodeFlushMs = Date.now();
+
+  const flushNodeBatch = async (force = false) => {
+    if (nodeBatchMap.size === 0) return;
+    if (!force && nodeBatchMap.size < NODE_BATCH_SIZE && (Date.now() - lastNodeFlushMs) < NODE_BATCH_MS) return;
+
+    const entries = [...nodeBatchMap.values()];
+    nodeBatchMap.clear();
+    lastNodeFlushMs = Date.now();
+
+    const rawAttrs = DownlineNode && DownlineNode.rawAttributes ? DownlineNode.rawAttributes : null;
+    const groups = new Map();
+    for (const row of entries) {
+      const sig = Object.keys(row).sort().join(',');
+      let g = groups.get(sig);
+      if (!g) { g = []; groups.set(sig, g); }
+      g.push(row);
+    }
+
+    for (const group of groups.values()) {
+      const updateCols = Object.keys(group[0]).filter(
+        (k) => k !== 'buyer_id' && (!rawAttrs || Object.prototype.hasOwnProperty.call(rawAttrs, k))
+      );
+      let bulkOk = false;
+      if (DownlineNode && typeof DownlineNode.bulkCreate === 'function' && updateCols.length > 0) {
+        try {
+          await dbRetry(() => DownlineNode.bulkCreate(group, { updateOnDuplicate: updateCols }), 3, 250);
+          bulkOk = true;
+        } catch (err) {
+          console.warn(`[DB BULK UPSERT FALLBACK] (${group.length} rows):`, err.message);
+        }
+      }
+      if (!bulkOk) {
+        for (const row of group) {
+          await safeUpsert(DownlineNode, row, `skeleton ${row.buyer_id}`, { rethrow: true });
+        }
+      }
+    }
+
+    if (sequelize && monthKeyColumnReady && (!rawAttrs || !rawAttrs.month_key)) {
+      const ids = entries.map((r) => r.buyer_id).filter(Boolean);
+      if (ids.length > 0) {
+        await dbRetry(
+          () => sequelize.query(
+            'UPDATE rcm_downline_nodes SET month_key = :mk WHERE buyer_id IN (:ids)',
+            { replacements: { mk: String(monthKey), ids } }
+          ),
+          2,
+          200
+        ).catch(() => {});
+      }
+    }
+  };
+
   const writeNode = async (fields) => {
     const existingPrev = prevNodeMap.get(String(fields.buyer_id));
     const preservedRoot = existingPrev?.rootBuyerId ? Number(existingPrev.rootBuyerId) : Number(root);
@@ -2011,7 +2090,11 @@ async function runSkeletonSync({
       delete payload.parent_id;
       delete payload.parent_dist_no;
     }
-    await safeUpsert(DownlineNode, payload, `skeleton ${fields.buyer_id}`, { rethrow: true });
+    const prevQueued = nodeBatchMap.get(payload.buyer_id);
+    nodeBatchMap.set(payload.buyer_id, prevQueued ? { ...prevQueued, ...payload } : payload);
+    if (nodeBatchMap.size >= NODE_BATCH_SIZE || (Date.now() - lastNodeFlushMs) >= NODE_BATCH_MS) {
+      await flushNodeBatch(false);
+    }
   };
 
   const evaluateAndRecordBuyer = async ({
@@ -2490,6 +2573,7 @@ async function runSkeletonSync({
   }
 
   await writer.drain();
+  try { await flushNodeBatch(true); } catch (err) { sk.amountsFailed += 1; console.warn('[NODE BATCH DRAIN WARN]:', err.message); }
   await flushLiveStream(true);
   if (writer.failures > 0) sk.amountsFailed += writer.failures; // failed writes => never a false VERIFIED
   refresh();

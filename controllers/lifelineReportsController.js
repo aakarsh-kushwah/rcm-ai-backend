@@ -90,7 +90,7 @@ const getNewJoinings = async (req, res) => {
 
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
     const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 5000), 1), 25000);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 500), 1), 1000);
 
     const tree = await loadTree(rootId);
     const overview = await buildSubtreeOverview({
@@ -570,7 +570,7 @@ exports.getActivePurchasers = async (req, res) => {
 
     const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
-    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 1000), 1), 3000);
+    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
 
     const { currentKey } = getCurrentAndClosedMonthKeys();
     const isLiveMonthReq = !requestedMonthKey || requestedMonthKey === currentKey;
@@ -820,7 +820,7 @@ exports.getActivePurchasers = async (req, res) => {
             WHERE owner_id = :rootId AND month_key = :monthKey
             ORDER BY self_pv DESC
             LIMIT :lim`,
-          { rootId: Number(rootId), monthKey: activeMonth, lim: Math.min(limitPerLeg, 3000) }
+          { rootId: Number(rootId), monthKey: activeMonth, lim: Math.min(limitPerLeg, 500) }
         ).catch(() => []),
         3000,
         []
@@ -920,7 +920,7 @@ exports.getAssistantQuery = async (req, res) => {
     const queryString = String(req.query.query || req.query.q || 'all').trim();
     const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const page = Math.max(1, Math.floor(safeNumber(req.query.page, 1)));
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 50), 1), 5000);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 50), 1), 500);
     const offset = (page - 1) * limit;
     const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
     const parsed = parseQuery(queryString) || {};
