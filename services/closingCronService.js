@@ -185,6 +185,54 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
 
   const { snapCols, histCols } = await ensureClosingTables();
 
+  // 1. Pre-closing live portal refresh for current month so last-hour billing is locked accurately
+  const liveMacrosByRoot = new Map();
+  if (monthKey === getCurrentMonthKey() && !mergedOpts.skipLiveSync) {
+    try {
+      const core = require('./lifelineCore');
+      if (core && typeof core.syncLivePortalMacro === 'function') {
+        let targetRoots = [];
+        if (filterRootId) {
+          targetRoots = [filterRootId];
+        } else {
+          const credRows = await sequelize.query(
+            'SELECT DISTINCT buyer_id FROM rcm_lifeline_credentials WHERE buyer_id IS NOT NULL',
+            { type: sequelize.QueryTypes.SELECT }
+          ).catch(() => []);
+          const stateRows = await sequelize.query(
+            'SELECT DISTINCT owner_id AS buyer_id FROM rcm_sync_state WHERE month_key = :mk',
+            { replacements: { mk: monthKey }, type: sequelize.QueryTypes.SELECT }
+          ).catch(() => []);
+          const idSet = new Set();
+          for (const r of [...credRows, ...stateRows]) {
+            const id = Number(r && r.buyer_id);
+            if (Number.isFinite(id) && id > 0) idSet.add(id);
+          }
+          targetRoots = Array.from(idSet);
+        }
+
+        for (const rootId of targetRoots) {
+          try {
+            const snap = await Promise.race([
+              core.syncLivePortalMacro({ rootId, force: true }),
+              new Promise((resolve) => setTimeout(() => resolve(null), 6500))
+            ]);
+            if (snap && snap.ok) {
+              liveMacrosByRoot.set(rootId, snap);
+            }
+          } catch (liveErr) {
+            logger.warn({ rootId, err: liveErr.message }, '[CLOSING-CRON] Live portal pre-sync skipped');
+          }
+        }
+      }
+    } catch (e) {
+      logger.warn({ err: e.message }, '[CLOSING-CRON] Could not run live pre-sync');
+    }
+  }
+
+  const nodeCols = await sequelize.getQueryInterface().describeTable('rcm_downline_nodes').catch(() => ({}));
+  const monthKeySelect = nodeCols.month_key ? 'month_key,' : "NULL AS month_key,";
+
   const nodes = await withDbRetry(() =>
     sequelize.query(
       `SELECT
@@ -196,6 +244,7 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
           name,
           COALESCE(status, 1) AS status,
           kyc_status,
+          ${monthKeySelect}
           COALESCE(self_pv, current_pv, 0) AS self_pv,
           COALESCE(total_group_pv, 0) AS group_pv,
           COALESCE(repurchase_amt, 0) AS repurchase_amt
@@ -207,6 +256,38 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
 
   let memberSnapshotsUpserted = 0;
   const rootGroups = new Map();
+  const nodeLegTypeMap = new Map();
+  const nowTs = new Date();
+
+  const SNAP_COL_ORDER = [
+    'root_buyer_id', 'buyer_id', 'month_key', 'parent_id', 'leg_type', 'level',
+    'name', 'status', 'kyc_status', 'self_pv', 'group_pv', 'repurchase_amt',
+    'is_locked', 'locked_at', 'created_at', 'updated_at'
+  ].filter((c) => Boolean(snapCols[c]));
+
+  const SNAP_UPDATE_COLS = [
+    'parent_id', 'leg_type', 'level', 'name', 'status', 'kyc_status',
+    'self_pv', 'group_pv', 'repurchase_amt', 'is_locked', 'locked_at', 'updated_at'
+  ].filter((c) => Boolean(snapCols[c]));
+
+  const SNAP_BATCH_SIZE = 500;
+  let snapBatch = [];
+
+  async function flushSnapBatch() {
+    if (snapBatch.length === 0 || SNAP_COL_ORDER.length === 0) return;
+    const placeholders = snapBatch
+      .map(() => `(${SNAP_COL_ORDER.map(() => '?').join(', ')})`)
+      .join(', ');
+    const values = [];
+    for (const row of snapBatch) {
+      for (const col of SNAP_COL_ORDER) values.push(row[col]);
+    }
+    const updateClause = SNAP_UPDATE_COLS.map((c) => `\`${c}\` = VALUES(\`${c}\`)`).join(', ');
+    const sql = `INSERT INTO rcm_member_monthly_snapshots (${SNAP_COL_ORDER.map((c) => `\`${c}\``).join(', ')}) VALUES ${placeholders} ON DUPLICATE KEY UPDATE ${updateClause}`;
+    await withDbRetry(() => sequelize.query(sql, { replacements: values }));
+    memberSnapshotsUpserted += snapBatch.length;
+    snapBatch = [];
+  }
 
   for (const n of nodes) {
     const buyerId = Number(n.buyer_id);
@@ -217,39 +298,40 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
 
     const parentVal = n.parent_node_id ? Number(n.parent_node_id) : null;
     const legType = n.leg_type ? String(n.leg_type).trim().toUpperCase() : null;
+    const normLeg = legType ? legType.replace(/\s+/g, '') : '';
+    if (normLeg) nodeLegTypeMap.set(String(buyerId), normLeg);
+
     const level = Number(n.level) || 0;
     const status = Number(n.status) === 0 ? 0 : 1;
-    const selfPv = Number(n.self_pv) || 0;
-    const groupPv = Number(n.group_pv) || 0;
-    const repurchaseAmt = Number(n.repurchase_amt) || 0;
+    const rowMonthKey = n.month_key ? String(n.month_key).replace(/\D/g, '').slice(0, 6) : '';
+    const isStaleMonth = Boolean(rowMonthKey && rowMonthKey !== monthKey);
 
-    const candidateSnap = {
-      root_buyer_id: snapCols.root_buyer_id ? rootBuyerId : undefined,
-      buyer_id: snapCols.buyer_id ? buyerId : undefined,
-      month_key: snapCols.month_key ? monthKey : undefined,
-      parent_id: snapCols.parent_id ? parentVal : undefined,
-      leg_type: snapCols.leg_type ? legType : undefined,
-      level: snapCols.level ? level : undefined,
-      name: snapCols.name ? (n.name || null) : undefined,
-      status: snapCols.status ? status : undefined,
-      kyc_status: snapCols.kyc_status ? (n.kyc_status || null) : undefined,
-      self_pv: snapCols.self_pv ? selfPv : undefined,
-      group_pv: snapCols.group_pv ? groupPv : undefined,
-      repurchase_amt: snapCols.repurchase_amt ? repurchaseAmt : undefined,
-      is_locked: snapCols.is_locked ? 1 : undefined,
-      locked_at: snapCols.locked_at ? new Date() : undefined,
-      created_at: snapCols.created_at ? new Date() : undefined,
-      updated_at: snapCols.updated_at ? new Date() : undefined
-    };
+    const selfPv = isStaleMonth ? 0 : (Number(n.self_pv) || 0);
+    const groupPv = isStaleMonth ? 0 : (Number(n.group_pv) || 0);
+    const repurchaseAmt = isStaleMonth ? 0 : (Number(n.repurchase_amt) || 0);
 
-    const { sql, replacements } = buildDynamicUpsert(
-      'rcm_member_monthly_snapshots',
-      candidateSnap,
-      ['parent_id', 'leg_type', 'level', 'name', 'status', 'kyc_status', 'self_pv', 'group_pv', 'repurchase_amt', 'is_locked', 'locked_at', 'updated_at']
-    );
+    snapBatch.push({
+      root_buyer_id: rootBuyerId,
+      buyer_id: buyerId,
+      month_key: monthKey,
+      parent_id: parentVal,
+      leg_type: legType,
+      level,
+      name: n.name || null,
+      status,
+      kyc_status: n.kyc_status || null,
+      self_pv: selfPv,
+      group_pv: groupPv,
+      repurchase_amt: repurchaseAmt,
+      is_locked: 1,
+      locked_at: nowTs,
+      created_at: nowTs,
+      updated_at: nowTs
+    });
 
-    await withDbRetry(() => sequelize.query(sql, { replacements }));
-    memberSnapshotsUpserted += 1;
+    if (snapBatch.length >= SNAP_BATCH_SIZE) {
+      await flushSnapBatch();
+    }
 
     if (!rootGroups.has(rootBuyerId)) {
       rootGroups.set(rootBuyerId, {
@@ -271,38 +353,83 @@ async function runMonthEndClosingJob(targetOrOpts, options = {}) {
     agg.totalRepurchaseAmt += repurchaseAmt;
 
     if (buyerId === rootBuyerId) {
-      agg.selfPv += selfPv;
-      agg.selfRepurchaseAmt += repurchaseAmt;
-      if (groupPv > 0) agg.totalGroupPv = Math.max(agg.totalGroupPv, groupPv);
+      agg.selfPv = selfPv;
+      agg.selfRepurchaseAmt = repurchaseAmt;
+      if (groupPv > 0) agg.totalGroupPv = groupPv;
     }
 
-    if (level === 1) {
+    if (parentVal === rootBuyerId || level === 1) {
       const legEffectivePv = groupPv > 0 ? groupPv : selfPv;
-      if (legType === 'A' || legType === 'LEGA') agg.legAPv += legEffectivePv;
-      else if (legType === 'B' || legType === 'LEGB') agg.legBPv += legEffectivePv;
+      if (normLeg === 'A' || normLeg === 'LEGA' || normLeg === '1' || normLeg === 'MAIN') {
+        agg.legAPv += legEffectivePv;
+      } else if (normLeg === 'B' || normLeg === 'LEGB' || normLeg === '2' || normLeg === 'OTHER') {
+        agg.legBPv += legEffectivePv;
+      }
     }
 
-    if (status !== 0 && (selfPv > 0 || groupPv > 0 || repurchaseAmt > 0)) {
+    if (status !== 0 && (selfPv > 0 || repurchaseAmt > 0)) {
       agg.activeMembers += 1;
     } else if (status !== 0) {
       agg.inactiveMembers += 1;
     }
   }
 
+  await flushSnapBatch();
+
+  // Ensure mid-tree leaders synced via liveMacrosByRoot also lock their exact official turnover
+  for (const [liveRootId] of liveMacrosByRoot.entries()) {
+    if (!rootGroups.has(liveRootId)) {
+      rootGroups.set(liveRootId, {
+        buyerId: liveRootId,
+        selfPv: 0,
+        legAPv: 0,
+        legBPv: 0,
+        totalGroupPv: 0,
+        selfRepurchaseAmt: 0,
+        totalRepurchaseAmt: 0,
+        totalMembers: 0,
+        activeMembers: 0,
+        inactiveMembers: 0
+      });
+    }
+  }
+
   let turnoverRecordsUpserted = 0;
 
   for (const agg of rootGroups.values()) {
-    const computedGroupPv =
+    const liveMacro = liveMacrosByRoot.get(agg.buyerId) || null;
+    let finalSelfPv = agg.selfPv;
+    let finalLegAPv = agg.legAPv;
+    let finalLegBPv = agg.legBPv;
+    let computedGroupPv =
       agg.totalGroupPv > 0
         ? agg.totalGroupPv
         : agg.selfPv + agg.legAPv + agg.legBPv;
 
+    if (liveMacro && liveMacro.ok) {
+      if (liveMacro.totalPv > 0) computedGroupPv = liveMacro.totalPv;
+      if (liveMacro.selfPvVerified && liveMacro.selfPv !== null) finalSelfPv = liveMacro.selfPv;
+      if (Array.isArray(liveMacro.directKids) && liveMacro.directKids.length > 0) {
+        let liveA = null;
+        let liveB = null;
+        for (const k of liveMacro.directKids) {
+          const lt = nodeLegTypeMap.get(String(k.id)) || '';
+          if ((lt === 'A' || lt === 'LEGA' || lt === '1' || lt === 'MAIN') && liveA === null) liveA = Number(k.groupPv) || 0;
+          else if ((lt === 'B' || lt === 'LEGB' || lt === '2' || lt === 'OTHER') && liveB === null) liveB = Number(k.groupPv) || 0;
+        }
+        if (liveA === null && liveMacro.directKids[0]) liveA = Number(liveMacro.directKids[0].groupPv) || 0;
+        if (liveB === null && liveMacro.directKids[1]) liveB = Number(liveMacro.directKids[1].groupPv) || 0;
+        if (liveA !== null) finalLegAPv = liveA;
+        if (liveB !== null) finalLegBPv = liveB;
+      }
+    }
+
     const candidateHist = {
       buyer_id: histCols.buyer_id ? agg.buyerId : undefined,
       year_month: histCols.year_month ? monthKey : undefined,
-      self_pv: histCols.self_pv ? agg.selfPv : undefined,
-      leg_a_pv: histCols.leg_a_pv ? agg.legAPv : undefined,
-      leg_b_pv: histCols.leg_b_pv ? agg.legBPv : undefined,
+      self_pv: histCols.self_pv ? finalSelfPv : undefined,
+      leg_a_pv: histCols.leg_a_pv ? finalLegAPv : undefined,
+      leg_b_pv: histCols.leg_b_pv ? finalLegBPv : undefined,
       total_group_pv: histCols.total_group_pv ? computedGroupPv : undefined,
       self_repurchase_amt: histCols.self_repurchase_amt ? agg.selfRepurchaseAmt : undefined,
       total_repurchase_amt: histCols.total_repurchase_amt ? agg.totalRepurchaseAmt : undefined,

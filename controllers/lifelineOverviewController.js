@@ -159,6 +159,7 @@ const {
   revokeToken,
   allowAttempt,
   clearAttempts,
+  syncLivePortalMacro,
   runMonthEndClosingJob,
   syncSingleRootSnapshot
 } = core;
@@ -195,6 +196,9 @@ exports.getLifelinesOverview = async (req, res) => {
       return _ovOrigJson(body);
     };
     const OVERVIEW_COLD_SOFT_MS = 1500;
+    const liveMacroPromise = !isPastReq
+      ? withTimeout(syncLivePortalMacro({ rootId, force: forceRefresh }).catch(() => null), 3500, null)
+      : Promise.resolve(null);
     const treePromise = loadTree(rootId, { fresh: forceRefresh });
     let settledTree = null;
     let treeTimedOut = false;
@@ -382,13 +386,15 @@ exports.getLifelinesOverview = async (req, res) => {
       return sendSafe(res, 404, { success: false, message: 'Member not found in your tree.' });
     }
 
+    const liveMacro = await liveMacroPromise;
     const overviewData = await buildSubtreeOverview({
       tree,
       focusId: targetMemberId,
       rootId,
       historyMonths,
       requestedMonthKey,
-      liveSummary
+      liveSummary,
+      liveMacro
     });
 
     return sendSafe(res, 200, { success: true, data: overviewData });

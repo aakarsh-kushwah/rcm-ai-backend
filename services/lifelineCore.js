@@ -664,13 +664,21 @@ async function cachedCompute(key, ttlMs, compute, { force = false } = {}) {
 }
 
 function invalidateResponseCache(rootId) {
+  const ovCache = global.__ovFastCache;
   if (rootId === undefined || rootId === null) {
     responseCache.clear();
+    if (ovCache && typeof ovCache.clear === 'function') ovCache.clear();
     return;
   }
   const prefix = `${rootId}|`;
   for (const k of responseCache.keys()) {
     if (k.startsWith(prefix)) responseCache.delete(k);
+  }
+  if (ovCache && typeof ovCache.keys === 'function') {
+    const ovPrefix = `${rootId}:`;
+    for (const k of ovCache.keys()) {
+      if (String(k).startsWith(ovPrefix)) ovCache.delete(k);
+    }
   }
 }
 
@@ -1242,6 +1250,298 @@ async function loadTree(rootId, { fresh = false } = {}) {
 
   if (entry && entry.building) return entry.building;
   return startTreeBuild(key, rootId, false);
+}
+
+const LIVE_MACRO_TTL_MS = 15 * 1000;
+const liveMacroCache = new Map();
+const liveMacroInflight = new Map();
+
+function patchGlobalGraphNodes(rootId, patch = {}) {
+  const applyToNodeMap = (nodeMap) => {
+    if (!nodeMap || typeof nodeMap.get !== 'function') return;
+    const rootNode = nodeMap.get(String(rootId));
+    if (rootNode) {
+      if (patch.monthKey) rootNode.month_key = patch.monthKey;
+      if (patch.totalPv !== undefined && patch.totalPv !== null && safeNumber(patch.totalPv, 0) > 0) {
+        rootNode.total_group_pv = round2(patch.totalPv);
+      }
+      if (patch.selfPv !== undefined && patch.selfPv !== null) {
+        const spv = round2(patch.selfPv);
+        rootNode.self_pv = spv;
+        rootNode.pv = spv;
+      }
+      if (patch.selfAmt !== undefined && patch.selfAmt !== null && safeNumber(patch.selfAmt, 0) > 0) {
+        rootNode.repurchase_amt = round2(patch.selfAmt);
+      }
+    }
+    if (Array.isArray(patch.directKids)) {
+      for (const kid of patch.directKids) {
+        if (!kid || !kid.id) continue;
+        const kidNode = nodeMap.get(String(kid.id));
+        if (kidNode) {
+          if (patch.monthKey) kidNode.month_key = patch.monthKey;
+          kidNode.total_group_pv = round2(safeNumber(kid.groupPv, 0));
+        }
+      }
+    }
+  };
+
+  if (globalGraph && globalGraph.value && globalGraph.value.nodeMap) {
+    applyToNodeMap(globalGraph.value.nodeMap);
+  }
+  const cachedTree = treeCache.get(String(rootId));
+  if (cachedTree && cachedTree.value && cachedTree.value.nodeMap) {
+    applyToNodeMap(cachedTree.value.nodeMap);
+  }
+}
+
+async function syncLivePortalMacro({ rootId, session = null, force = false, month = null, year = null } = {}) {
+  const rootNum = Number(rootId);
+  if (!rootNum) return { ok: false, hasSession: false };
+
+  const istParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit'
+  }).formatToParts(new Date());
+  const y = Number(year || istParts.find((p) => p.type === 'year')?.value) || new Date().getFullYear();
+  const m = Number(month || istParts.find((p) => p.type === 'month')?.value) || (new Date().getMonth() + 1);
+  const monthKey = `${y}${String(m).padStart(2, '0')}`;
+  const yearMonth = `${y}-${String(m).padStart(2, '0')}`;
+  const cacheKey = `${rootNum}:${monthKey}`;
+
+  if (!force) {
+    const hit = liveMacroCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < LIVE_MACRO_TTL_MS) {
+      return { ...hit.data, fromCache: true };
+    }
+  }
+
+  if (liveMacroInflight.has(cacheKey)) {
+    return liveMacroInflight.get(cacheKey);
+  }
+
+  const run = (async () => {
+    const activeSession = session || (await withTimeout(retrieveSessionSafely(rootNum), 2500, null));
+    if (!activeSession) {
+      return { ok: false, hasSession: false, sessionExpired: true };
+    }
+
+    const [pvSnap, selfInfoSnap, directKidsRes] = await Promise.all([
+      typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
+        ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(activeSession, rootNum, m, y), 4000, { ok: false })
+        : Promise.resolve({ ok: false }),
+      typeof rcmGroupScraper.fetchDistributorInfo === 'function'
+        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(activeSession, rootNum), 3500, { ok: false })
+        : Promise.resolve({ ok: false }),
+      typeof rcmGroupScraper.fetchPvChildren === 'function'
+        ? withTimeout(
+            rcmGroupScraper.fetchPvChildren(activeSession, rootNum, m, y)
+              .then((rows) => ({ ok: Array.isArray(rows), rows: Array.isArray(rows) ? rows : [] }))
+              .catch(() => ({ ok: false, rows: [] })),
+            4500,
+            { ok: false, rows: [] }
+          )
+        : Promise.resolve({ ok: false, rows: [] })
+    ]);
+
+    if (!pvSnap || !pvSnap.ok) {
+      return { ok: false, hasSession: true, sessionExpired: false, liveCheckSkipped: true };
+    }
+
+    const livePv = round2(safeNumber(pvSnap.groupPv, 0));
+    const liveSelfPv = round2(safeNumber(pvSnap.selfPv, 0));
+    const infoSelfPv = selfInfoSnap && selfInfoSnap.ok ? round2(safeNumber(selfInfoSnap.selfPv, 0)) : 0;
+    const exactSelfAmt = round2(selfInfoSnap && selfInfoSnap.ok ? safeNumber(selfInfoSnap.amt, 0) : 0);
+
+    const directKids = directKidsRes && directKidsRes.ok
+      ? directKidsRes.rows
+          .map((kid) => {
+            const id = Number(kid && (kid.id || kid.buyer_id));
+            if (!id) return null;
+            return {
+              id,
+              groupPv: round2(safeNumber(firstDefined(kid.groupPv, kid.total_group_pv, kid.pv), 0)),
+              name: kid.name || null
+            };
+          })
+          .filter(Boolean)
+      : [];
+
+    let exactSelfPv = null;
+    let selfPvVerified = false;
+    if (infoSelfPv > 0) {
+      exactSelfPv = infoSelfPv;
+      selfPvVerified = true;
+    } else if (liveSelfPv > 0) {
+      exactSelfPv = liveSelfPv;
+      selfPvVerified = true;
+    } else if (directKidsRes && directKidsRes.ok && directKids.length > 0 && livePv > 0) {
+      const kidsSum = round2(directKids.reduce((sum, k) => sum + safeNumber(k.groupPv, 0), 0));
+      const derived = round2(livePv - kidsSum);
+      if (derived >= 0) {
+        exactSelfPv = derived;
+        selfPvVerified = true;
+      }
+    }
+
+    const legsById = {};
+    for (const k of directKids) legsById[String(k.id)] = k.groupPv;
+
+    // Resolve Leg A / Leg B PVs for monthly turnover history
+    let legAPv = null;
+    let legBPv = null;
+    if (directKids.length > 0) {
+      const nodeMap = globalGraph && globalGraph.value ? globalGraph.value.nodeMap : null;
+      for (const k of directKids) {
+        const lt = String(nodeMap?.get(String(k.id))?.leg_type || '').trim().toUpperCase();
+        if ((lt === 'A' || lt === '1' || lt === 'LEG A' || lt === 'MAIN') && legAPv === null) legAPv = k.groupPv;
+        else if ((lt === 'B' || lt === '2' || lt === 'LEG B' || lt === 'OTHER') && legBPv === null) legBPv = k.groupPv;
+      }
+      if (legAPv === null && directKids[0]) legAPv = directKids[0].groupPv;
+      if (legBPv === null && directKids[1]) legBPv = directKids[1].groupPv;
+    }
+
+    const now = new Date();
+    const writes = [];
+
+    if (sequelize) {
+      if (livePv > 0) {
+        writes.push(
+          sequelize.query(
+            `UPDATE rcm_sync_state
+                SET macro_pv = :macroPv,
+                    residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
+                    state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
+                    updated_at = :now
+              WHERE owner_id = :owner AND month_key = :monthKey`,
+            { replacements: { macroPv: livePv, now, owner: rootNum, monthKey } }
+          ).catch(() => {})
+        );
+      }
+
+      writes.push((async () => {
+        const colSet = new Set(await getNodeColumns().catch(() => []));
+        const rootSets = [];
+        const rootParams = { id: rootNum, now, monthKey };
+        if (livePv > 0 && colSet.has('total_group_pv')) {
+          rootSets.push('total_group_pv = :livePv');
+          rootParams.livePv = livePv;
+        }
+        if (selfPvVerified && colSet.has('self_pv')) {
+          rootSets.push('self_pv = :exactSelfPv');
+          rootParams.exactSelfPv = exactSelfPv;
+        }
+        if (selfPvVerified && colSet.has('current_pv')) {
+          rootSets.push('current_pv = :exactSelfPv');
+          rootParams.exactSelfPv = exactSelfPv;
+        }
+        if (exactSelfAmt > 0 && colSet.has('repurchase_amt')) {
+          rootSets.push('repurchase_amt = :exactSelfAmt');
+          rootParams.exactSelfAmt = exactSelfAmt;
+        }
+        if (exactSelfAmt > 0 && colSet.has('self_repurchase_amt')) {
+          rootSets.push('self_repurchase_amt = :exactSelfAmt');
+          rootParams.exactSelfAmt = exactSelfAmt;
+        }
+        if (colSet.has('month_key')) rootSets.push('month_key = :monthKey');
+        if (colSet.has('last_synced_at')) rootSets.push('last_synced_at = :now');
+
+        if (rootSets.length > 0) {
+          await sequelize.query(
+            `UPDATE rcm_downline_nodes SET ${rootSets.join(', ')} WHERE buyer_id = :id`,
+            { replacements: rootParams }
+          ).catch(() => {});
+        }
+
+        if (directKids.length > 0) {
+          await Promise.all(
+            directKids.map((kid) => {
+              const kidSets = [];
+              const kidParams = { id: kid.id, kidPv: kid.groupPv, now, monthKey };
+              if (colSet.has('total_group_pv')) kidSets.push('total_group_pv = :kidPv');
+              if (colSet.has('group_pv')) kidSets.push('group_pv = :kidPv');
+              if (colSet.has('month_key')) kidSets.push('month_key = :monthKey');
+              if (colSet.has('last_synced_at')) kidSets.push('last_synced_at = :now');
+              if (kidSets.length === 0) return Promise.resolve();
+              return sequelize.query(
+                `UPDATE rcm_downline_nodes SET ${kidSets.join(', ')} WHERE buyer_id = :id`,
+                { replacements: kidParams }
+              ).catch(() => {});
+            })
+          );
+        }
+      })());
+    }
+
+    if (RcmMonthlyTurnoverHistory && (livePv > 0 || exactSelfPv > 0)) {
+      writes.push((async () => {
+        const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
+        const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
+        if (!monthCol) return;
+        const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
+        const payload = {};
+        if (livePv > 0 && attrs.total_group_pv) payload.total_group_pv = livePv;
+        if (livePv > 0 && attrs.total_pv) payload.total_pv = livePv;
+        if (selfPvVerified && attrs.self_pv) payload.self_pv = exactSelfPv;
+        if (exactSelfAmt > 0 && attrs.self_repurchase_amt) payload.self_repurchase_amt = exactSelfAmt;
+        if (legAPv !== null && attrs.leg_a_pv) payload.leg_a_pv = legAPv;
+        if (legBPv !== null && attrs.leg_b_pv) payload.leg_b_pv = legBPv;
+        if (attrs.updated_at) payload.updated_at = now;
+
+        const hist = await RcmMonthlyTurnoverHistory.findOne({
+          where: { buyer_id: rootNum, [monthCol]: monthVal }
+        }).catch(() => null);
+        if (hist) {
+          await hist.update(payload).catch(() => {});
+        } else {
+          await RcmMonthlyTurnoverHistory.create({
+            buyer_id: rootNum,
+            [monthCol]: monthVal,
+            ...payload
+          }).catch(() => {});
+        }
+      })());
+    }
+
+    await Promise.all(writes);
+
+    // 0ms in-place RAM update (keeps treeCache intact to prevent RAM spikes/rebuilds)
+    patchGlobalGraphNodes(rootNum, {
+      totalPv: livePv,
+      ...(selfPvVerified ? { selfPv: exactSelfPv } : {}),
+      selfAmt: exactSelfAmt,
+      monthKey,
+      directKids
+    });
+    invalidateResponseCache(rootNum);
+
+    const result = {
+      ok: true,
+      hasSession: true,
+      sessionExpired: false,
+      totalPv: livePv,
+      selfPv: selfPvVerified ? exactSelfPv : null,
+      selfPvVerified,
+      selfAmt: exactSelfAmt,
+      directKids,
+      legsById,
+      monthKey,
+      checkedAt: now.toISOString()
+    };
+    liveMacroCache.set(cacheKey, { at: Date.now(), data: result });
+    if (liveMacroCache.size > 2000) liveMacroCache.clear();
+    return result;
+  })();
+
+  liveMacroInflight.set(cacheKey, run);
+  try {
+    return await run;
+  } finally {
+    if (liveMacroInflight.get(cacheKey) === run) {
+      liveMacroInflight.delete(cacheKey);
+    }
+  }
 }
 
 let lastBgGraphRefreshAt = 0;
@@ -1867,7 +2167,8 @@ async function buildSubtreeOverview({
   rootId,
   historyMonths = 3,
   requestedMonthKey = '',
-  liveSummary = null
+  liveSummary = null,
+  liveMacro = null
 }) {
   const focusNum = Number(focusId);
   const isRoot = focusNum === Number(rootId);
@@ -1913,19 +2214,25 @@ async function buildSubtreeOverview({
     ? firstPositive(closedSummary?.self_repurchase_amt, rootNode?.repurchase_amt)
     : (rootNode ? rootNode.repurchase_amt : 0);
 
+  const hasLiveMacro = Boolean(!isViewingPastMonth && isRoot && liveMacro && liveMacro.ok);
+
   const selfPv = isViewingPastMonth
     ? firstPositive(closedSummary?.self_pv, rootNode?.self_pv)
-    : firstPositive(turnoverCurrent?.self_pv, rootNode?.self_pv);
+    : (hasLiveMacro && liveMacro.selfPvVerified && liveMacro.selfPv !== null
+        ? round2(liveMacro.selfPv)
+        : firstPositive(rootNode?.self_pv, turnoverCurrent?.self_pv));
 
   const activeLive = (!isViewingPastMonth && isRoot && liveSummary?.exists) ? liveSummary : { exists: false };
 
   const totalPv = isViewingPastMonth
     ? firstPositive(closedSummary?.total_pv, closedSummary?.total_group_pv, rootNode?.total_group_pv, round2(totals.pv + selfPv))
     : firstPositive(
+        hasLiveMacro ? liveMacro.totalPv : 0,
+        rootNode?.total_group_pv,
         activeLive.exists ? activeLive.macroPv : 0,
         turnoverCurrent?.total_pv,
-        rootNode?.total_group_pv,
-        totals.pv + selfPv
+        turnoverCurrent?.total_group_pv,
+        round2(totals.pv + selfPv)
       );
 
   const totalTeamRepurchaseAmt = isViewingPastMonth
@@ -1969,9 +2276,15 @@ async function buildSubtreeOverview({
       : (isRoot
           ? (idx === 0 ? safeNumber(turnoverCurrent?.leg_a_pv) : idx === 1 ? safeNumber(turnoverCurrent?.leg_b_pv) : 0)
           : 0);
+    const liveLegPv =
+      hasLiveMacro && liveMacro.legsById && Object.prototype.hasOwnProperty.call(liveMacro.legsById, String(head.buyer_id))
+        ? round2(safeNumber(liveMacro.legsById[String(head.buyer_id)], 0))
+        : null;
     const officialPv = isViewingPastMonth
-      ? round2(Math.max(turnoverLegPv, safeNumber(head.total_group_pv), round2(leg.pv)))
-      : round2(firstPositive(head.total_group_pv, turnoverLegPv, leg.pv));
+      ? round2(firstPositive(turnoverLegPv, safeNumber(head.total_group_pv), round2(leg.pv)))
+      : (liveLegPv !== null
+          ? liveLegPv
+          : round2(firstPositive(safeNumber(head.total_group_pv), turnoverLegPv, round2(leg.pv))));
     const liveLeg = activeLive.exists ? (activeLive.legs || []).find((l) => l.leg === leg.letter) : null;
     const legRepurchase = isViewingPastMonth
       ? round2(leg.repurchase)
@@ -2485,6 +2798,8 @@ module.exports = {
   revokeToken,
   allowAttempt,
   clearAttempts,
+  patchGlobalGraphNodes,
+  syncLivePortalMacro,
   runMonthEndClosingJob,
   syncSingleRootSnapshot
 };

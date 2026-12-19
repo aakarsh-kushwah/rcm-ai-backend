@@ -120,6 +120,7 @@ const {
   rootExistsInDb,
   loadTree,
   invalidateTree,
+  syncLivePortalMacro,
   normalizeSnapshotRow,
   overlaySnapshot,
   loadSnapshotMapForIds,
@@ -221,6 +222,12 @@ exports.syncLifelines = async (req, res) => {
     } catch (macroErr) {
       console.warn('[MACRO FETCH FALLBACK]:', macroErr.message);
     }
+    invalidateTree(buyerId, { keepResponseCache: false });
+    await withTimeout(
+      syncLivePortalMacro({ rootId: buyerId, session, force: true }).catch(() => null),
+      3500,
+      null
+    );
 
     const existingNodeRows = await select(
       `SELECT buyer_id
@@ -492,7 +499,7 @@ exports.triggerClosingSnapshotAdmin = async (req, res) => {
 // GET /live-check/:buyerId
 // ---------------------------------------------------------------------------
 const liveCheckResultCache = new Map();
-const LIVE_CHECK_FRESH_MS = 90 * 1000;
+const LIVE_CHECK_FRESH_MS = 15 * 1000;
 
 exports.liveCheckLifelines = async (req, res) => {
   try {
@@ -535,38 +542,27 @@ exports.liveCheckLifelines = async (req, res) => {
       }
     }
 
-    const [pvSnap, selfInfoSnap, directKidsSnap, stRows] = await Promise.all([
-      typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
-        ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, rootId, month, year), 4000, { ok: false })
-        : Promise.resolve({ ok: false }),
-      typeof rcmGroupScraper.fetchDistributorInfo === 'function'
-        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(session, rootId), 3500, { ok: false })
-        : Promise.resolve({ ok: false }),
-      typeof rcmGroupScraper.fetchPvChildren === 'function'
-        ? withTimeout(rcmGroupScraper.fetchPvChildren(session, rootId, month, year), 3500, [])
-        : Promise.resolve([]),
-      sequelize
-        ? withTimeout(
-            select(
-              'SELECT state, macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
-              { owner: Number(rootId), monthKey }
-            ).catch(() => []),
-            1500,
-            []
-          )
-        : Promise.resolve([])
-    ]);
+    const stRows = sequelize
+      ? await withTimeout(
+          select(
+            'SELECT state, macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey LIMIT 1',
+            { owner: Number(rootId), monthKey }
+          ).catch(() => []),
+          1500,
+          []
+        )
+      : [];
 
-    if (!pvSnap.ok) {
+    const liveMacro = await syncLivePortalMacro({ rootId, session, force: forceLiveCheck, month, year });
+    if (!liveMacro || !liveMacro.ok) {
       return sendSafe(res, 200, {
         success: true, hasSession: true, sessionExpired: false, liveCheckSkipped: true, pvChanged: false, deltaTriggered: false
       });
     }
 
-    const livePv = round2(pvSnap.groupPv || 0);
-    const liveSelfPv = round2(pvSnap.selfPv || 0);
-    const exactSelfPv = round2(selfInfoSnap && selfInfoSnap.ok && selfInfoSnap.selfPv > 0 ? selfInfoSnap.selfPv : liveSelfPv);
-    const exactSelfAmt = round2(selfInfoSnap && selfInfoSnap.ok ? (selfInfoSnap.amt || 0) : 0);
+    const livePv = round2(liveMacro.totalPv || 0);
+    const exactSelfPv = liveMacro.selfPvVerified && liveMacro.selfPv !== null ? round2(liveMacro.selfPv) : 0;
+    const exactSelfAmt = round2(liveMacro.selfAmt || 0);
 
     const prevState = stRows[0] ? String(stRows[0].state || '') : '';
     const prevMacroPv = stRows[0] ? round2(stRows[0].macro_pv || 0) : 0;
@@ -588,79 +584,20 @@ exports.liveCheckLifelines = async (req, res) => {
       totalPv: livePv,
       selfPv: exactSelfPv,
       selfAmt: exactSelfAmt,
+      directLegs: liveMacro.directKids || [],
       newJoiningsDetected: 0,
       pvChanged,
       hasGap,
       deltaTriggered,
-      checkedAt: new Date().toISOString()
+      checkedAt: liveMacro.checkedAt || new Date().toISOString()
     };
     liveCheckResultCache.set(cacheKey, { at: Date.now(), payload: responsePayload });
     if (liveCheckResultCache.size > 2000) liveCheckResultCache.clear();
 
-    // Send instant response first; persist macro PV updates & joining checks asynchronously
+    // DB + turnover + RAM graph are already atomically updated before responding
     sendSafe(res, 200, responsePayload);
 
     (async () => {
-      if (livePv > 0 && sequelize) {
-        await sequelize.query(
-          `UPDATE rcm_sync_state
-              SET macro_pv = :macroPv,
-                  residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
-                  state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
-                  updated_at = :now
-            WHERE owner_id = :owner AND month_key = :monthKey`,
-          { replacements: { macroPv: livePv, now: new Date(), owner: Number(rootId), monthKey } }
-        ).catch(() => {});
-
-        if (RcmMonthlyTurnoverHistory) {
-          const attrs = RcmMonthlyTurnoverHistory.rawAttributes || {};
-          const monthCol = attrs.year_month ? 'year_month' : attrs.month_key ? 'month_key' : null;
-          if (monthCol) {
-            const monthVal = monthCol === 'year_month' ? yearMonth : monthKey;
-            const hist = await RcmMonthlyTurnoverHistory.findOne({
-              where: { buyer_id: Number(rootId), [monthCol]: monthVal }
-            }).catch(() => null);
-            if (hist) {
-              await hist.update({
-                total_pv: livePv,
-                ...(liveSelfPv > 0 ? { self_pv: liveSelfPv } : {}),
-                updated_at: new Date()
-              }).catch(() => {});
-            }
-          }
-        }
-      }
-
-      if (DownlineNode && (pvChanged || exactSelfPv > 0 || exactSelfAmt > 0)) {
-        await DownlineNode.update(
-          {
-            ...(livePv > 0 ? { total_group_pv: livePv } : {}),
-            ...(exactSelfPv > 0 ? { self_pv: exactSelfPv, current_pv: exactSelfPv } : {}),
-            ...(exactSelfAmt > 0 ? { repurchase_amt: exactSelfAmt, self_repurchase_amt: exactSelfAmt } : {}),
-            month_key: monthKey,
-            last_synced_at: new Date()
-          },
-          { where: { buyer_id: Number(rootId) } }
-        ).catch(() => {});
-
-        if (Array.isArray(directKidsSnap) && directKidsSnap.length > 0) {
-          await Promise.all(
-            directKidsSnap
-              .filter((kid) => kid && kid.id)
-              .map((kid) =>
-                DownlineNode.update(
-                  { total_group_pv: round2(kid.groupPv || 0), group_pv: round2(kid.groupPv || 0), month_key: monthKey, last_synced_at: new Date() },
-                  { where: { buyer_id: Number(kid.id), root_buyer_id: Number(rootId) } }
-                ).catch(() => {})
-              )
-          );
-        }
-
-        if (pvChanged) {
-          invalidateTree(rootId, { keepResponseCache: false });
-        }
-      }
-
       if (String(req.query.checkJoinings || '') === '1' && alertService && typeof alertService.syncCurrentMonthJoiningAlerts === 'function') {
         await withTimeout(alertService.syncCurrentMonthJoiningAlerts(rootId, monthKey), 3500, 0);
       }
