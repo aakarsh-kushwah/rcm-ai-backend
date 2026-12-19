@@ -236,6 +236,7 @@ exports.getLifelinesOverview = async (req, res) => {
     if (!tree) {
       treePromise.catch(() => {});
       const activeMk = cleanReq || currentKey;
+      let fallbackDbDegraded = false;
       const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows] = await Promise.all([
         typeof loadIdentities === 'function'
           ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 2000, new Map())
@@ -244,8 +245,8 @@ exports.getLifelinesOverview = async (req, res) => {
           select(
             'SELECT buyers, total_members, inactive_members, terminated_members, macro_pv FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
             { id: Number(rootId), mk: activeMk }
-          ).catch(() => []),
-          2000,
+          ).catch(() => { fallbackDbDegraded = true; return []; }),
+          4500,
           []
         ),
         withTimeout(
@@ -257,14 +258,14 @@ exports.getLifelinesOverview = async (req, res) => {
           []
         ),
         typeof fetchChildrenRows === 'function'
-          ? withTimeout(fetchChildrenRows(rootId, isPastReq ? activeMk : null).catch(() => []), 2000, [])
+          ? withTimeout(fetchChildrenRows(rootId, isPastReq ? activeMk : null).catch(() => []), 4000, [])
           : Promise.resolve([]),
         withTimeout(
           select(
-            'SELECT buyer_id, name, pv, self_pv, group_pv, total_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+            'SELECT buyer_id, name, pv, self_pv, total_group_pv AS group_pv, current_pv AS total_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
             { id: Number(rootId) }
-          ).catch(() => []),
-          1500,
+          ).catch(() => { fallbackDbDegraded = true; return []; }),
+          4000,
           []
         ),
         typeof fetchTurnoverRows === 'function'
@@ -286,7 +287,7 @@ exports.getLifelinesOverview = async (req, res) => {
         sumLegActive += safeNumber(r.active_cnt, 0);
       }
 
-      const directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
+      let directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
         const lk = String(ch.leg || ch.root_leg || String.fromCharCode(65 + idx)).toUpperCase().replace(/^LEG\s*/, '').trim() || String.fromCharCode(65 + idx);
         const agg = legAggMap.get(lk) || {};
         const _chPv = safeNumber(ch.total_group_pv, 0) > 0 ? safeNumber(ch.total_group_pv, 0) : (safeNumber(ch.group_pv, 0) > 0 ? safeNumber(ch.group_pv, 0) : (safeNumber(ch.total_pv, 0) > 0 ? safeNumber(ch.total_pv, 0) : safeNumber(ch.pv, 0))); const legPv = round2(_chPv > 0 ? _chPv : safeNumber(agg.pv_sum, 0));
@@ -306,6 +307,26 @@ exports.getLifelinesOverview = async (req, res) => {
           repurchase_amt: round2(safeNumber(agg.amt_sum, 0))
         };
       });
+
+      if (directLegsFallback.length === 0 && legAggMap.size > 0) {
+        directLegsFallback = Array.from(legAggMap.entries())
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([lk, r]) => ({
+            leg: lk,
+            leg_letter: lk,
+            leg_type: `Leg ${lk}`,
+            buyer_id: 0,
+            head_id: 0,
+            name: `Leg ${lk}`,
+            head_name: `Leg ${lk}`,
+            pv: round2(safeNumber(r.pv_sum, 0)),
+            total_pv: round2(safeNumber(r.pv_sum, 0)),
+            group_pv: round2(safeNumber(r.pv_sum, 0)),
+            self_pv: 0,
+            active_purchasers: safeNumber(r.active_cnt, 0),
+            repurchase_amt: round2(safeNumber(r.amt_sum, 0))
+          }));
+      }
 
       const activeByLegFallback = directLegsFallback.length > 0
         ? directLegsFallback.map((l) => ({
@@ -342,6 +363,21 @@ exports.getLifelinesOverview = async (req, res) => {
       const resolvedHighestPin = idInfo.highest_pin || idInfo.max_pin || idInfo.curr_pin || 'ASSOCIATE BUYER';
       const resolvedCurrPin = idInfo.curr_pin || resolvedHighestPin;
       const crawlSt = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
+
+      if (
+        (fallbackDbDegraded || treeTimedOut) &&
+        fallbackPv <= 0 &&
+        totalTeamCnt <= 0 &&
+        activeCnt <= 0 &&
+        directLegsFallback.length === 0
+      ) {
+        return sendSafe(res, 503, {
+          success: false,
+          warming: true,
+          retryable: true,
+          message: 'Overview data temporarily unavailable while syncing. Please retry.'
+        });
+      }
 
       return sendSafe(res, 200, {
         success: true,

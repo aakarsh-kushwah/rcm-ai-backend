@@ -1003,44 +1003,63 @@ let graphRefreshTimer = null;
 let lastGraphRefreshFailure = 0;
 
 async function buildGlobalGraph() {
+  const startedAt = Date.now();
   const cols = columnSql(await getNodeColumns());
-  const rows = await select(`SELECT ${cols} FROM rcm_downline_nodes`);
   const nodeMap = new Map();
   const childrenMap = new Map();
   const joinIndex = new Map();
 
-  for (let i = 0; i < rows.length; i += 1) {
-    if (i > 0 && i % 4000 === 0) {
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    const row = rows[i];
-    const key = String(row.buyer_id);
-    const node = normalizeNode(row, 0);
-    nodeMap.set(key, node);
+  const BATCH_SIZE = 4000;
+  let lastId = null;
+  let totalRows = 0;
 
-    if (node.parent_id !== null && node.parent_id !== node.buyer_id) {
-      const parentKey = String(node.parent_id);
-      let list = childrenMap.get(parentKey);
-      if (!list) {
-        list = [];
-        childrenMap.set(parentKey, list);
+  while (true) {
+    const sql = lastId === null
+      ? `SELECT ${cols} FROM rcm_downline_nodes ORDER BY buyer_id ASC LIMIT ${BATCH_SIZE}`
+      : `SELECT ${cols} FROM rcm_downline_nodes WHERE buyer_id > :lastId ORDER BY buyer_id ASC LIMIT ${BATCH_SIZE}`;
+    const rows = await select(sql, lastId === null ? {} : { lastId });
+    if (!Array.isArray(rows) || rows.length === 0) break;
+
+    for (let i = 0; i < rows.length; i += 1) {
+      if (i > 0 && i % 1000 === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
       }
-      list.push(node);
+      const row = rows[i];
+      const key = String(row.buyer_id);
+      const node = normalizeNode(row, 0);
+      nodeMap.set(key, node);
+
+      if (node.parent_id !== null && node.parent_id !== node.buyer_id) {
+        const parentKey = String(node.parent_id);
+        let list = childrenMap.get(parentKey);
+        if (!list) {
+          list = [];
+          childrenMap.set(parentKey, list);
+        }
+        list.push(node);
+      }
+
+      let joined = node.join_date ? parseDateLoose(node.join_date) : null;
+      if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
+      if (joined) {
+        const mk = monthKeyOf(joined);
+        let bucket = joinIndex.get(mk);
+        if (!bucket) {
+          bucket = [];
+          joinIndex.set(mk, bucket);
+        }
+        bucket.push(node.buyer_id);
+      }
     }
 
-    let joined = node.join_date ? parseDateLoose(node.join_date) : null;
-    if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
-    if (joined) {
-      const mk = monthKeyOf(joined);
-      let bucket = joinIndex.get(mk);
-      if (!bucket) {
-        bucket = [];
-        joinIndex.set(mk, bucket);
-      }
-      bucket.push(node.buyer_id);
-    }
+    totalRows += rows.length;
+    const nextLastId = rows[rows.length - 1].buyer_id;
+    if (rows.length < BATCH_SIZE || nextLastId === lastId) break;
+    lastId = nextLastId;
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
+  console.log(`[GRAPH BUILD] rows=${totalRows} ms=${Date.now() - startedAt}`);
   return { nodeMap, childrenMap, joinIndex, builtAt: Date.now() };
 }
 
@@ -1158,6 +1177,54 @@ function sliceSubtreeFromGraph(graph, rootId) {
   };
 }
 
+async function sliceSubtreeFromGraphAsync(graph, rootId) {
+  const rootKey = String(rootId);
+  if (!graph.nodeMap.has(rootKey)) {
+    return {
+      nodeMap: new Map(),
+      childrenMap: new Map(),
+      joinIndex: graph.joinIndex,
+      builtAt: graph.builtAt,
+      truncated: false
+    };
+  }
+
+  const subtreeNodeMap = new Map();
+  const subtreeChildrenMap = new Map();
+  const queue = [{ id: rootKey, depth: 0 }];
+  const visited = new Set();
+
+  for (let qi = 0; qi < queue.length; qi += 1) {
+    if (qi > 0 && qi % 1500 === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const { id, depth } = queue[qi];
+    if (visited.has(id)) continue;
+    visited.add(id);
+
+    const src = graph.nodeMap.get(id);
+    if (!src) continue;
+    subtreeNodeMap.set(id, { ...src, depth });
+
+    const kids = graph.childrenMap.get(id);
+    if (kids && kids.length > 0) {
+      subtreeChildrenMap.set(id, kids);
+      for (const kid of kids) {
+        const kidId = String(kid.buyer_id);
+        if (!visited.has(kidId)) queue.push({ id: kidId, depth: depth + 1 });
+      }
+    }
+  }
+
+  return {
+    nodeMap: subtreeNodeMap,
+    childrenMap: subtreeChildrenMap,
+    joinIndex: graph.joinIndex,
+    builtAt: graph.builtAt,
+    truncated: false
+  };
+}
+
 const treeCache = new Map();
 const pastTreeCache = new Map();
 const freshMissAt = new Map();
@@ -1189,10 +1256,10 @@ function startTreeBuild(key, rootId, fresh) {
   const ref = entry;
 
   const building = loadGlobalGraph({ fresh })
-    .then((graph) => {
+    .then(async (graph) => {
       let value = ref.value;
       if (!value || value.builtAt !== graph.builtAt) {
-        value = sliceSubtreeFromGraph(graph, rootId);
+        value = await sliceSubtreeFromGraphAsync(graph, rootId);
         ref.value = value;
         if (value.nodeMap.size > 0) prewarmTree(value, rootId);
       }
@@ -2080,14 +2147,15 @@ function prewarmTree(tree, rootId) {
   ];
   const run = (i) => {
     if (i >= steps.length) return;
-    setImmediate(() => {
+    const t = setTimeout(() => {
       try {
         steps[i]();
       } catch (err) {
         console.warn('[TREE PREWARM NOTICE]:', err.message);
       }
       run(i + 1);
-    });
+    }, 400);
+    if (typeof t.unref === 'function') t.unref();
   };
   run(0);
 }
