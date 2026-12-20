@@ -12,7 +12,8 @@ const { connection: redisClient } = require('../config/redis');
 
 const RATE_LIMIT_WINDOW_MS = Math.max(1000, Number(process.env.RATE_LIMIT_WINDOW_MS) || 60 * 1000);
 const RATE_LIMIT_MAX = Math.max(10, Number(process.env.RATE_LIMIT_MAX) || 300);
-const REDIS_OP_TIMEOUT_MS = Math.max(300, Number(process.env.RATE_LIMIT_REDIS_TIMEOUT_MS) || 1500);
+const REDIS_OP_TIMEOUT_MS = Math.max(300, Number(process.env.RATE_LIMIT_REDIS_TIMEOUT_MS) || 2500);
+const RATE_LIMIT_USE_REDIS = process.env.RATE_LIMIT_USE_REDIS !== 'false';
 const MAX_MEM_KEYS = 25000;
 const WARN_THROTTLE_MS = 60 * 1000;
 
@@ -103,7 +104,7 @@ class ResilientRateLimitStore {
   }
 
   getActiveRedisStore() {
-    if (this.redisPackageMissing) return null;
+    if (!RATE_LIMIT_USE_REDIS || this.redisPackageMissing) return null;
     if (!redisClient || redisClient.status !== 'ready') return null;
 
     if (!this.redisStore) {

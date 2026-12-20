@@ -1331,12 +1331,22 @@ exports.getGroupAlerts = async (req, res) => {
     const _alKey = `${rootId}:${type}:${limit}`;
     const _alHit = isForceRefreshReq(req) ? null : _alCache.get(_alKey);
     let alerts, unreadCount;
-    if (_alHit && Date.now() - _alHit.at < 15000) {
+    if (_alHit && Date.now() - _alHit.at < 30000) {
       alerts = _alHit.alerts;
       unreadCount = _alHit.unreadCount;
     } else {
-      ({ alerts, unreadCount } = await alertService.getAlertsForOwner(rootId, { type, limit }));
-      _alCache.set(_alKey, { at: Date.now(), alerts, unreadCount });
+      const _alInFlight = global.__alertsInFlight || (global.__alertsInFlight = new Map());
+      let pending = _alInFlight.get(_alKey);
+      if (!pending) {
+        pending = alertService.getAlertsForOwner(rootId, { type, limit })
+          .then((resData) => {
+            _alCache.set(_alKey, { at: Date.now(), alerts: resData.alerts, unreadCount: resData.unreadCount });
+            return resData;
+          })
+          .finally(() => _alInFlight.delete(_alKey));
+        _alInFlight.set(_alKey, pending);
+      }
+      ({ alerts, unreadCount } = await pending);
     }
     const hasJoiningAlert = alerts.some((a) => String(a.alert_type || '').toUpperCase() === 'NEW_JOINING');
     if (!hasJoiningAlert && typeof alertService.syncJoiningsFromTree === 'function') {

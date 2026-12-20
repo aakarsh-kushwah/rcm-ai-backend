@@ -155,13 +155,13 @@ router.get('/active-purchasers', routeTimeout(35000), safe('getActivePurchasers'
 router.get('/new-joinings/:buyerId', routeTimeout(35000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 router.get('/new-joinings', routeTimeout(35000), safe('getNewJoinings', ['getNewJoiningsList', 'newJoinings']));
 
-router.get('/alerts/:buyerId', routeTimeout(10000), safe('getGroupAlerts'));
-router.get('/alerts', routeTimeout(10000), safe('getGroupAlerts'));
-router.post('/alerts/read', routeTimeout(8000), safe('markGroupAlertsRead'));
-router.delete('/alerts/:buyerId', routeTimeout(8000), safe('clearGroupAlerts'));
+router.get('/alerts/:buyerId', routeTimeout(25000), safe('getGroupAlerts'));
+router.get('/alerts', routeTimeout(25000), safe('getGroupAlerts'));
+router.post('/alerts/read', routeTimeout(15000), safe('markGroupAlertsRead'));
+router.delete('/alerts/:buyerId', routeTimeout(15000), safe('clearGroupAlerts'));
 
 // --- Downline Tree Navigation & On-Demand Branch Expansion ---
-router.get('/tree-children', routeTimeout(12000), safe('getLifelinesChildren', ['getTreeChildren']));
+router.get('/tree-children', routeTimeout(20000), safe('getLifelinesChildren', ['getTreeChildren']));
 router.get('/children/:buyerId', routeTimeout(12000), safe('getLifelinesChildren', ['getTreeChildren']));
 
 // --- Matrix Engine (Dynamic Months, Leg Filters, Active Filter) ---

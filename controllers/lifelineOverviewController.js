@@ -207,7 +207,7 @@ exports.getLifelinesOverview = async (req, res) => {
       } catch {}
       return _ovOrigJson(body);
     };
-    const OVERVIEW_COLD_SOFT_MS = 1500;
+    const OVERVIEW_COLD_SOFT_MS = Math.max(1500, Number(process.env.OVERVIEW_COLD_SOFT_MS) || 9000);
     const liveMacroPromise = !isPastReq
       ? withTimeout(syncLivePortalMacro({ rootId, force: forceRefresh }).catch(() => null), 3500, null)
       : Promise.resolve(null);
