@@ -1,14 +1,64 @@
 'use strict';
 
+/**
+ * @file controllers/lifelineReportsController.js
+ * @description Lifeline report endpoints (v2.1): Shared-tree lft/rgt range scans,
+ *              canonical 3-bucket SQL, keyset pagination, reports-pool isolation,
+ *              single-flight caching, honest 503 on overload.
+ *
+ * Exported handlers (names unchanged):
+ *   getNewJoinings / newJoinings / getNewJoiningsList, getActiveBuilders,
+ *   getActivePurchasers / activePurchasers, getAssistantQuery / assistantQuery,
+ *   getGroupAlerts, markGroupAlertsRead, clearGroupAlerts
+ */
+
 const core = require('../services/lifelineCore');
 const alertService = require('../services/rcmAlertService');
+const {
+  Sequelize,
+  runReport,
+  coalesce,
+  invalidateCoalesce,
+  isOverloadError,
+  ReportOverloadError
+} = require('../config/db');
 
-const availKeysMemCache = new Map();
-const ACTIVE_PURCHASERS_SOFT_MS = 4500;
-const AP_FAST_CACHE_TTL_MS = 30 * 1000;
-const apCrawlKickAt = new Map();
-const AP_CRAWL_KICK_COOLDOWN_MS = 5 * 60 * 1000;
+const {
+  sanitizeMonthKeyParam,
+  pickValidName,
+  sendSafe,
+  setNoStore,
+  isForceRefreshReq,
+  safeNumber,
+  round2,
+  monthKeyOf,
+  monthLabelOf,
+  cleanMonthKey,
+  dashedMonthKey,
+  getCurrentAndClosedMonthKeys,
+  resolveRoot,
+  LIST_CACHE_TTL_MS,
+  cachedCompute,
+  loadIdentities,
+  pickPhoto,
+  pickMobile,
+  pickPin,
+  loadTree,
+  loadMonthAdjustedTree,
+  isInSubtree,
+  isNodeTerminatedStrict,
+  assignLegLetters,
+  analyzeTreeCached,
+  computeSubtreeStatsCached,
+  getAvailableMonthKeys,
+  buildSubtreeOverview,
+  fetchTurnoverRows,
+  parseQuery
+} = core;
 
+// ---------------------------------------------------------------------------
+// Generic helpers
+// ---------------------------------------------------------------------------
 const safeTimeout = (promise, ms, fallback) =>
   core && typeof core.withTimeout === 'function'
     ? core.withTimeout(promise, ms, fallback)
@@ -17,65 +67,1135 @@ const safeTimeout = (promise, ms, fallback) =>
         new Promise((resolve) => setTimeout(() => resolve(fallback), ms))
       ]);
 
-const {
-  sanitizeMonthKeyParam,
-  rcmGroupScraper,
-  isValidDisplayName,
-  pickValidName,
-  retrieveSessionSafely,
-  getCrawlStatusSafe,
-  sendSafe,
-  setNoStore,
-  isForceRefreshReq,
-  safeNumber,
-  round2,
-  firstPositive,
-  firstDefined,
-  chunk,
-  monthKeyOf,
-  monthLabelOf,
-  cleanMonthKey,
-  dashedMonthKey,
-  getCurrentAndClosedMonthKeys,
-  resolveRoot,
-  select,
-  LIST_CACHE_TTL_MS,
-  responseCache,
-  cachedCompute,
-  loadIdentities,
-  pickPhoto,
-  pickMobile,
-  pickPin,
-  loadTree,
-  loadSnapshotMapForIds,
-  loadMonthAdjustedTree,
-  isInSubtree,
-  isNodeTerminatedStrict,
-  classifyNode,
-  assignLegLetters,
-  analyzeTreeCached,
-  computeSubtreeStatsCached,
-  getAvailableMonthKeys,
-  buildSubtreeOverview,
-  fetchTurnoverRows,
-  MemberMonthlySnapshot,
-  parseQuery
-} = core;
+const withDeadline = (promise, ms, code) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new ReportOverloadError(code, 'Service is busy. Please retry shortly.', 2)),
+      ms
+    );
+    Promise.resolve(promise).then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
 
-async function getAvailableMonthKeysFast(rootId, force = false) {
-  const k = String(rootId);
-  const hit = !force ? availKeysMemCache.get(k) : null;
-  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.keys;
-  const historyRows = await safeTimeout(fetchTurnoverRows(rootId, 12).catch(() => []), 2000, []);
-  const keys = await safeTimeout(getAvailableMonthKeys(rootId, historyRows).catch(() => []), 2000, []);
-  if (Array.isArray(keys) && keys.length > 0) {
-    availKeysMemCache.set(k, { at: Date.now(), keys });
+class ClientError extends Error {
+  constructor(message, statusCode = 400) {
+    super(message);
+    this.name = 'ClientError';
+    this.statusCode = statusCode;
   }
-  return Array.isArray(keys) ? keys : [];
+}
+
+const QUERY_TIMEOUT_RE =
+  /max_statement_time|maximum statement execution time|Query execution was interrupted|ER_STATEMENT_TIMEOUT|ER_QUERY_TIMEOUT|ConnectionAcquireTimeout|Operation timeout/i;
+
+const isQueryTimeoutError = (err) => {
+  if (!err) return false;
+  const errno = Number(err.errno ?? err?.parent?.errno ?? err?.original?.errno);
+  if ([1969, 3024, 1317].includes(errno)) return true;
+  const msg = `${err.name || ''} ${err.code || ''} ${err.message || ''} ${err?.parent?.message || ''}`;
+  return QUERY_TIMEOUT_RE.test(msg);
+};
+
+const isUnavailableError = (err) => isOverloadError(err) || isQueryTimeoutError(err);
+
+const respondUnavailable = (res, err) => {
+  const retryAfter = Math.max(1, Math.ceil(Number(err?.retryAfterSec) || 2));
+  try {
+    if (!res.headersSent) res.setHeader('Retry-After', String(retryAfter));
+  } catch (_) {
+    /* ignore */
+  }
+  return sendSafe(res, 503, {
+    success: false,
+    code: err?.code && isOverloadError(err) ? err.code : 'DB_BUSY',
+    retryable: true,
+    retryAfterSec: retryAfter,
+    message: 'Reports are busy right now. Please retry shortly.'
+  });
+};
+
+const handleError = (res, err, label) => {
+  if (err instanceof ClientError) {
+    return sendSafe(res, err.statusCode, { success: false, message: err.message });
+  }
+  if (isUnavailableError(err)) {
+    console.warn(`[${label}] 503 (${err.code || err.name}): ${err.message}`);
+    return respondUnavailable(res, err);
+  }
+  console.error(`Error in ${label}:`, err && err.message);
+  return sendSafe(res, 500, { success: false, message: `Failed to load ${label}.` });
+};
+
+const qs = (sq, sql, replacements) =>
+  sq.query(sql, { replacements, type: Sequelize.QueryTypes.SELECT });
+
+const normLeg = (raw) =>
+  String(raw === null || raw === undefined ? '' : raw)
+    .toUpperCase()
+    .replace(/^LEG\s*/, '')
+    .trim();
+
+const legLabelOf = (letter) => (letter && letter !== 'OTHER' && letter !== 'SELF' ? `Leg ${letter}` : '');
+
+const letterForIndex = (idx) => {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  if (idx < alphabet.length) return alphabet[idx];
+  return `L${idx + 1}`;
+};
+
+const legOfLft = (lftVal, legs) => {
+  const n = Number(lftVal);
+  if (!Number.isFinite(n) || !Array.isArray(legs)) return 'OTHER';
+  for (let i = 0; i < legs.length; i += 1) {
+    if (n >= legs[i].lft && n <= legs[i].rgt) return legs[i].letter;
+  }
+  return 'OTHER';
+};
+
+const getCurrentKey = () => {
+  try {
+    const r = getCurrentAndClosedMonthKeys();
+    if (r && r.currentKey) return String(r.currentKey);
+  } catch (_) {
+    /* fall through */
+  }
+  return monthKeyOf(new Date());
+};
+
+function resolveMonthKeyParam(req) {
+  const raw = sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '';
+  const clean = String(cleanMonthKey(raw) || raw || '').replace(/\D/g, '').slice(0, 6);
+  if (!/^\d{6}$/.test(clean)) return '';
+  const mm = Number(clean.slice(4, 6));
+  return mm >= 1 && mm <= 12 ? clean : '';
+}
+
+const encodeCursor = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+const decodeCursor = (str) => {
+  try {
+    const obj = JSON.parse(Buffer.from(String(str), 'base64url').toString('utf8'));
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch (_) {
+    return null;
+  }
+};
+
+// page -> cursor memory so legacy `page=N` scrolling never needs deep OFFSET
+const pageCursorCache = new Map();
+const PAGE_CURSOR_TTL_MS = 10 * 60 * 1000;
+const rememberPageCursor = (baseKey, page, cursor) => {
+  if (!cursor) return;
+  if (pageCursorCache.size > 3000) pageCursorCache.clear();
+  pageCursorCache.set(`${baseKey}|p${page}`, { at: Date.now(), cursor });
+};
+const recallPageCursor = (baseKey, page) => {
+  const hit = pageCursorCache.get(`${baseKey}|p${page}`);
+  if (!hit) return null;
+  if (Date.now() - hit.at > PAGE_CURSOR_TTL_MS) {
+    pageCursorCache.delete(`${baseKey}|p${page}`);
+    return null;
+  }
+  return hit.cursor;
+};
+
+// ---------------------------------------------------------------------------
+// Tree-backed handlers gate (builders / new-joinings still use the in-memory tree)
+// ---------------------------------------------------------------------------
+const treeGate = { running: 0, queue: [] };
+const TREE_MAX = 1;
+const TREE_QUEUE_MAX = 4;
+const TREE_WAIT_MS = 5000;
+const TREE_SLOT_MAX_MS = 60000;
+
+const runTreeJob = (fn) =>
+  new Promise((resolve, reject) => {
+    const start = () => {
+      treeGate.running += 1;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(watchdog);
+        treeGate.running = Math.max(0, treeGate.running - 1);
+        const next = treeGate.queue.shift();
+        if (next) {
+          clearTimeout(next.timer);
+          next.start();
+        }
+      };
+      const watchdog = setTimeout(release, TREE_SLOT_MAX_MS);
+      Promise.resolve()
+        .then(fn)
+        .then(
+          (v) => {
+            resolve(v);
+            release();
+          },
+          (e) => {
+            reject(e);
+            release();
+          }
+        );
+    };
+
+    if (treeGate.running < TREE_MAX) return start();
+    if (treeGate.queue.length >= TREE_QUEUE_MAX) {
+      return reject(new ReportOverloadError('TREE_REPORTS_OVERLOADED', 'Reports are busy. Please retry shortly.', 3));
+    }
+    const item = { start, timer: null };
+    item.timer = setTimeout(() => {
+      const idx = treeGate.queue.indexOf(item);
+      if (idx >= 0) treeGate.queue.splice(idx, 1);
+      reject(new ReportOverloadError('TREE_REPORTS_QUEUE_TIMEOUT', 'Reports are busy. Please retry shortly.', 3));
+    }, TREE_WAIT_MS);
+    treeGate.queue.push(item);
+    return undefined;
+  });
+
+// ---------------------------------------------------------------------------
+// Schema probe (cached) - never assume optional columns exist
+// ---------------------------------------------------------------------------
+const SCHEMA_TABLES = ['rcm_downline_nodes', 'rcm_member_monthly_snapshots', 'rcm_identities'];
+const NODE_REQUIRED = ['buyer_id', 'parent_id', 'status', 'self_pv'];
+
+function getSchema() {
+  return coalesce(
+    'schema:v3',
+    10 * 60 * 1000,
+    async () => {
+      const rows = await runReport((sq) =>
+        qs(
+          sq,
+          `SELECT TABLE_NAME AS t, COLUMN_NAME AS c
+             FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (:tables)`,
+          { tables: SCHEMA_TABLES }
+        )
+      );
+      const sets = {};
+      for (const r of rows) {
+        const t = String(r.t).toLowerCase();
+        if (!sets[t]) sets[t] = new Set();
+        sets[t].add(String(r.c).toLowerCase());
+      }
+      const nodes = sets.rcm_downline_nodes || new Set();
+      const missing = NODE_REQUIRED.filter((c) => !nodes.has(c));
+      if (missing.length > 0) {
+        throw new Error(`rcm_downline_nodes is missing required columns: ${missing.join(', ')}`);
+      }
+      const snaps = sets.rcm_member_monthly_snapshots || new Set();
+      const ident = sets.rcm_identities || new Set();
+
+      const pvParts = ['pv', 'self_pv'].filter((c) => snaps.has(c));
+      const amtParts = ['purchase_amt', 'repurchase_amt'].filter((c) => snaps.has(c));
+      const snapOk = snaps.has('buyer_id') && snaps.has('month_key') && pvParts.length > 0;
+
+      const nodeAmtCols = ['self_repurchase_amt', 'repurchase_amt'].filter((c) => nodes.has(c));
+      const nodeAmtExpr =
+        nodeAmtCols.length === 2
+          ? 'GREATEST(COALESCE(n.self_repurchase_amt, 0), COALESCE(n.repurchase_amt, 0))'
+          : nodeAmtCols.length === 1
+          ? `COALESCE(n.${nodeAmtCols[0]}, 0)`
+          : '0';
+
+      return {
+        nameCol: nodes.has('name') ? 'name' : null,
+        depthCol: nodes.has('depth_level') ? 'depth_level' : nodes.has('depth') ? 'depth' : null,
+        kycCol: nodes.has('kyc_status') ? 'kyc_status' : null,
+        hasLftRgt: nodes.has('lft') && nodes.has('rgt'),
+        nodeAmtExpr,
+        snapOk,
+        snapPv: pvParts.length === 0 ? '0' : `GREATEST(${pvParts.map((c) => `COALESCE(s.${c},0)`).join(', ')})`,
+        snapAmt: amtParts.length === 0 ? '0' : `GREATEST(${amtParts.map((c) => `COALESCE(s.${c},0)`).join(', ')})`,
+        snapPositive: pvParts.length === 0 ? '1 = 0' : `(${pvParts.map((c) => `s.${c} > 0`).join(' OR ')})`,
+        identHasPin: ident.has('highest_pin')
+      };
+    },
+    { shared: false }
+  );
+}
+
+/**
+ * Resolves owner's global nested-set (lft, rgt) and direct leg heads.
+ * Works identically for uplines and downlines in a shared tree without
+ * depending on mutable root_buyer_id or leg_type columns.
+ */
+function getOwnerTreeScope(rootId, schema, force) {
+  return coalesce(
+    `scope:v3:${rootId}`,
+    60 * 1000,
+    () =>
+      runReport(async (sq) => {
+        if (!schema.hasLftRgt) return { kind: 'cte', lft: null, rgt: null, legs: [] };
+
+        const [rootRows, directRows] = await Promise.all([
+          qs(sq, 'SELECT buyer_id, lft, rgt FROM rcm_downline_nodes WHERE buyer_id = :r LIMIT 1', {
+            r: Number(rootId)
+          }),
+          qs(
+            sq,
+            `SELECT buyer_id, ${schema.nameCol ? `${schema.nameCol} AS node_name,` : ''} leg_type, lft, rgt, total_group_pv
+               FROM rcm_downline_nodes
+              WHERE parent_id = :rStr
+              ORDER BY COALESCE(total_group_pv, 0) DESC, buyer_id ASC`,
+            { rStr: String(rootId) }
+          )
+        ]);
+
+        const root = rootRows[0];
+        const rootLft = root && root.lft !== null ? Number(root.lft) : null;
+        const rootRgt = root && root.rgt !== null ? Number(root.rgt) : null;
+        const allKidsHaveBounds =
+          directRows.length > 0 &&
+          directRows.every((d) => d.lft !== null && d.rgt !== null && Number(d.rgt) >= Number(d.lft));
+
+        // Preserve stored leg_type only if every direct child has a distinct valid single letter
+        const storedLetters = directRows.map((d) => normLeg(d.leg_type));
+        const storedValidDistinct =
+          directRows.length > 0 &&
+          storedLetters.every((l) => /^[A-Z]$/.test(l)) &&
+          new Set(storedLetters).size === directRows.length;
+
+        const legs = directRows.map((d, idx) => ({
+          letter: storedValidDistinct ? storedLetters[idx] : letterForIndex(idx),
+          headId: Number(d.buyer_id),
+          headName: d.node_name || null,
+          lft: d.lft !== null ? Number(d.lft) : null,
+          rgt: d.rgt !== null ? Number(d.rgt) : null
+        }));
+
+        if (rootLft !== null && rootRgt !== null && rootRgt >= rootLft && (directRows.length === 0 || allKidsHaveBounds)) {
+          return { kind: 'lft', lft: rootLft, rgt: rootRgt, legs };
+        }
+        return { kind: 'cte', lft: null, rgt: null, legs };
+      }),
+    { shared: false, force }
+  );
+}
+
+async function buildCtx({ rootId, monthKey, force }) {
+  const currentKey = getCurrentKey();
+  const mk = monthKey || currentKey;
+  const isCurrent = mk === currentKey;
+  const schema = await getSchema();
+  const treeScope = await getOwnerTreeScope(rootId, schema, force);
+  if (!isCurrent && !schema.snapOk) {
+    throw new Error('rcm_member_monthly_snapshots is missing pv columns; closed-month reports unavailable.');
+  }
+  return {
+    rootId: Number(rootId),
+    rootStr: String(rootId),
+    treeScope,
+    kind: treeScope.kind,
+    mk,
+    mkd: dashedMonthKey(mk),
+    currentKey,
+    isCurrent,
+    schema,
+    force: Boolean(force)
+  };
 }
 
 // ---------------------------------------------------------------------------
-// GET /new-joinings/:buyerId
+// Canonical SQL building blocks
+// ---------------------------------------------------------------------------
+const CTE_SQL = `WITH RECURSIVE sub (buyer_id) AS (
+  SELECT c.buyer_id FROM rcm_downline_nodes c WHERE c.parent_id = :rootStr
+  UNION
+  SELECT c.buyer_id FROM rcm_downline_nodes c
+    INNER JOIN sub s ON c.parent_id = CAST(s.buyer_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci
+)`;
+
+function snapDerivedSql(schema) {
+  return `SELECT s.buyer_id, MAX(${schema.snapPv}) AS pv, MAX(${schema.snapAmt}) AS amt
+            FROM rcm_member_monthly_snapshots s
+           WHERE s.month_key IN (:mk, :mkd) AND ${schema.snapPositive}
+           GROUP BY s.buyer_id`;
+}
+
+function buildScope(ctx, { leg = '', needIdentity = false } = {}) {
+  const params = { rootId: ctx.rootId, rootStr: ctx.rootStr };
+  const where = [];
+  let prefix = '';
+  let from;
+
+  if (ctx.kind === 'lft') {
+    from = 'rcm_downline_nodes n';
+    if (leg && leg !== 'ALL') {
+      const targetLeg = ctx.treeScope.legs.find((l) => l.letter === leg);
+      if (targetLeg) {
+        where.push('n.lft >= :legLft', 'n.lft <= :legRgt');
+        params.legLft = targetLeg.lft;
+        params.legRgt = targetLeg.rgt;
+      } else {
+        where.push('1 = 0');
+      }
+    } else {
+      where.push('n.lft > :rootLft', 'n.lft < :rootRgt');
+      params.rootLft = ctx.treeScope.lft;
+      params.rootRgt = ctx.treeScope.rgt;
+    }
+  } else {
+    prefix = CTE_SQL;
+    from = 'sub INNER JOIN rcm_downline_nodes n ON n.buyer_id = sub.buyer_id';
+    where.push('n.buyer_id <> :rootId');
+    if (leg && leg !== 'ALL') {
+      if (leg === 'OTHER') {
+        where.push("(n.leg_type IS NULL OR TRIM(n.leg_type) = '')");
+      } else {
+        where.push('n.leg_type IN (:legA, :legB)');
+        params.legA = leg;
+        params.legB = `Leg ${leg}`;
+      }
+    }
+  }
+
+  let pv = 'n.self_pv';
+  if (!ctx.isCurrent) {
+    from += ` LEFT JOIN (${snapDerivedSql(ctx.schema)}) sp ON sp.buyer_id = n.buyer_id`;
+    params.mk = ctx.mk;
+    params.mkd = ctx.mkd;
+    pv = 'sp.pv';
+  }
+  if (needIdentity) from += ' LEFT JOIN rcm_identities i ON i.buyer_id = n.buyer_id';
+
+  return { prefix, from, where, params, pv };
+}
+
+const nonActivePred = (pv) => `(${pv} IS NULL OR ${pv} <= 0)`;
+
+function bucketPred(bucket, pv) {
+  if (bucket === 'active') return `${pv} > 0`;
+  if (bucket === 'terminated') return `(${nonActivePred(pv)} AND n.status = 0)`;
+  return `(${nonActivePred(pv)} AND (n.status IS NULL OR n.status <> 0))`;
+}
+
+function foldCounts(rows) {
+  const legs = {};
+  const totals = { active: 0, inactive: 0, terminated: 0, total: 0, activePv: 0 };
+  for (const r of rows) {
+    const key = normLeg(r.leg) || 'OTHER';
+    if (!legs[key]) legs[key] = { active: 0, inactive: 0, terminated: 0, total: 0, activePv: 0 };
+    const a = safeNumber(r.active_cnt, 0);
+    const i = safeNumber(r.inactive_cnt, 0);
+    const t = safeNumber(r.terminated_cnt, 0);
+    const n = safeNumber(r.total_cnt, 0);
+    const pv = safeNumber(r.active_pv, 0);
+    legs[key].active += a;
+    legs[key].inactive += i;
+    legs[key].terminated += t;
+    legs[key].total += n;
+    legs[key].activePv = round2(legs[key].activePv + pv);
+    totals.active += a;
+    totals.inactive += i;
+    totals.terminated += t;
+    totals.total += n;
+    totals.activePv = round2(totals.activePv + pv);
+  }
+  const invariantOk = totals.active + totals.inactive + totals.terminated === totals.total;
+  if (!invariantOk) console.error('[CANONICAL COUNT INVARIANT BROKEN]', JSON.stringify(totals));
+  return { legs, totals, invariantOk };
+}
+
+function getBucketCounts(ctx) {
+  const key = `cnt:v3:${ctx.rootId}:${ctx.mk}:${ctx.kind}`;
+  return coalesce(
+    key,
+    ctx.isCurrent ? 15 * 1000 : 10 * 60 * 1000,
+    () =>
+      runReport(
+        async (sq) => {
+          const scope = buildScope(ctx);
+          const pv = scope.pv;
+          const nonActive = nonActivePred(pv);
+
+          let legExpr = 'n.leg_type';
+          if (ctx.kind === 'lft' && ctx.treeScope.legs.length > 0) {
+            const parts = ctx.treeScope.legs.map((l, idx) => {
+              scope.params[`lf${idx}`] = l.lft;
+              scope.params[`rg${idx}`] = l.rgt;
+              scope.params[`lk${idx}`] = l.letter;
+              return `WHEN n.lft BETWEEN :lf${idx} AND :rg${idx} THEN :lk${idx}`;
+            });
+            legExpr = `CASE ${parts.join(' ')} ELSE 'OTHER' END`;
+          }
+
+          const rows = await qs(
+            sq,
+            `${scope.prefix}
+             SELECT ${legExpr} AS leg,
+                    SUM(CASE WHEN ${pv} > 0 THEN 1 ELSE 0 END) AS active_cnt,
+                    SUM(CASE WHEN ${nonActive} AND (n.status IS NULL OR n.status <> 0) THEN 1 ELSE 0 END) AS inactive_cnt,
+                    SUM(CASE WHEN ${nonActive} AND n.status = 0 THEN 1 ELSE 0 END) AS terminated_cnt,
+                    COUNT(*) AS total_cnt,
+                    COALESCE(SUM(CASE WHEN ${pv} > 0 THEN ${pv} ELSE 0 END), 0) AS active_pv
+               FROM ${scope.from}
+              WHERE ${scope.where.join(' AND ')}
+              GROUP BY leg`,
+            scope.params
+          );
+          return foldCounts(rows);
+        },
+        { timeoutMs: 8000 }
+      ),
+    { shared: false, force: ctx.force }
+  );
+}
+
+function nodeSelectCols(ctx, scope) {
+  const cols = [
+    'n.buyer_id AS buyer_id',
+    'n.parent_id AS parent_id',
+    'n.leg_type AS leg_type',
+    'n.status AS status',
+    `COALESCE(${scope.pv}, 0) AS sel_pv`
+  ];
+  if (ctx.schema.hasLftRgt) cols.push('n.lft AS node_lft');
+  if (ctx.schema.nameCol) cols.push(`n.${ctx.schema.nameCol} AS node_name`);
+  if (ctx.schema.depthCol) cols.push(`n.${ctx.schema.depthCol} AS depth`);
+  if (ctx.schema.kycCol) cols.push(`n.${ctx.schema.kycCol} AS node_kyc`);
+  if (ctx.isCurrent) {
+    cols.push(`${ctx.schema.nodeAmtExpr} AS sel_amt`);
+  } else {
+    cols.push('COALESCE(sp.amt, 0) AS sel_amt');
+  }
+  return cols.join(', ');
+}
+
+function filterParts(ctx, scope, bucket, filters) {
+  const where = [];
+  const pv = scope.pv;
+  if (bucket === 'active') {
+    if (filters.minPv !== null) {
+      where.push(`${pv} >= :minPv`);
+      scope.params.minPv = filters.minPv;
+    }
+    if (filters.maxPv !== null) {
+      where.push(`${pv} <= :maxPv`);
+      scope.params.maxPv = filters.maxPv;
+    }
+    if (filters.targetPv !== null) {
+      where.push(`${pv} = :targetPv`);
+      scope.params.targetPv = filters.targetPv;
+    }
+  }
+  if (filters.pureConsumers) {
+    where.push("(i.highest_pin IS NULL OR TRIM(i.highest_pin) = '')");
+  }
+  return where;
+}
+
+function hasRowFilters(filters, bucket) {
+  if (filters.pureConsumers) return true;
+  if (bucket !== 'active') return false;
+  return filters.minPv !== null || filters.maxPv !== null || filters.targetPv !== null;
+}
+
+async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, cursor, wantFilteredCount }) {
+  const needIdentity = Boolean(filters.pureConsumers);
+  if (needIdentity && !ctx.schema.identHasPin) {
+    throw new ClientError('Pure-consumer filter is not available (identity pin column missing).', 400);
+  }
+  return runReport(
+    async (sq) => {
+      const scope = buildScope(ctx, { leg, needIdentity });
+      const where = [...scope.where, `(${bucketPred(bucket, scope.pv)})`, ...filterParts(ctx, scope, bucket, filters)];
+      const baseWhere = where.join(' AND ');
+
+      const pageWhere = [...where];
+      if (cursor) {
+        if (bucket === 'active') {
+          pageWhere.push(
+            `(${scope.pv} < CAST(:cPv AS DECIMAL(14,2)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,2)) AND n.buyer_id > :cId))`
+          );
+          scope.params.cPv = String(cursor.pv);
+        } else {
+          pageWhere.push('n.buyer_id > :cId');
+        }
+        scope.params.cId = Number(cursor.id);
+      }
+
+      const order = bucket === 'active' ? `${scope.pv} DESC, n.buyer_id ASC` : 'n.buyer_id ASC';
+      const lim = Math.max(1, Math.min(25001, Math.floor(limit)));
+      const off = cursor ? 0 : Math.max(0, Math.floor(offset || 0));
+
+      const rows = await qs(
+        sq,
+        `${scope.prefix}
+         SELECT ${nodeSelectCols(ctx, scope)}
+           FROM ${scope.from}
+          WHERE ${pageWhere.join(' AND ')}
+          ORDER BY ${order}
+          LIMIT ${lim} OFFSET ${off}`,
+        scope.params
+      );
+
+      let filteredCount = null;
+      if (wantFilteredCount) {
+        const c = await qs(
+          sq,
+          `${scope.prefix} SELECT COUNT(*) AS c FROM ${scope.from} WHERE ${baseWhere}`,
+          scope.params
+        );
+        filteredCount = safeNumber(c[0]?.c, 0);
+      }
+      return { rows, filteredCount };
+    },
+    { timeoutMs: 8000 }
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Page enrichment (view rows, previous-month snapshots, identities)
+// ---------------------------------------------------------------------------
+async function loadViewRowsForIds(sq, ctx, ids) {
+  if (!ids.length) return [];
+  return qs(
+    sq,
+    `SELECT buyer_id, amt, amt_known, purchase_count, prev_pv, last_added_pv,
+            first_purchase_at, last_purchase_at, reactivated
+       FROM rcm_active_view
+      WHERE owner_id = :o AND month_key = :mk AND buyer_id IN (:ids)`,
+    { o: ctx.rootId, mk: ctx.mk, ids }
+  );
+}
+
+async function loadSnapshotsForIds(sq, ctx, ids, monthKeys) {
+  if (!ids.length || monthKeys.length === 0 || !ctx.schema.snapOk) return [];
+  const keys = [...new Set(monthKeys.flatMap((k) => [k, dashedMonthKey(k)]))].filter(Boolean);
+  return qs(
+    sq,
+    `SELECT s.buyer_id AS buyer_id, s.month_key AS month_key,
+            ${ctx.schema.snapPv} AS pv, ${ctx.schema.snapAmt} AS amt
+       FROM rcm_member_monthly_snapshots s
+      WHERE s.buyer_id IN (:ids) AND s.month_key IN (:keys)`,
+    { ids, keys }
+  );
+}
+
+const resolveRowLeg = (ctx, row) => {
+  if (ctx.kind === 'lft' && row.node_lft !== undefined && row.node_lft !== null) {
+    return legOfLft(row.node_lft, ctx.treeScope.legs);
+  }
+  return normLeg(row.leg_type) || 'OTHER';
+};
+
+// ---------------------------------------------------------------------------
+// GET /assistant-query  (canonical buckets + keyset pagination)
+// ---------------------------------------------------------------------------
+function parseFilters(parsed) {
+  const num = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  return {
+    minPv: num(parsed.minPv),
+    maxPv: num(parsed.maxPv),
+    targetPv: num(parsed.targetPv),
+    pureConsumers: Boolean(parsed.pureConsumers)
+  };
+}
+
+async function buildAssistantPayload(p) {
+  const { rootId, requestedMonthKey, bucket, leg, filters, limit, page, cursorIn, monthCount, force, baseKey } = p;
+  const ctx = await buildCtx({ rootId, monthKey: requestedMonthKey, force });
+
+  const [yy, mm] = [parseInt(ctx.mk.slice(0, 4), 10), parseInt(ctx.mk.slice(4, 6), 10)];
+  const dynamicMonths = [];
+  for (let i = 0; i < monthCount; i += 1) {
+    const d = new Date(yy, mm - 1 - i, 1);
+    const key = monthKeyOf(d);
+    const isLive = key === ctx.currentKey;
+    dynamicMonths.push({
+      key,
+      isLive,
+      label: `${monthLabelOf(d)} (${isLive ? 'Current / Live' : 'Closed'})`
+    });
+  }
+  const monthKeys = dynamicMonths.map((m) => m.key);
+  const monthLabels = dynamicMonths.map((m) => m.label);
+
+  let cursor = null;
+  if (cursorIn) {
+    const c = decodeCursor(cursorIn);
+    if (!c || c.b !== bucket || c.mk !== ctx.mk || c.id === undefined) {
+      throw new ClientError('Invalid or stale cursor. Restart from the first page.', 400);
+    }
+    cursor = c;
+  } else if (page > 1) {
+    const remembered = recallPageCursor(baseKey, page);
+    if (remembered) {
+      const c = decodeCursor(remembered);
+      if (c && c.b === bucket && c.mk === ctx.mk) cursor = c;
+    }
+  }
+  const offset = cursor ? 0 : (page - 1) * limit;
+
+  const filtered = hasRowFilters(filters, bucket);
+  const counts = await getBucketCounts(ctx);
+  const { rows: rawRows, filteredCount } = await fetchBucketRows(ctx, {
+    bucket,
+    leg,
+    filters,
+    limit: limit + 1,
+    offset,
+    cursor,
+    wantFilteredCount: filtered
+  });
+
+  const hasMore = rawRows.length > limit;
+  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+
+  const legSource = leg && leg !== 'ALL' ? counts.legs[leg] || { active: 0, inactive: 0, terminated: 0, total: 0 } : counts.totals;
+  const bucketCount = legSource[bucket] || 0;
+  const totalCount = filtered ? filteredCount : bucketCount;
+
+  const ids = rows.map((r) => Number(r.buyer_id));
+  const pastKeys = monthKeys.slice(1);
+  const [enrich, idMap] = await Promise.all([
+    ids.length
+      ? runReport(
+          async (sq) => {
+            const viewRows = await loadViewRowsForIds(sq, ctx, ids);
+            const snapRows = await loadSnapshotsForIds(sq, ctx, ids, pastKeys);
+            return { viewRows, snapRows };
+          },
+          { timeoutMs: 6000 }
+        )
+      : Promise.resolve({ viewRows: [], snapRows: [] }),
+    ids.length ? safeTimeout(loadIdentities(ids).catch(() => new Map()), 3000, new Map()) : Promise.resolve(new Map())
+  ]);
+
+  const viewMap = new Map(enrich.viewRows.map((r) => [Number(r.buyer_id), r]));
+  const snapMap = new Map();
+  for (const s of enrich.snapRows) {
+    const bid = Number(s.buyer_id);
+    const ck = cleanMonthKey(s.month_key) || String(s.month_key);
+    if (!snapMap.has(bid)) snapMap.set(bid, {});
+    const slot = snapMap.get(bid);
+    const prev = slot[ck] || { pv: 0, amt: 0 };
+    slot[ck] = {
+      pv: Math.max(prev.pv, round2(safeNumber(s.pv, 0))),
+      amt: Math.max(prev.amt, round2(safeNumber(s.amt, 0)))
+    };
+  }
+
+  const data = rows.map((r) => {
+    const bid = Number(r.buyer_id);
+    const identity = idMap.get(bid) || {};
+    const view = viewMap.get(bid);
+    const snaps = snapMap.get(bid) || {};
+    const letter = resolveRowLeg(ctx, r);
+    const isTerm = bucket === 'terminated';
+    const selPv = round2(safeNumber(r.sel_pv, 0));
+    const selAmt = round2(
+      Math.max(view ? safeNumber(view.amt, 0) : 0, safeNumber(r.sel_amt, 0))
+    );
+
+    const monthlyPv = {};
+    const monthlyPurchaseAmt = {};
+    let totalPv = 0;
+    dynamicMonths.forEach((m, idx) => {
+      const snap = snaps[m.key];
+      const pv = idx === 0 ? selPv : round2(safeNumber(snap?.pv, 0));
+      const amt = idx === 0 ? selAmt : round2(safeNumber(snap?.amt, 0));
+      monthlyPv[m.label] = pv;
+      monthlyPurchaseAmt[m.label] = amt;
+      totalPv = round2(totalPv + pv);
+    });
+
+    const nodeStatus = r.status === null || r.status === undefined ? 1 : Number(r.status);
+    return {
+      buyer_id: bid,
+      parent_id: r.parent_id ? Number(r.parent_id) || null : null,
+      depth: safeNumber(r.depth, 0),
+      name: pickValidName(identity.name, r.node_name) || `Associate #${bid}`,
+      mobile_no: pickMobile(identity) || null,
+      district: identity.district || null,
+      state: identity.state || null,
+      display_wall: identity.highest_pin || (isTerm ? 'TERMINATED' : 'ASSOCIATE BUYER'),
+      leg_letter: letter,
+      leg_type: legLabelOf(letter),
+      current_month_pv: selPv,
+      self_pv: selPv,
+      repurchase_amt: selAmt,
+      monthly_pv: monthlyPv,
+      monthly_purchase_amt: monthlyPurchaseAmt,
+      total_pv: totalPv,
+      bucket,
+      status: isTerm ? 0 : nodeStatus,
+      statusLabel: bucket === 'terminated' ? 'TERMINATED' : bucket === 'inactive' ? 'INACTIVE' : 'ACTIVE',
+      kyc_status: r.node_kyc || identity.kyc_status || (isTerm ? 'Terminated' : null),
+      custom_photo_url: identity.custom_photo_url || null,
+      profile_photo_url: identity.profile_photo_url || null,
+      photo_url: pickPhoto(identity)
+    };
+  });
+
+  let nextCursor = null;
+  if (hasMore && rows.length > 0) {
+    const last = rows[rows.length - 1];
+    nextCursor = encodeCursor(
+      bucket === 'active'
+        ? { v: 1, b: bucket, mk: ctx.mk, pv: String(last.sel_pv), id: Number(last.buyer_id) }
+        : { v: 1, b: bucket, mk: ctx.mk, id: Number(last.buyer_id) }
+    );
+    rememberPageCursor(baseKey, page + 1, nextCursor);
+  }
+
+  return {
+    success: true,
+    fastSql: true,
+    canonical: true,
+    sharedTreeMode: ctx.kind,
+    rootBuyerId: rootId,
+    selectedMonthKey: ctx.mk,
+    isViewingPastMonth: !ctx.isCurrent,
+    bucket,
+    leg: leg || 'ALL',
+    months: monthLabels,
+    monthKeys,
+    page,
+    limit,
+    hasMore,
+    nextCursor,
+    count: totalCount,
+    totalCount,
+    bucketCounts: {
+      active: legSource.active,
+      inactive: legSource.inactive,
+      terminated: legSource.terminated,
+      total: legSource.total
+    },
+    legCounts: counts.legs,
+    countsConsistent: counts.invariantOk,
+    data
+  };
+}
+
+exports.getAssistantQuery = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.query.buyerId || req.query.rootBuyerId);
+    if (!rootId) return undefined;
+
+    const queryString = String(req.query.query || req.query.q || 'all').trim();
+    const requestedMonthKey = resolveMonthKeyParam(req);
+    const page = Math.max(1, Math.floor(safeNumber(req.query.page, 1)));
+    const limit = Math.min(Math.max(Math.floor(safeNumber(req.query.limit, 50)), 1), 500);
+    const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
+    const parsed = parseQuery(queryString) || {};
+    const filters = parseFilters(parsed);
+
+    const legRaw = req.query.leg || parsed.leg || '';
+    const leg = normLeg(legRaw);
+
+    const wantsTerminated = /\bterminated\b/i.test(queryString);
+    const wantsInactive = /\b(inactive|zero\s*pv|0\s*pv|pv\s*=\s*0)\b/i.test(queryString);
+    const explicit = String(req.query.bucket || '').toLowerCase();
+    let bucket = 'active';
+    if (['active', 'inactive', 'terminated'].includes(explicit)) bucket = explicit;
+    else if (wantsTerminated) bucket = 'terminated';
+    else if (wantsInactive || parsed.targetPv === 0) bucket = 'inactive';
+
+    const cursorIn = req.query.cursor ? String(req.query.cursor) : '';
+    const force = isForceRefreshReq(req);
+
+    const baseKey = [
+      'aq3', rootId, requestedMonthKey || 'cur', bucket, leg || 'ALL', limit, monthCount,
+      filters.minPv, filters.maxPv, filters.targetPv, filters.pureConsumers ? 1 : 0
+    ].join('|');
+    const cacheKey = `${baseKey}|${cursorIn || `p${page}`}`;
+
+    const payload = await coalesce(
+      cacheKey,
+      15 * 1000,
+      () =>
+        buildAssistantPayload({
+          rootId, requestedMonthKey, bucket, leg, filters, limit, page, cursorIn, monthCount, force, baseKey
+        }),
+      { shared: false, force }
+    );
+    return sendSafe(res, 200, payload);
+  } catch (error) {
+    return handleError(res, error, 'getAssistantQuery');
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /active-purchasers/:buyerId
+// ---------------------------------------------------------------------------
+async function getAvailableMonthKeysFast(rootId, currentKey, force) {
+  const task = coalesce(
+    `avk:v2:${rootId}`,
+    5 * 60 * 1000,
+    async () => {
+      const historyRows = await safeTimeout(Promise.resolve(fetchTurnoverRows(rootId, 12)).catch(() => []), 2000, []);
+      const keys = await safeTimeout(Promise.resolve(getAvailableMonthKeys(rootId, historyRows)).catch(() => []), 2000, []);
+      if (!Array.isArray(keys) || keys.length === 0) throw new Error('NO_MONTH_KEYS');
+      return keys;
+    },
+    { shared: true, force }
+  );
+  return safeTimeout(task, 1500, [currentKey]);
+}
+
+function fmtPurchaser({ node, view, idInfo, letter, isSelf }) {
+  const bid = Number(node.buyer_id);
+  const pv = round2(safeNumber(node.sel_pv, 0));
+  const prevPv = round2(safeNumber(view ? view.prev_pv : 0, 0));
+  const addedPv = round2(
+    safeNumber(view ? view.last_added_pv : undefined, Math.max(0, pv - prevPv))
+  );
+  const pCount = Math.max(1, Math.floor(safeNumber(view ? view.purchase_count : 1, 1)));
+  const isRepeat = pCount >= 2 || (prevPv > 0 && addedPv > 0);
+  const isReact = Boolean(Number(view ? view.reactivated : 0));
+  const amt = round2(Math.max(safeNumber(view ? view.amt : 0, 0), safeNumber(node.sel_amt, 0)));
+  const lk = isSelf ? 'SELF' : letter || 'OTHER';
+  return {
+    buyer_id: bid,
+    parent_id: node.parent_id ? Number(node.parent_id) || null : null,
+    depth: safeNumber(node.depth, 0),
+    name: pickValidName(idInfo.name, node.node_name) || `Associate #${bid}`,
+    mobile_no: pickMobile(idInfo) || null,
+    district: idInfo.district || null,
+    state: idInfo.state || null,
+    highest_pin: idInfo.highest_pin || null,
+    display_wall: idInfo.highest_pin || 'ASSOCIATE BUYER',
+    custom_photo_url: idInfo.custom_photo_url || null,
+    profile_photo_url: idInfo.profile_photo_url || null,
+    photo_url: pickPhoto(idInfo),
+    leg_letter: lk,
+    root_leg: lk,
+    leg_type: isSelf ? 'Self' : legLabelOf(lk),
+    self_pv: pv,
+    current_pv: pv,
+    previous_pv: prevPv,
+    added_pv: addedPv,
+    total_pv: pv,
+    combined_pv: pv,
+    repurchase_amt: amt,
+    isNewPurchaser: !isRepeat,
+    is_new_purchaser: !isRepeat,
+    highlightNew: !isRepeat,
+    isRepeatPurchase: isRepeat,
+    is_repeat_purchase: isRepeat,
+    purchaseCountInMonth: pCount,
+    purchase_count_in_month: pCount,
+    isReactivation: isReact,
+    is_reactivation: isReact,
+    first_purchase_at: view ? view.first_purchase_at || null : null,
+    last_purchase_at: view ? view.last_purchase_at || null : null,
+    status: 'ACTIVE'
+  };
+}
+
+async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilter, limit, force }) {
+  const ctx = await buildCtx({ rootId, monthKey: requestedMonthKey, force });
+  const [counts, availKeys] = await Promise.all([
+    getBucketCounts(ctx),
+    getAvailableMonthKeysFast(rootId, ctx.currentKey, force)
+  ]);
+
+  const bundle = await runReport(
+    async (sq) => {
+      const scope = buildScope(ctx);
+      const activeRows = await qs(
+        sq,
+        `${scope.prefix}
+         SELECT ${nodeSelectCols(ctx, scope)}
+           FROM ${scope.from}
+          WHERE ${[...scope.where, `(${bucketPred('active', scope.pv)})`].join(' AND ')}
+          ORDER BY ${scope.pv} DESC, n.buyer_id ASC
+          LIMIT 25000`,
+        scope.params
+      );
+      const viewRows = await qs(
+        sq,
+        `SELECT buyer_id, amt, amt_known, purchase_count, prev_pv, last_added_pv,
+                first_purchase_at, last_purchase_at, reactivated, self_pv
+           FROM rcm_active_view
+          WHERE owner_id = :o AND month_key = :mk
+          LIMIT 25000`,
+        { o: ctx.rootId, mk: ctx.mk }
+      );
+      const selfNodeRows = ctx.isCurrent
+        ? await qs(
+            sq,
+            `SELECT n.buyer_id AS buyer_id, n.parent_id AS parent_id, n.self_pv AS sel_pv,
+                    ${ctx.schema.nodeAmtExpr} AS sel_amt
+               ${ctx.schema.nameCol ? `, n.${ctx.schema.nameCol} AS node_name` : ''}
+               FROM rcm_downline_nodes n WHERE n.buyer_id = :rootId LIMIT 1`,
+            { rootId: ctx.rootId }
+          )
+        : [];
+      return { activeRows, viewRows, selfNodeRows };
+    },
+    { timeoutMs: 8000 }
+  );
+
+  const viewMap = new Map(bundle.viewRows.map((r) => [Number(r.buyer_id), r]));
+  const rootNum = ctx.rootId;
+
+  let selfNode = null;
+  const selfView = viewMap.get(rootNum) || null;
+  if (selfView && safeNumber(selfView.self_pv, 0) > 0) {
+    selfNode = { buyer_id: rootNum, parent_id: null, sel_pv: selfView.self_pv, sel_amt: selfView.amt };
+  } else if (ctx.isCurrent && bundle.selfNodeRows[0] && safeNumber(bundle.selfNodeRows[0].sel_pv, 0) > 0) {
+    selfNode = { ...bundle.selfNodeRows[0], parent_id: null };
+  }
+
+  const downline = bundle.activeRows;
+  const rawByLeg = {};
+  for (const r of downline) {
+    const lk = resolveRowLeg(ctx, r);
+    if (!rawByLeg[lk]) rawByLeg[lk] = [];
+    rawByLeg[lk].push(r);
+  }
+
+  const targetDownline = legFilter && legFilter !== 'ALL' && legFilter !== 'SELF' ? rawByLeg[legFilter] || [] : downline;
+  const neededIds = new Set();
+  if (selfNode) neededIds.add(rootNum);
+  Object.keys(rawByLeg).forEach((lk) => rawByLeg[lk].slice(0, limit).forEach((r) => neededIds.add(Number(r.buyer_id))));
+  targetDownline.slice(0, limit).forEach((r) => neededIds.add(Number(r.buyer_id)));
+  ctx.treeScope.legs.forEach((h) => neededIds.add(Number(h.headId)));
+
+  const idMap = neededIds.size
+    ? await safeTimeout(loadIdentities([...neededIds]).catch(() => new Map()), 3500, new Map())
+    : new Map();
+
+  const fmt = (node, letter, isSelf = false) =>
+    fmtPurchaser({
+      node,
+      view: viewMap.get(Number(node.buyer_id)),
+      idInfo: idMap.get(Number(node.buyer_id)) || {},
+      letter,
+      isSelf
+    });
+
+  const selfPurchaser = selfNode ? fmt(selfNode, 'SELF', true) : null;
+
+  const byLeg = {};
+  Object.keys(rawByLeg).forEach((lk) => {
+    byLeg[lk] = rawByLeg[lk].slice(0, limit).map((r) => fmt(r, lk));
+  });
+
+  const headByLeg = {};
+  for (const h of ctx.treeScope.legs) {
+    if (h.letter && !headByLeg[h.letter]) headByLeg[h.letter] = h;
+  }
+
+  const legKeys = Object.keys(counts.legs)
+    .filter((lk) => lk !== 'OTHER' || counts.legs[lk].total > 0)
+    .sort((a, b) => a.localeCompare(b));
+  const rootLegs = legKeys.map((lk) => {
+    const c = counts.legs[lk];
+    const head = headByLeg[lk];
+    const headId = head ? Number(head.headId) : null;
+    const headIdentity = headId ? idMap.get(headId) || {} : {};
+    return {
+      leg: lk,
+      leg_letter: lk,
+      leg_type: `Leg ${lk}`,
+      leg_label: `Leg ${lk}`,
+      head_id: headId,
+      head_name: headId ? pickValidName(headIdentity.name, head.headName) || `Associate #${headId}` : null,
+      total_pv: c.activePv,
+      total_members: c.total,
+      active_purchasers: c.active,
+      active_purchasers_count: c.active,
+      inactive_members: c.inactive,
+      terminated_members: c.terminated
+    };
+  });
+
+  let responseData;
+  if (legFilter === 'SELF') {
+    responseData = selfPurchaser ? [selfPurchaser] : [];
+  } else if (legFilter && legFilter !== 'ALL') {
+    responseData = (byLeg[legFilter] || []).slice(0, limit);
+  } else {
+    const downlineFmt = downline.slice(0, limit).map((r) => fmt(r, resolveRowLeg(ctx, r)));
+    responseData = (selfPurchaser ? [selfPurchaser, ...downlineFmt] : downlineFmt).slice(0, limit);
+  }
+
+  let newCount = 0;
+  let repeatCount = 0;
+  const countRepeat = (id, pv) => {
+    const v = viewMap.get(id);
+    const pCount = safeNumber(v ? v.purchase_count : 1, 1);
+    const prevPv = safeNumber(v ? v.prev_pv : 0, 0);
+    const added = safeNumber(v ? v.last_added_pv : 0, 0);
+    if (pCount >= 2 || (prevPv > 0 && added > 0)) repeatCount += 1;
+    else newCount += 1;
+    return pv;
+  };
+  downline.forEach((r) => countRepeat(Number(r.buyer_id), r.sel_pv));
+  if (selfNode) countRepeat(rootNum, selfNode.sel_pv);
+
+  return {
+    success: true,
+    fastSql: true,
+    canonical: true,
+    sharedTreeMode: ctx.kind,
+    selectedMonthKey: ctx.mk,
+    isViewingPastMonth: !ctx.isCurrent,
+    hasSnapshotData: downline.length > 0 || bundle.viewRows.length > 0,
+    availableMonthKeys: availKeys,
+    totalActivePurchasers: downline.length + (selfPurchaser ? 1 : 0),
+    downlineActivePurchasers: downline.length,
+    totalInactiveMembers: counts.totals.inactive,
+    totalTerminatedMembers: counts.totals.terminated,
+    totalMembers: counts.totals.total,
+    countsConsistent: counts.invariantOk,
+    newPurchasersCount: newCount,
+    repeatPurchasersCount: repeatCount,
+    selfPurchased: Boolean(selfPurchaser),
+    selfPurchaser,
+    rootLegs,
+    byLeg,
+    data: responseData
+  };
+}
+
+exports.getActivePurchasers = async (req, res) => {
+  try {
+    setNoStore(res);
+    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
+    if (!rootId) return undefined;
+
+    const requestedMonthKey = resolveMonthKeyParam(req);
+    const legFilter = normLeg(req.query.leg);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 5000);
+    const force = isForceRefreshReq(req);
+
+    const cacheKey = `ap:v3:${rootId}:${requestedMonthKey || 'cur'}:${legFilter || 'ALL'}:${limit}`;
+    const payload = await coalesce(
+      cacheKey,
+      20 * 1000,
+      () => buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilter, limit, force }),
+      { shared: false, force }
+    );
+    return sendSafe(res, 200, payload);
+  } catch (error) {
+    return handleError(res, error, 'getActivePurchasers');
+  }
+};
+
+exports.assistantQuery = exports.getAssistantQuery;
+exports.activePurchasers = exports.getActivePurchasers;
+
+// ---------------------------------------------------------------------------
+// GET /new-joinings/:buyerId   (tree-backed, gated, short single-flight cache)
 // ---------------------------------------------------------------------------
 const getNewJoinings = async (req, res) => {
   try {
@@ -91,52 +1211,45 @@ const getNewJoinings = async (req, res) => {
     const historyMonths = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 6)), 1), 12);
     const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
     const limit = Math.min(Math.max(safeNumber(req.query.limit, 500), 1), 1000);
+    const force = isForceRefreshReq(req);
 
-    const tree = await loadTree(rootId);
-    const overview = await buildSubtreeOverview({
-      tree,
-      focusId,
-      rootId,
-      historyMonths,
-      requestedMonthKey
-    });
-
-    const history = overview.joiningHistoryByMonth || [];
-    const activeBucket = /^\d{6}$/.test(requestedMonthKey)
-      ? (history.find((h) => h.monthKey === requestedMonthKey) || history[0])
-      : history[0];
-
-    const data = (activeBucket?.joinings || []).slice(0, limit);
-
-    return sendSafe(res, 200, {
-      success: true,
-      rootBuyerId: rootId,
-      buyerId: focusId,
-      selectedMonthKey: activeBucket?.monthKey || monthKeyOf(new Date()),
-      selectedMonthLabel: activeBucket?.monthLabel || monthLabelOf(new Date()),
-      totalNewJoinings: activeBucket?.totalJoinings || 0,
-      byLeg: activeBucket?.byLeg || {},
-      months: history.map((h) => h.monthLabel),
-      monthKeys: history.map((h) => h.monthKey),
-      historySummary: history.map(({ joinings, ...summary }) => summary),
-      history,
-      data
-    });
+    const payload = await coalesce(
+      `nj:v2:${rootId}:${focusId}:${historyMonths}:${requestedMonthKey || 'live'}:${limit}`,
+      20 * 1000,
+      () =>
+        runTreeJob(async () => {
+          const tree = await loadTree(rootId);
+          const overview = await buildSubtreeOverview({ tree, focusId, rootId, historyMonths, requestedMonthKey });
+          const history = overview.joiningHistoryByMonth || [];
+          const activeBucket = /^\d{6}$/.test(requestedMonthKey)
+            ? history.find((h) => h.monthKey === requestedMonthKey) || history[0]
+            : history[0];
+          const data = (activeBucket?.joinings || []).slice(0, limit);
+          return {
+            success: true,
+            rootBuyerId: rootId,
+            buyerId: focusId,
+            selectedMonthKey: activeBucket?.monthKey || monthKeyOf(new Date()),
+            selectedMonthLabel: activeBucket?.monthLabel || monthLabelOf(new Date()),
+            totalNewJoinings: activeBucket?.totalJoinings || 0,
+            byLeg: activeBucket?.byLeg || {},
+            months: history.map((h) => h.monthLabel),
+            monthKeys: history.map((h) => h.monthKey),
+            historySummary: history.map(({ joinings, ...summary }) => summary),
+            history,
+            data
+          };
+        }),
+      { shared: false, force }
+    );
+    return sendSafe(res, 200, payload);
   } catch (error) {
-    console.error('Error in getNewJoinings:', error.message);
-    return sendSafe(res, 200, {
-      success: true,
-      totalNewJoinings: 0,
-      months: [],
-      history: [],
-      data: [],
-      warning: 'Could not load new joinings.'
-    });
+    return handleError(res, error, 'getNewJoinings');
   }
 };
 
 // ---------------------------------------------------------------------------
-// GET /active-builders/:buyerId
+// GET /active-builders/:buyerId   (tree-backed, gated)
 // ---------------------------------------------------------------------------
 async function computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh = false }) {
   const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh });
@@ -304,1020 +1417,32 @@ exports.getActiveBuilders = async (req, res) => {
 
     const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
     const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
-    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
+    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 5000);
 
     const forceRefresh = isForceRefreshReq(req);
     const cacheKey = `${rootId}|builders|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
     const payload = await cachedCompute(
       cacheKey,
       LIST_CACHE_TTL_MS,
-      () => computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh }),
+      () =>
+        runTreeJob(() =>
+          computeActiveBuilders({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh })
+        ),
       { force: forceRefresh }
     );
 
     return sendSafe(res, 200, payload);
   } catch (error) {
-    console.error('Error in getActiveBuilders:', error.message);
-    return sendSafe(res, 500, { success: false, message: 'Failed to load active network builders.' });
+    return handleError(res, error, 'getActiveBuilders');
   }
 };
 
-// ---------------------------------------------------------------------------
-// GET /active-purchasers/:buyerId
-// ---------------------------------------------------------------------------
-function computePurchaserMetrics(node, snapRow = null) {
-  const baseSelfPv = round2(safeNumber(node.self_pv, 0));
-  const currentPv = round2(safeNumber(node.pv, baseSelfPv));
-  const repurchaseAmt = round2(safeNumber(node.repurchase_amt, 0));
-
-  const snapPv = snapRow ? round2(safeNumber(snapRow.self_pv ?? snapRow.pv, 0)) : 0;
-  const snapAmt = snapRow ? round2(safeNumber(snapRow.repurchase_amt, 0)) : 0;
-
-  let previousPv = 0;
-  let addedPv = 0;
-  let isRepeatPurchase = false;
-
-  if (snapRow && (snapPv > 0 || snapAmt > 0)) {
-    previousPv = snapPv > 0 ? snapPv : Math.max(baseSelfPv, currentPv);
-    const latestPv = Math.max(currentPv, baseSelfPv);
-    if (latestPv > previousPv + 0.01) {
-      addedPv = round2(latestPv - previousPv);
-      isRepeatPurchase = true;
-    } else if (repurchaseAmt > snapAmt + 0.01 && snapAmt > 0) {
-      addedPv = round2(repurchaseAmt - snapAmt);
-      isRepeatPurchase = true;
-    }
-  } else if (currentPv > 0 && baseSelfPv > 0 && Math.abs(currentPv - baseSelfPv) > 0.01) {
-    previousPv = Math.min(currentPv, baseSelfPv);
-    addedPv = round2(Math.abs(currentPv - baseSelfPv));
-    isRepeatPurchase = true;
-  }
-
-  const effectiveSelfPv = round2(currentPv > 0 ? currentPv : baseSelfPv);
-  const totalPv = round2(effectiveSelfPv);
-  const purchaseCountInMonth = isRepeatPurchase ? 2 : 1;
-  const isNewPurchaser = !isRepeatPurchase;
-
-  return {
-    self_pv: effectiveSelfPv,
-    current_pv: effectiveSelfPv,
-    previous_pv: round2(previousPv),
-    added_pv: round2(addedPv),
-    total_pv: totalPv,
-    combined_pv: totalPv,
-    repurchase_amt: repurchaseAmt,
-    isNewPurchaser,
-    is_new_purchaser: isNewPurchaser,
-    isRepeatPurchase,
-    is_repeat_purchase: isRepeatPurchase,
-    purchaseCountInMonth,
-    purchase_count_in_month: purchaseCountInMonth,
-    purchaseLabel: isRepeatPurchase
-      ? 'Second Time Purchase in Month'
-      : 'New Purchaser (First Purchase in Month)'
-  };
-}
-
-async function computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh = false }) {
-  const { tree, isPastMonth, monthKey, hasSnapshotData } = await loadMonthAdjustedTree(rootId, requestedMonthKey, { fresh });
-  const { rootNode, legs: rootDirectLegs, members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
-
-  const rootSelfActive = Boolean(rootNode && classifyNode(rootNode) === 'active');
-  const allActiveNodes = members.filter((m) => m.kind === 'active');
-  const allInactiveNodes = members.filter((m) => m.kind === 'inactive');
-  const allTerminatedNodes = members.filter((m) => m.kind === 'terminated');
-
-  const candidateIdsForSnap = allActiveNodes.map((m) => m.buyer_id);
-  if (rootSelfActive && rootNode) candidateIdsForSnap.push(rootNode.buyer_id);
-
-  const { currentKey } = getCurrentAndClosedMonthKeys();
-  const activeKey = monthKey || currentKey;
-  const prevMonthDate = new Date(
-    parseInt(activeKey.slice(0, 4), 10),
-    parseInt(activeKey.slice(4, 6), 10) - 2,
-    1
-  );
-  const prevMonthKey = monthKeyOf(prevMonthDate);
-  const snapMap = await safeTimeout(loadSnapshotMapForIds(candidateIdsForSnap, prevMonthKey), 3000, new Map());
-
-  const metricsMap = new Map();
-  const attachMetrics = (n) => {
-    const m = computePurchaserMetrics(n, snapMap.get(n.buyer_id) || null);
-    metricsMap.set(n.buyer_id, m);
-    return m;
-  };
-
-  allActiveNodes.forEach(attachMetrics);
-  if (rootSelfActive && rootNode) attachMetrics(rootNode);
-
-  const sortPurchasers = (a, b) => {
-    const ma = metricsMap.get(a.buyer_id) || {};
-    const mb = metricsMap.get(b.buyer_id) || {};
-    const newDiff = Number(Boolean(mb.isNewPurchaser)) - Number(Boolean(ma.isNewPurchaser));
-    if (newDiff !== 0) return newDiff;
-    return (
-      safeNumber(mb.total_pv, b.self_pv) - safeNumber(ma.total_pv, a.self_pv) ||
-      b.repurchase_amt - a.repurchase_amt ||
-      a.buyer_id - b.buyer_id
-    );
-  };
-
-  const allSorted = allActiveNodes.slice().sort(sortPurchasers);
-
-  const nodesByLeg = {};
-  rootDirectLegs.forEach((rl) => { nodesByLeg[rl.letter] = []; });
-  for (const node of allSorted) {
-    if (!nodesByLeg[node.leg_letter]) nodesByLeg[node.leg_letter] = [];
-    nodesByLeg[node.leg_letter].push(node);
-  }
-
-  const legSlices = {};
-  Object.keys(nodesByLeg).forEach((k) => { legSlices[k] = nodesByLeg[k].slice(0, limitPerLeg); });
-
-  let responseNodes;
-  let responseIsSelfOnly = false;
-  if (legFilter === 'SELF') {
-    responseNodes = [];
-    responseIsSelfOnly = true;
-  } else if (legFilter && legFilter !== 'ALL') {
-    responseNodes = legSlices[legFilter] || [];
-  } else {
-    responseNodes = allSorted.slice(0, rootSelfActive ? Math.max(limitPerLeg - 1, 0) : limitPerLeg);
-  }
-
-  const neededIds = new Set();
-  if (rootSelfActive) neededIds.add(rootNode.buyer_id);
-  rootDirectLegs.forEach((rl) => neededIds.add(rl.head.buyer_id));
-  Object.values(legSlices).forEach((list) => list.forEach((n) => neededIds.add(n.buyer_id)));
-  responseNodes.forEach((n) => neededIds.add(n.buyer_id));
-
-  const identityMap = await safeTimeout(loadIdentities([...neededIds]), 3500, new Map());
-
-  const formatPurchaser = (node, legLetter, legLabelText) => {
-    const idRow = identityMap.get(node.buyer_id) || {};
-    const kidsCount = Math.max((tree.childrenMap.get(String(node.buyer_id)) || []).length, node.children_count || 0);
-    const pm = metricsMap.get(node.buyer_id) || computePurchaserMetrics(node, snapMap.get(node.buyer_id) || null);
-    return {
-      buyer_id: node.buyer_id,
-      parent_id: node.parent_id,
-      name: pickValidName(idRow.name, node.name) || `Associate #${node.buyer_id}`,
-      mobile_no: pickMobile(idRow) || null,
-      district: idRow.district || null,
-      state: idRow.state || null,
-      highest_pin: pickPin(idRow) || 'ASSOCIATE BUYER',
-      photo_url: pickPhoto(idRow),
-      root_leg: legLetter,
-      leg_type: legLabelText,
-      self_pv: pm.self_pv,
-      current_pv: pm.current_pv,
-      previous_pv: pm.previous_pv,
-      added_pv: pm.added_pv,
-      total_pv: pm.total_pv,
-      combined_pv: pm.combined_pv,
-      repurchase_amt: pm.repurchase_amt,
-      isNewPurchaser: pm.isNewPurchaser,
-      is_new_purchaser: pm.is_new_purchaser,
-      highlightNew: pm.isNewPurchaser,
-      isRepeatPurchase: pm.isRepeatPurchase,
-      is_repeat_purchase: pm.is_repeat_purchase,
-      purchaseCountInMonth: pm.purchaseCountInMonth,
-      purchase_count_in_month: pm.purchase_count_in_month,
-      purchaseLabel: pm.purchaseLabel,
-      children_count: kidsCount,
-      status: node.status
-    };
-  };
-
-  const formatted = new Map();
-  const formatMember = (node) => {
-    let item = formatted.get(node.buyer_id);
-    if (!item) {
-      item = formatPurchaser(node, node.leg_letter, node.leg_type);
-      formatted.set(node.buyer_id, item);
-    }
-    return item;
-  };
-
-  const byLeg = {};
-  const rootLegsMeta = rootDirectLegs.map((rl) => {
-    const headIdentity = identityMap.get(rl.head.buyer_id) || {};
-    const legPv = round2(rl.pv > 0 ? rl.pv : safeNumber(rl.head.total_group_pv));
-    byLeg[rl.letter] = (legSlices[rl.letter] || []).map(formatMember);
-    return {
-      leg: rl.letter,
-      leg_type: `Leg ${rl.letter}`,
-      head_id: rl.head.buyer_id,
-      head_name: pickValidName(headIdentity.name, rl.head.name) || `Associate #${rl.head.buyer_id}`,
-      total_pv: legPv,
-      total_members: rl.members,
-      active_purchasers: (nodesByLeg[rl.letter] || []).length,
-      inactive_members: rl.inactive,
-      terminated_members: rl.terminated
-    };
-  });
-
-  const selfPurchaser = rootSelfActive ? formatPurchaser(rootNode, 'SELF', 'Self') : null;
-
-  let responseData;
-  if (responseIsSelfOnly) {
-    responseData = selfPurchaser ? [selfPurchaser] : [];
-  } else if (legFilter && legFilter !== 'ALL') {
-    responseData = responseNodes.map(formatMember);
-  } else {
-    const downline = responseNodes.map(formatMember);
-    responseData = selfPurchaser ? [selfPurchaser, ...downline] : downline;
-  }
-
-  let newPurchasersCount = 0;
-  let repeatPurchasersCount = 0;
-  for (const n of allActiveNodes) {
-    const m = metricsMap.get(n.buyer_id);
-    if (m?.isRepeatPurchase) repeatPurchasersCount += 1;
-    else newPurchasersCount += 1;
-  }
-  if (selfPurchaser) {
-    if (selfPurchaser.isRepeatPurchase) repeatPurchasersCount += 1;
-    else newPurchasersCount += 1;
-  }
-
-  const availKeys = await getAvailableMonthKeysFast(rootId, fresh);
-
-  return {
-    success: true,
-    selectedMonthKey: activeKey,
-    isViewingPastMonth: isPastMonth,
-    hasSnapshotData,
-    availableMonthKeys: availKeys,
-    totalActivePurchasers: allSorted.length + (rootSelfActive ? 1 : 0),
-    downlineActivePurchasers: allSorted.length,
-    totalInactiveMembers: allInactiveNodes.length,
-    totalTerminatedMembers: allTerminatedNodes.length,
-    newPurchasersCount,
-    repeatPurchasersCount,
-    selfPurchased: rootSelfActive,
-    selfPurchaser,
-    rootLegs: rootLegsMeta,
-    byLeg,
-    data: responseData.slice(0, limitPerLeg)
-  };
-}
-
-exports.getActivePurchasers = async (req, res) => {
-  try {
-    setNoStore(res);
-    const rootId = resolveRoot(req, res, req.params.buyerId || req.query.buyerId);
-    if (!rootId) return undefined;
-
-    const requestedMonthKey = cleanMonthKey(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key);
-    const legFilter = String(req.query.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim();
-    const limitPerLeg = Math.min(Math.max(safeNumber(req.query.limit, 250), 1), 500);
-
-    const { currentKey } = getCurrentAndClosedMonthKeys();
-    const isLiveMonthReq = !requestedMonthKey || requestedMonthKey === currentKey;
-    const forceRefresh = isForceRefreshReq(req);
-
-    // Non-blocking background sync trigger (with 5 min cooldown unless forced)
-    const _lastKick = apCrawlKickAt.get(String(rootId)) || 0;
-    if (
-      isLiveMonthReq &&
-      typeof retrieveSessionSafely === 'function' &&
-      (forceRefresh || Date.now() - _lastKick > AP_CRAWL_KICK_COOLDOWN_MS)
-    ) {
-      apCrawlKickAt.set(String(rootId), Date.now());
-      setImmediate(() => {
-        retrieveSessionSafely(rootId)
-          .then((sess) => {
-            if (sess && typeof rcmGroupScraper.startBackgroundTreeCrawler === 'function') {
-              const st = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
-              if (!st || !st.running) {
-                const nowD = new Date();
-                rcmGroupScraper.startBackgroundTreeCrawler({
-                  session: sess,
-                  buyerId: String(rootId),
-                  month: nowD.getMonth() + 1,
-                  year: nowD.getFullYear(),
-                  forceFullCrawl: false
-                });
-              }
-            }
-          })
-          .catch(() => {});
-      });
-    }
-
-    // FAST_SQL_ACTIVE_PURCHASERS_PRIMARY
-    if (isLiveMonthReq) {
-      try {
-        const apCache = global.__apFastCache || (global.__apFastCache = new Map());
-        const apKey = `${rootId}:${currentKey}:${legFilter || 'ALL'}:${limitPerLeg}`;
-        const apHit = !forceRefresh ? apCache.get(apKey) : null;
-        if (apHit && Date.now() - apHit.at < AP_FAST_CACHE_TTL_MS) {
-          return sendSafe(res, 200, apHit.payload);
-        }
-
-        const [viewRows, stateRows, availKeys] = await Promise.all([
-          safeTimeout(
-            select(
-              `SELECT buyer_id, parent_id, leg, depth, name, self_pv, amt, purchase_count, prev_pv, last_added_pv, first_purchase_at, last_purchase_at, reactivated
-                 FROM rcm_active_view
-                WHERE owner_id = :rootId AND month_key = :monthKey AND self_pv > 0
-                ORDER BY self_pv DESC, amt DESC, buyer_id ASC
-                LIMIT 25000`,
-              { rootId: Number(rootId), monthKey: currentKey }
-            ).catch(() => []),
-            6000,
-            []
-          ),
-          safeTimeout(
-            select(
-              `SELECT buyers, total_members, inactive_members, terminated_members, macro_pv
-                 FROM rcm_sync_state
-                WHERE owner_id = :rootId AND month_key = :monthKey
-                LIMIT 1`,
-              { rootId: Number(rootId), monthKey: currentKey }
-            ).catch(() => []),
-            2500,
-            []
-          ),
-          getAvailableMonthKeysFast(rootId, forceRefresh)
-        ]);
-
-        if (Array.isArray(viewRows) && viewRows.length > 0) {
-          const st = stateRows[0] || {};
-          const rIdNum = Number(rootId);
-          let selfRaw = null;
-          const downlineRaw = [];
-          for (const r of viewRows) {
-            if (Number(r.buyer_id) === rIdNum) selfRaw = r;
-            else downlineRaw.push(r);
-          }
-
-          const rawByLeg = {};
-          for (const r of downlineRaw) {
-            const lk = String(r.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim() || 'OTHER';
-            if (!rawByLeg[lk]) rawByLeg[lk] = [];
-            rawByLeg[lk].push(r);
-          }
-
-          const needIds = [];
-          if (selfRaw) needIds.push(rIdNum);
-          const targetDownline = (legFilter && legFilter !== 'ALL' && legFilter !== 'SELF')
-            ? (rawByLeg[legFilter] || [])
-            : downlineRaw;
-          for (const r of targetDownline.slice(0, limitPerLeg)) {
-            needIds.push(Number(r.buyer_id));
-          }
-          const idMap = needIds.length > 0
-            ? await safeTimeout(loadIdentities(needIds).catch(() => new Map()), 3000, new Map())
-            : new Map();
-
-          const formatViewRow = (r, isSelf = false) => {
-            const bid = Number(r.buyer_id);
-            const idInfo = idMap.get(bid) || {};
-            const lk = isSelf ? 'SELF' : (String(r.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim() || 'OTHER');
-            const pv = round2(safeNumber(r.self_pv, 0));
-            const prevPv = round2(safeNumber(r.prev_pv, 0));
-            const addedPv = round2(safeNumber(r.last_added_pv, Math.max(0, pv - prevPv)));
-            const pCount = Math.max(1, Math.floor(safeNumber(r.purchase_count, 1)));
-            const isRepeat = pCount >= 2 || (prevPv > 0 && addedPv > 0);
-            const isReact = Boolean(Number(r.reactivated));
-            const amt = round2(safeNumber(r.amt, 0));
-            return {
-              buyer_id: bid,
-              parent_id: r.parent_id ? Number(r.parent_id) : null,
-              depth: safeNumber(r.depth, 0),
-              name: pickValidName(idInfo.name, r.name) || `Associate #${bid}`,
-              mobile_no: pickMobile(idInfo) || null,
-              district: idInfo.district || null,
-              state: idInfo.state || null,
-              highest_pin: idInfo.highest_pin || null,
-              display_wall: idInfo.highest_pin || 'ASSOCIATE BUYER',
-              custom_photo_url: idInfo.custom_photo_url || null,
-              profile_photo_url: idInfo.profile_photo_url || null,
-              photo_url: pickPhoto(idInfo),
-              leg_letter: lk,
-              root_leg: lk,
-              leg_type: isSelf ? 'Self' : `Leg ${lk}`,
-              self_pv: pv,
-              current_pv: pv,
-              previous_pv: prevPv,
-              added_pv: addedPv,
-              total_pv: pv,
-              combined_pv: pv,
-              repurchase_amt: amt,
-              isNewPurchaser: !isRepeat,
-              is_new_purchaser: !isRepeat,
-              highlightNew: !isRepeat,
-              isRepeatPurchase: isRepeat,
-              is_repeat_purchase: isRepeat,
-              purchaseCountInMonth: pCount,
-              purchase_count_in_month: pCount,
-              isReactivation: isReact,
-              is_reactivation: isReact,
-              first_purchase_at: r.first_purchase_at || null,
-              last_purchase_at: r.last_purchase_at || null,
-              status: 'ACTIVE'
-            };
-          };
-
-          const selfPurchaser = selfRaw ? formatViewRow(selfRaw, true) : null;
-          const byLeg = {};
-          const rootLegs = Object.keys(rawByLeg)
-            .sort((a, b) => a.localeCompare(b))
-            .map((lk) => {
-              const legRows = rawByLeg[lk];
-              byLeg[lk] = legRows.slice(0, limitPerLeg).map((r) => formatViewRow(r, false));
-              const legPvSum = round2(legRows.reduce((s, x) => s + safeNumber(x.self_pv, 0), 0));
-              return {
-                leg: lk,
-                leg_letter: lk,
-                leg_type: `Leg ${lk}`,
-                leg_label: `Leg ${lk}`,
-                total_pv: legPvSum,
-                active_purchasers: legRows.length,
-                active_purchasers_count: legRows.length
-              };
-            });
-
-          let responseData;
-          if (legFilter === 'SELF') {
-            responseData = selfPurchaser ? [selfPurchaser] : [];
-          } else if (legFilter && legFilter !== 'ALL') {
-            responseData = (byLeg[legFilter] || []).slice(0, limitPerLeg);
-          } else {
-            const downlineFmt = downlineRaw.slice(0, limitPerLeg).map((r) => formatViewRow(r, false));
-            responseData = (selfPurchaser ? [selfPurchaser, ...downlineFmt] : downlineFmt).slice(0, limitPerLeg);
-          }
-
-          let newCount = 0;
-          let repeatCount = 0;
-          for (const r of viewRows) {
-            const isRep = safeNumber(r.purchase_count, 1) >= 2 || (safeNumber(r.prev_pv, 0) > 0 && safeNumber(r.last_added_pv, 0) > 0);
-            if (isRep) repeatCount += 1;
-            else newCount += 1;
-          }
-
-          const fastPayload = {
-            success: true,
-            fastSql: true,
-            selectedMonthKey: currentKey,
-            isViewingPastMonth: false,
-            hasSnapshotData: true,
-            availableMonthKeys: availKeys,
-            totalActivePurchasers: downlineRaw.length + (selfPurchaser ? 1 : 0),
-            downlineActivePurchasers: downlineRaw.length,
-            totalInactiveMembers: safeNumber(st.inactive_members, 0),
-            totalTerminatedMembers: safeNumber(st.terminated_members, 0),
-            newPurchasersCount: newCount,
-            repeatPurchasersCount: repeatCount,
-            selfPurchased: Boolean(selfPurchaser),
-            selfPurchaser,
-            rootLegs,
-            byLeg,
-            data: responseData
-          };
-          apCache.set(apKey, { at: Date.now(), payload: fastPayload });
-          return sendSafe(res, 200, fastPayload);
-        }
-      } catch (fastErr) {
-        console.warn('[FAST ACTIVE PURCHASERS SQL FALLBACK]:', fastErr.message);
-      }
-    }
-
-    const cacheKey = `${rootId}|purchasers|${requestedMonthKey || 'live'}|${legFilter || 'all'}|${limitPerLeg}`;
-    const computePromise = cachedCompute(
-      cacheKey,
-      LIST_CACHE_TTL_MS,
-      () => computeActivePurchasers({ rootId, requestedMonthKey, legFilter, limitPerLeg, fresh: forceRefresh }),
-      { force: forceRefresh }
-    );
-
-    let payload = null;
-    let timedOutSoft = false;
-    await Promise.race([
-      computePromise
-        .then((val) => { payload = val; })
-        .catch((err) => { console.warn('[ACTIVE PURCHASERS COMPUTE WARN]:', err?.message || err); }),
-      new Promise((resolve) => setTimeout(() => { timedOutSoft = true; resolve(); }, ACTIVE_PURCHASERS_SOFT_MS))
-    ]);
-
-    if (payload) {
-      return sendSafe(res, 200, payload);
-    }
-
-    computePromise.catch(() => {});
-    const staleHit = responseCache && typeof responseCache.get === 'function' ? responseCache.get(cacheKey) : null;
-    if (staleHit?.value) {
-      return sendSafe(res, 200, { ...staleHit.value, stale: true, warming: true });
-    }
-
-    const activeMonth = requestedMonthKey || currentKey;
-    const [viewRows, stateRows] = await Promise.all([
-      safeTimeout(
-        select(
-          `SELECT buyer_id, parent_id, leg, name, self_pv, amt, purchase_count, prev_pv, last_added_pv, reactivated
-             FROM rcm_active_view
-            WHERE owner_id = :rootId AND month_key = :monthKey
-            ORDER BY self_pv DESC
-            LIMIT :lim`,
-          { rootId: Number(rootId), monthKey: activeMonth, lim: Math.min(limitPerLeg, 500) }
-        ).catch(() => []),
-        3000,
-        []
-      ),
-      safeTimeout(
-        select(
-          `SELECT buyers, total_members, inactive_members, terminated_members, macro_pv
-             FROM rcm_sync_state
-            WHERE owner_id = :rootId AND month_key = :monthKey
-            LIMIT 1`,
-          { rootId: Number(rootId), monthKey: activeMonth }
-        ).catch(() => []),
-        2000,
-        []
-      )
-    ]);
-
-    const st = stateRows[0] || {};
-    const fallbackRows = (Array.isArray(viewRows) ? viewRows : []).map((r) => {
-      const pv = round2(safeNumber(r.self_pv, 0));
-      const prevPv = round2(safeNumber(r.prev_pv, 0));
-      const addedPv = round2(safeNumber(r.last_added_pv, Math.max(0, pv - prevPv)));
-      const isRepeat = safeNumber(r.purchase_count, 1) >= 2 || addedPv > 0;
-      return {
-        buyer_id: Number(r.buyer_id),
-        parent_id: r.parent_id ? Number(r.parent_id) : null,
-        name: r.name || `Associate #${r.buyer_id}`,
-        root_leg: r.leg || '',
-        leg_type: r.leg ? `Leg ${r.leg}` : '',
-        self_pv: pv,
-        current_pv: pv,
-        previous_pv: prevPv,
-        added_pv: addedPv,
-        total_pv: pv,
-        combined_pv: pv,
-        repurchase_amt: round2(safeNumber(r.amt, 0)),
-        isNewPurchaser: !isRepeat,
-        is_new_purchaser: !isRepeat,
-        highlightNew: !isRepeat,
-        isRepeatPurchase: isRepeat,
-        is_repeat_purchase: isRepeat,
-        purchaseCountInMonth: isRepeat ? 2 : 1,
-        purchase_count_in_month: isRepeat ? 2 : 1,
-        isReactivation: Boolean(Number(r.reactivated)),
-        status: 'ACTIVE'
-      };
-    });
-
-    const fallbackByLeg = {};
-    for (const row of fallbackRows) {
-      const lk = row.root_leg || 'OTHER';
-      if (!fallbackByLeg[lk]) fallbackByLeg[lk] = [];
-      fallbackByLeg[lk].push(row);
-    }
-    const fallbackRootLegs = Object.keys(fallbackByLeg)
-      .sort((a, b) => a.localeCompare(b))
-      .map((lk) => ({
-        leg_letter: lk,
-        leg_label: `Leg ${lk}`,
-        active_purchasers_count: fallbackByLeg[lk].length
-      }));
-    const filteredFallback = legFilter ? (fallbackByLeg[legFilter] || []) : fallbackRows;
-
-    return sendSafe(res, 200, {
-      success: true,
-      warming: timedOutSoft,
-      selectedMonthKey: activeMonth,
-      isViewingPastMonth: false,
-      hasSnapshotData: fallbackRows.length > 0,
-      totalActivePurchasers: Math.max(safeNumber(st.buyers, 0), fallbackRows.length),
-      downlineActivePurchasers: Math.max(safeNumber(st.buyers, 0), fallbackRows.length),
-      totalInactiveMembers: safeNumber(st.inactive_members, 0),
-      totalTerminatedMembers: safeNumber(st.terminated_members, 0),
-      newPurchasersCount: fallbackRows.filter((x) => x.isNewPurchaser).length,
-      repeatPurchasersCount: fallbackRows.filter((x) => x.isRepeatPurchase).length,
-      selfPurchased: false,
-      selfPurchaser: null,
-      rootLegs: fallbackRootLegs,
-      byLeg: fallbackByLeg,
-      data: filteredFallback.slice(0, limitPerLeg)
-    });
-  } catch (error) {
-    console.error('Error in getActivePurchasers:', error.message);
-    return sendSafe(res, 500, { success: false, message: 'Failed to load active purchasers.' });
-  }
-};
-
-// ---------------------------------------------------------------------------
-// GET /assistant-query  (Paginated + Accurate Active, Inactive & Terminated)
-// ---------------------------------------------------------------------------
-exports.getAssistantQuery = async (req, res) => {
-  try {
-    setNoStore(res);
-    const rootId = resolveRoot(req, res, req.query.buyerId || req.query.rootBuyerId);
-    if (!rootId) return undefined;
-
-    const queryString = String(req.query.query || req.query.q || 'all').trim();
-    const requestedMonthKey = String(sanitizeMonthKeyParam(req.query.monthKey) || req.query.month_key || '').trim();
-    const page = Math.max(1, Math.floor(safeNumber(req.query.page, 1)));
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 50), 1), 500);
-    const offset = (page - 1) * limit;
-    const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
-    const parsed = parseQuery(queryString) || {};
-
-    const legRaw = req.query.leg || parsed.leg || '';
-    const legFilter = String(legRaw).toUpperCase().replace(/^LEG\s*/, '').trim();
-
-    const now = new Date();
-    const actualCurrentKey = monthKeyOf(now);
-    let baseDate = now;
-    if (/^\d{6}$/.test(requestedMonthKey)) {
-      baseDate = new Date(
-        parseInt(requestedMonthKey.slice(0, 4), 10),
-        parseInt(requestedMonthKey.slice(4, 6), 10) - 1,
-        1
-      );
-    }
-
-    const dynamicMonths = [];
-    for (let i = 0; i < monthCount; i += 1) {
-      const d = new Date(baseDate.getFullYear(), baseDate.getMonth() - i, 1);
-      const key = monthKeyOf(d);
-      const isLive = key === actualCurrentKey;
-      dynamicMonths.push({
-        key,
-        isLive,
-        label: `${monthLabelOf(d)} (${isLive ? 'Current / Live' : 'Closed'})`
-      });
-    }
-    const monthKeys = dynamicMonths.map((m) => m.key);
-    const monthLabels = dynamicMonths.map((m) => m.label);
-    const isSelectedCurrentMonth = dynamicMonths[0]?.isLive === true;
-
-    const wantsTerminated = /\bterminated\b/i.test(queryString);
-    const wantsInactive = /\b(inactive|zero\s*pv|0\s*pv|pv\s*=\s*0)\b/i.test(queryString);
-
-    // FAST_SQL_ASSISTANT_QUERY_PRIMARY (Single parallel query, no extra SELECT 1 round-trip)
-    const isSimpleActiveSqlQuery =
-      isSelectedCurrentMonth &&
-      !wantsTerminated &&
-      !wantsInactive &&
-      parsed.targetPv !== 0 &&
-      !parsed.pureConsumers &&
-      !parsed.search &&
-      !parsed.pin &&
-      !parsed.name &&
-      !parsed.buyerId &&
-      (!queryString || /^(all|active|purchasers?|buyers?|leg\s*[a-z]|pv\s*[><=]+\s*\d+)$/i.test(queryString.trim()));
-
-    if (isSimpleActiveSqlQuery) {
-      const aqCache = global.__aqFastCache || (global.__aqFastCache = new Map());
-      const aqKey = `${rootId}:${actualCurrentKey}:${legFilter || 'ALL'}:${queryString.toLowerCase()}:${page}:${limit}:${monthCount}`;
-      const aqHit = !isForceRefreshReq(req) ? aqCache.get(aqKey) : null;
-      if (aqHit && Date.now() - aqHit.at < 20000) return sendSafe(res, 200, aqHit.payload);
-
-      try {
-        const whereParts = ['owner_id = :rootId', 'month_key = :mKey', 'buyer_id <> :rootId', 'self_pv > 0'];
-        const params = { rootId: Number(rootId), mKey: actualCurrentKey };
-        if (legFilter && legFilter !== 'ALL') {
-          whereParts.push('UPPER(TRIM(leg)) = :legFilter');
-          params.legFilter = legFilter;
-        }
-        if (parsed.minPv !== null && parsed.minPv !== undefined) {
-          whereParts.push('self_pv >= :minPv');
-          params.minPv = Number(parsed.minPv);
-        }
-        if (parsed.maxPv !== null && parsed.maxPv !== undefined) {
-          whereParts.push('self_pv <= :maxPv');
-          params.maxPv = Number(parsed.maxPv);
-        }
-        if (parsed.targetPv !== null && parsed.targetPv !== undefined) {
-          whereParts.push('self_pv = :targetPv');
-          params.targetPv = Number(parsed.targetPv);
-        }
-        const whereSql = whereParts.join(' AND ');
-        const safeLim = Math.max(1, Math.min(5000, Math.floor(limit)));
-        const safeOff = Math.max(0, Math.floor(offset));
-
-        const [countRows, pageRows] = await Promise.all([
-          safeTimeout(select(`SELECT COUNT(*) AS total FROM rcm_active_view WHERE ${whereSql}`, params).catch(() => []), 3000, []),
-          safeTimeout(
-            select(
-              `SELECT buyer_id, parent_id, leg, depth, name, self_pv, amt
-                 FROM rcm_active_view
-                WHERE ${whereSql}
-                ORDER BY self_pv DESC, amt DESC, buyer_id ASC
-                LIMIT ${safeLim} OFFSET ${safeOff}`,
-              params
-            ).catch(() => []),
-            4000,
-            []
-          )
-        ]);
-
-        if (Array.isArray(pageRows) && pageRows.length > 0) {
-          const totalCount = safeNumber(countRows[0]?.total, pageRows.length);
-          const pageIds = pageRows.map((r) => Number(r.buyer_id));
-          const pastMonthKeys = monthKeys.slice(1);
-          const querySnapKeys = [...new Set(pastMonthKeys.flatMap((k) => [k, dashedMonthKey(k)]))];
-          const snapMap = new Map();
-
-          const [idMap] = await Promise.all([
-            pageIds.length > 0
-              ? safeTimeout(loadIdentities(pageIds).catch(() => new Map()), 3000, new Map())
-              : Promise.resolve(new Map()),
-            (async () => {
-              if (!MemberMonthlySnapshot || pageIds.length === 0 || querySnapKeys.length === 0) return;
-              const snaps = await safeTimeout(
-                MemberMonthlySnapshot.findAll({
-                  where: { buyer_id: pageIds, month_key: querySnapKeys },
-                  raw: true
-                }).catch(() => []),
-                3000,
-                []
-              );
-              for (const s of snaps) {
-                const bid = Number(s.buyer_id);
-                const ck = cleanMonthKey(s.month_key) || String(s.month_key);
-                if (!snapMap.has(bid)) snapMap.set(bid, {});
-                snapMap.get(bid)[ck] = {
-                  pv: round2(safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv))),
-                  purchase_amt: round2(safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt)))
-                };
-              }
-            })()
-          ]);
-
-          const fastRows = pageRows.map((r) => {
-            const bid = Number(r.buyer_id);
-            const identity = idMap.get(bid) || {};
-            const snaps = snapMap.get(bid) || {};
-            const lk = String(r.leg || '').toUpperCase().replace(/^LEG\s*/, '').trim() || '';
-            const livePv = round2(safeNumber(r.self_pv, 0));
-            const liveAmt = round2(safeNumber(r.amt, 0));
-            const monthlyPv = {};
-            const monthlyPurchaseAmt = {};
-            let totalPv = 0;
-            dynamicMonths.forEach((m, idx) => {
-              const snap = snaps[m.key];
-              const pv = idx === 0 ? livePv : round2(safeNumber(snap?.pv, 0));
-              const amt = idx === 0 ? liveAmt : round2(safeNumber(snap?.purchase_amt, 0));
-              monthlyPv[m.label] = pv;
-              monthlyPurchaseAmt[m.label] = amt;
-              totalPv = round2(totalPv + pv);
-            });
-            return {
-              buyer_id: bid,
-              parent_id: r.parent_id ? Number(r.parent_id) : null,
-              depth: safeNumber(r.depth, 0),
-              name: pickValidName(identity.name, r.name) || `Associate #${bid}`,
-              mobile_no: pickMobile(identity) || null,
-              district: identity.district || null,
-              state: identity.state || null,
-              display_wall: identity.highest_pin || 'ASSOCIATE BUYER',
-              leg_letter: lk,
-              leg_type: lk ? `Leg ${lk}` : '',
-              current_month_pv: livePv,
-              self_pv: livePv,
-              repurchase_amt: liveAmt,
-              monthly_pv: monthlyPv,
-              monthly_purchase_amt: monthlyPurchaseAmt,
-              total_pv: totalPv,
-              status: 1,
-              statusLabel: 'ACTIVE',
-              kyc_status: identity.kyc_status || null,
-              custom_photo_url: identity.custom_photo_url || null,
-              profile_photo_url: identity.profile_photo_url || null,
-              photo_url: pickPhoto(identity)
-            };
-          });
-
-          const aqPayload = {
-            success: true,
-            fastSql: true,
-            rootBuyerId: rootId,
-            months: monthLabels,
-            monthKeys,
-            page,
-            limit,
-            hasMore: offset + fastRows.length < totalCount && fastRows.length === limit,
-            count: totalCount,
-            data: fastRows
-          };
-          if (aqCache.size > 200) aqCache.clear();
-          aqCache.set(aqKey, { at: Date.now(), payload: aqPayload });
-          return sendSafe(res, 200, aqPayload);
-        }
-      } catch (fastAqErr) {
-        console.warn('[FAST ASSISTANT QUERY SQL FALLBACK]:', fastAqErr.message);
-      }
-    }
-
-    const { tree } = await loadMonthAdjustedTree(rootId, requestedMonthKey);
-    if (res.headersSent || res.writableEnded) return undefined;
-
-    const { members } = analyzeTreeCached(tree, rootId, { useStoredLegForHeads: true });
-    if (members.length === 0) {
-      return sendSafe(res, 200, {
-        success: true,
-        months: monthLabels,
-        monthKeys,
-        page,
-        limit,
-        hasMore: false,
-        count: 0,
-        data: []
-      });
-    }
-
-    const preFiltered = [];
-    for (const node of members) {
-      if (legFilter && node.leg_letter !== legFilter) continue;
-      const isTerm = isNodeTerminatedStrict(node);
-
-      if (wantsTerminated) {
-        if (!isTerm) continue;
-      } else if (isTerm) {
-        continue;
-      }
-
-      const hasPurchase = safeNumber(node.pv) > 0 || safeNumber(node.repurchase_amt) > 0;
-      if (wantsInactive) {
-        if (hasPurchase) continue;
-      } else if (!wantsTerminated && parsed.targetPv !== 0 && !hasPurchase) {
-        continue;
-      }
-
-      if (parsed.minPv !== null && parsed.minPv !== undefined && node.pv < parsed.minPv) continue;
-      if (parsed.maxPv !== null && parsed.maxPv !== undefined && node.pv > parsed.maxPv) continue;
-      if (parsed.targetPv !== null && parsed.targetPv !== undefined && node.pv !== parsed.targetPv) continue;
-      preFiltered.push(node);
-    }
-
-    if (wantsInactive || wantsTerminated) {
-      preFiltered.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')) || a.buyer_id - b.buyer_id);
-    } else {
-      preFiltered.sort((a, b) => b.pv - a.pv || b.repurchase_amt - a.repurchase_amt || a.buyer_id - b.buyer_id);
-    }
-
-    const canFastSlice = isSelectedCurrentMonth && !parsed.pureConsumers;
-    const totalMatchedCount = preFiltered.length;
-    const candidates = canFastSlice
-      ? preFiltered.slice(offset, offset + limit)
-      : preFiltered.slice(0, Math.min(preFiltered.length, Math.max(offset + limit, 1500)));
-
-    const candidateIds = candidates.map((n) => n.buyer_id);
-    const snapshotMap = new Map();
-
-    const queryMonthKeys = [...new Set(monthKeys.flatMap((k) => [k, dashedMonthKey(k)]))];
-    const loadSnapshots = async () => {
-      if (!MemberMonthlySnapshot || candidateIds.length === 0) return;
-      const parts = chunk(candidateIds, 1000);
-      for (let i = 0; i < parts.length; i += 4) {
-        const results = await Promise.all(
-          parts.slice(i, i + 4).map((part) =>
-            MemberMonthlySnapshot.findAll({
-              where: { buyer_id: part, month_key: queryMonthKeys },
-              raw: true
-            }).catch(() => [])
-          )
-        );
-        for (const snaps of results) {
-          snaps.forEach((s) => {
-            const id = Number(s.buyer_id);
-            const cleanSnapKey = cleanMonthKey(s.month_key) || String(s.month_key);
-            if (!snapshotMap.has(id)) snapshotMap.set(id, {});
-            snapshotMap.get(id)[cleanSnapKey] = {
-              pv: round2(safeNumber(firstDefined(s.pv, s.self_pv, s.current_pv))),
-              purchase_amt: round2(safeNumber(firstDefined(s.purchase_amt, s.repurchase_amt)))
-            };
-          });
-        }
-      }
-    };
-
-    const [identityMap] = await Promise.all([
-      safeTimeout(loadIdentities(candidateIds), 4000, new Map()),
-      safeTimeout(loadSnapshots(), 4000, undefined)
-    ]);
-
-    if (res.headersSent || res.writableEnded) return undefined;
-
-    const rows = [];
-    for (const node of candidates) {
-      const identity = identityMap.get(node.buyer_id) || {};
-      const isTerm = isNodeTerminatedStrict(node, identity);
-      if (wantsTerminated && !isTerm) continue;
-      if (!wantsTerminated && isTerm) continue;
-      if (parsed.pureConsumers && identity.highest_pin) continue;
-
-      const snaps = snapshotMap.get(node.buyer_id) || {};
-      const monthlyPv = {};
-      const monthlyPurchaseAmt = {};
-      let totalPv = 0;
-
-      dynamicMonths.forEach((m, idx) => {
-        const snap = snaps[m.key];
-        const pv = round2(
-          m.isLive
-            ? firstPositive(node.pv, snap?.pv)
-            : (idx === 0 ? firstPositive(snap?.pv, node.pv) : safeNumber(snap?.pv))
-        );
-        const amt = round2(
-          m.isLive
-            ? firstPositive(node.repurchase_amt, snap?.purchase_amt)
-            : (idx === 0 ? firstPositive(snap?.purchase_amt, node.repurchase_amt) : safeNumber(snap?.purchase_amt))
-        );
-        monthlyPv[m.label] = pv;
-        monthlyPurchaseAmt[m.label] = amt;
-        totalPv = round2(totalPv + pv);
-      });
-
-      const selectedMonthPv = monthlyPv[dynamicMonths[0].label] || 0;
-      const selectedMonthAmt = monthlyPurchaseAmt[dynamicMonths[0].label] || 0;
-
-      if (wantsInactive && (selectedMonthPv > 0 || selectedMonthAmt > 0)) continue;
-
-      if (!isSelectedCurrentMonth) {
-        if (parsed.minPv !== null && parsed.minPv !== undefined && selectedMonthPv < parsed.minPv) continue;
-        if (parsed.maxPv !== null && parsed.maxPv !== undefined && selectedMonthPv > parsed.maxPv) continue;
-        if (parsed.targetPv !== null && parsed.targetPv !== undefined && selectedMonthPv !== parsed.targetPv) continue;
-      }
-
-      rows.push({
-        buyer_id: node.buyer_id,
-        parent_id: node.parent_id,
-        depth: node.depth,
-        name: pickValidName(identity.name, node.name) || `Associate #${node.buyer_id}`,
-        mobile_no: pickMobile(identity) || null,
-        district: identity.district || null,
-        state: identity.state || null,
-        display_wall: identity.highest_pin || (isTerm ? 'TERMINATED' : 'ASSOCIATE BUYER'),
-        leg_letter: node.leg_letter,
-        leg_type: node.leg_type,
-        current_month_pv: selectedMonthPv,
-        self_pv: round2(Number(isSelectedCurrentMonth ? (node.self_pv || selectedMonthPv || 0) : (selectedMonthPv || node.self_pv || 0))),
-        repurchase_amt: selectedMonthAmt,
-        monthly_pv: monthlyPv,
-        monthly_purchase_amt: monthlyPurchaseAmt,
-        total_pv: totalPv,
-        status: isTerm ? 0 : node.status,
-        statusLabel: isTerm ? 'TERMINATED' : 'ACTIVE',
-        kyc_status: node.kyc_status || identity.kyc_status || (isTerm ? 'Terminated' : null),
-        custom_photo_url: identity.custom_photo_url || null,
-        profile_photo_url: identity.profile_photo_url || null,
-        photo_url: pickPhoto(identity)
-      });
-    }
-
-    if (!canFastSlice) {
-      if (wantsInactive || wantsTerminated) {
-        rows.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')) || a.buyer_id - b.buyer_id);
-      } else {
-        rows.sort((a, b) => b.current_month_pv - a.current_month_pv || b.repurchase_amt - a.repurchase_amt);
-      }
-    }
-
-    const finalData = canFastSlice ? rows : rows.slice(offset, offset + limit);
-    const skippedInSlice = Math.max(0, candidates.length - rows.length);
-    const finalCount = canFastSlice
-      ? (offset === 0 && rows.length === 0 ? 0 : Math.max(rows.length, totalMatchedCount - skippedInSlice))
-      : rows.length;
-
-    return sendSafe(res, 200, {
-      success: true,
-      rootBuyerId: rootId,
-      months: monthLabels,
-      monthKeys,
-      page,
-      limit,
-      hasMore: offset + finalData.length < finalCount && finalData.length === limit,
-      count: finalCount,
-      data: finalData
-    });
-  } catch (error) {
-    console.error('Error in getAssistantQuery:', error.message);
-    return sendSafe(res, 200, {
-      success: true,
-      months: [],
-      page: 1,
-      limit: 50,
-      hasMore: false,
-      count: 0,
-      data: [],
-      warning: 'Could not build matrix.'
-    });
-  }
-};
-
-exports.assistantQuery = exports.getAssistantQuery;
-exports.activePurchasers = exports.getActivePurchasers;
 exports.getNewJoinings = getNewJoinings;
 exports.newJoinings = getNewJoinings;
 exports.getNewJoiningsList = getNewJoinings;
 
 // ---------------------------------------------------------------------------
-// ALERTS
+// ALERTS (read-only: no tree load, no backfill from GET)
 // ---------------------------------------------------------------------------
 exports.getGroupAlerts = async (req, res) => {
   try {
@@ -1327,55 +1452,33 @@ exports.getGroupAlerts = async (req, res) => {
 
     const type = String(req.query.type || 'ALL').trim().toUpperCase();
     const limit = Math.min(Math.max(safeNumber(req.query.limit, 120), 1), 250);
-    const _alCache = global.__alertsFastCache || (global.__alertsFastCache = new Map());
-    const _alKey = `${rootId}:${type}:${limit}`;
-    const _alHit = isForceRefreshReq(req) ? null : _alCache.get(_alKey);
-    let alerts, unreadCount;
-    if (_alHit && Date.now() - _alHit.at < 30000) {
-      alerts = _alHit.alerts;
-      unreadCount = _alHit.unreadCount;
-    } else {
-      const _alInFlight = global.__alertsInFlight || (global.__alertsInFlight = new Map());
-      let pending = _alInFlight.get(_alKey);
-      if (!pending) {
-        pending = alertService.getAlertsForOwner(rootId, { type, limit })
-          .then((resData) => {
-            _alCache.set(_alKey, { at: Date.now(), alerts: resData.alerts, unreadCount: resData.unreadCount });
-            return resData;
-          })
-          .finally(() => _alInFlight.delete(_alKey));
-        _alInFlight.set(_alKey, pending);
-      }
-      ({ alerts, unreadCount } = await pending);
-    }
-    const hasJoiningAlert = alerts.some((a) => String(a.alert_type || '').toUpperCase() === 'NEW_JOINING');
-    if (!hasJoiningAlert && typeof alertService.syncJoiningsFromTree === 'function') {
-      global.__rcmJoiningBackfillAt = global.__rcmJoiningBackfillAt || new Map();
-      const lastAt = global.__rcmJoiningBackfillAt.get(String(rootId)) || 0;
-      if (Date.now() - lastAt > 10 * 60 * 1000) {
-        global.__rcmJoiningBackfillAt.set(String(rootId), Date.now());
-        setImmediate(() => {
-          safeTimeout(loadTree(rootId), 4000, null)
-            .then((tree) => {
-              if (tree && tree.nodeMap && tree.nodeMap.size > 0) {
-                return safeTimeout(alertService.syncJoiningsFromTree(rootId, tree), 5000, 0);
-              }
-              return 0;
-            })
-            .catch(() => {});
-        });
-      }
-    }
+    const force = isForceRefreshReq(req);
+
+    const result = await coalesce(
+      `alerts:${rootId}:${type}:${limit}`,
+      30 * 1000,
+      async () => {
+        const resData = await withDeadline(
+          alertService.getAlertsForOwner(rootId, { type, limit }),
+          4000,
+          'ALERTS_TIMEOUT'
+        );
+        return {
+          alerts: Array.isArray(resData?.alerts) ? resData.alerts : [],
+          unreadCount: safeNumber(resData?.unreadCount, 0)
+        };
+      },
+      { shared: false, force }
+    );
 
     return sendSafe(res, 200, {
       success: true,
       buyerId: rootId,
-      unreadCount,
-      data: alerts
+      unreadCount: result.unreadCount,
+      data: result.alerts
     });
   } catch (err) {
-    console.warn('Error in getGroupAlerts:', err.message);
-    return sendSafe(res, 200, { success: true, unreadCount: 0, data: [] });
+    return handleError(res, err, 'getGroupAlerts');
   }
 };
 
@@ -1387,8 +1490,10 @@ exports.markGroupAlertsRead = async (req, res) => {
 
     const alertIds = Array.isArray(req.body?.alertIds) ? req.body.alertIds : null;
     await alertService.markAlertsRead(rootId, alertIds);
+    invalidateCoalesce(`alerts:${rootId}:`);
     return sendSafe(res, 200, { success: true });
   } catch (err) {
+    if (isUnavailableError(err)) return respondUnavailable(res, err);
     return sendSafe(res, 200, { success: false, message: err.message });
   }
 };
@@ -1400,8 +1505,12 @@ exports.clearGroupAlerts = async (req, res) => {
     if (!rootId) return undefined;
 
     await alertService.clearAlertsForOwner(rootId);
+    invalidateCoalesce(`alerts:${rootId}:`);
     return sendSafe(res, 200, { success: true });
   } catch (err) {
+    if (isUnavailableError(err)) return respondUnavailable(res, err);
     return sendSafe(res, 200, { success: false, message: err.message });
   }
 };
+
+exports.__internals = { buildScope, bucketPred, foldCounts, encodeCursor, decodeCursor, normLeg, legOfLft };
