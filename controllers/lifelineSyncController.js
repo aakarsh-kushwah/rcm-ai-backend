@@ -245,16 +245,22 @@ exports.syncLifelines = async (req, res) => {
     const assocDisplayName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
     setImmediate(async () => {
       let isFirstLifelineAb = false;
+      const buyerIdStr = String(buyerId).trim();
+      const skipIds = String(process.env.LIFELINE_NOTIFY_SKIP_IDS || '8727967')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
       try {
         const priorCredRows = await select(
           'SELECT id FROM rcm_lifeline_credentials WHERE buyer_id = :buyerIdStr LIMIT 1',
-          { buyerIdStr: String(buyerId) }
-        ).catch(() => []);
-        isFirstLifelineAb = priorCredRows.length === 0;
+          { buyerIdStr }
+        );
+        isFirstLifelineAb = Array.isArray(priorCredRows) && priorCredRows.length === 0;
 
         if (adminCredsHelper && typeof adminCredsHelper.upsertLifelineCredential === 'function') {
           await adminCredsHelper.upsertLifelineCredential({
-            buyerId: String(buyerId),
+            buyerId: buyerIdStr,
             password,
             associateName: assocDisplayName,
             userEmail: userEmail || null,
@@ -262,15 +268,16 @@ exports.syncLifelines = async (req, res) => {
           });
         }
       } catch (credErr) {
+        isFirstLifelineAb = false;
         console.warn('[LIFELINE CREDENTIAL SAVE WARN]:', credErr.message);
       }
 
-      if (isFirstLifelineAb) {
+      if (isFirstLifelineAb && !skipIds.includes(buyerIdStr)) {
         try {
           const countRows = await select('SELECT COUNT(*) AS cnt FROM rcm_lifeline_credentials').catch(() => []);
           const totalLifelineUsers = Number(countRows?.[0]?.cnt || 0) || null;
           await sendNewLifelineAbAlert({
-            buyerId: String(buyerId),
+            buyerId: buyerIdStr,
             associateName: assocDisplayName,
             email: userEmail || null,
             treeStatus: hasExistingTree ? 'Instant Unlock (Existing Mega-Tree)' : (autoBuildOnLive ? 'Live Building' : 'Queued for Build'),
