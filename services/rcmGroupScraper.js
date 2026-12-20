@@ -3373,7 +3373,6 @@ function startBackgroundTreeCrawler({
         if ((pvUnchanged || coalescedToRunningUpline) && forceFullCrawl !== true) {
           state.phase = coalescedToRunningUpline ? 'COALESCED_TO_ACTIVE_UPLINE' : 'SKELETON_SKIPPED_PV_UNCHANGED';
           state.skeletonDone = true;
-          triggerCacheRefresh(root);
         } else {
           const targetedSkeletonLegs =
             hasExistingTree && !hasMissingLegs && !hasProcessedGap && hasLegChange && !needsDailyReconcile && forceFullCrawl !== true

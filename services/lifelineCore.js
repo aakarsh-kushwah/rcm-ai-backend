@@ -608,7 +608,7 @@ const select = (sql, replacements = {}) =>
 // Cache configuration
 // ---------------------------------------------------------------------------
 const GRAPH_TTL_MS = 6 * 60 * 60 * 1000;
-const GRAPH_MIN_RELOAD_MS = 30 * 1000;
+const GRAPH_MIN_RELOAD_MS = Math.max(60 * 1000, Number(process.env.GRAPH_MIN_RELOAD_MS) || 15 * 60 * 1000);
 const GRAPH_FAIL_BACKOFF_MS = 60 * 1000;
 const TREE_TTL_MS = 6 * 60 * 60 * 1000;
 const PAST_TREE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -1004,6 +1004,8 @@ let lastGraphRefreshFailure = 0;
 
 async function buildGlobalGraph() {
   const startedAt = Date.now();
+  const dbNowRows = await select("SELECT DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s') AS dbNow").catch(() => []);
+  const dbSyncedAt = dbNowRows?.[0]?.dbNow || null;
   const cols = columnSql(await getNodeColumns());
   const nodeMap = new Map();
   const childrenMap = new Map();
@@ -1060,7 +1062,7 @@ async function buildGlobalGraph() {
   }
 
   console.log(`[GRAPH BUILD] rows=${totalRows} ms=${Date.now() - startedAt}`);
-  return { nodeMap, childrenMap, joinIndex, builtAt: Date.now() };
+  return { nodeMap, childrenMap, joinIndex, builtAt: Date.now(), dbSyncedAt };
 }
 
 function refreshGlobalGraph() {
@@ -1075,6 +1077,101 @@ function refreshGlobalGraph() {
       if (globalGraphInflight === p) globalGraphInflight = null;
     });
   globalGraphInflight = p;
+  return p;
+}
+
+let globalGraphDeltaInflight = null;
+async function patchGlobalGraphDelta() {
+  if (!globalGraph || !globalGraph.value) return refreshGlobalGraph();
+  if (globalGraphInflight) return globalGraphInflight;
+  if (globalGraphDeltaInflight) return globalGraphDeltaInflight;
+
+  const p = (async () => {
+    const startedAt = Date.now();
+    const graph = globalGraph.value;
+    const desc = await getNodeDesc();
+    const tsCol = desc.updated_at ? 'updated_at' : (desc.last_synced_at ? 'last_synced_at' : null);
+
+    if (!tsCol || !graph.dbSyncedAt) {
+      triggerBackgroundRefresh();
+      return graph;
+    }
+
+    const dbNowRows = await select("SELECT DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s') AS dbNow").catch(() => []);
+    const nextDbNow = dbNowRows?.[0]?.dbNow || graph.dbSyncedAt;
+    const cols = columnSql(await getNodeColumns());
+    const rows = await select(
+      `SELECT ${cols} FROM rcm_downline_nodes WHERE \`${tsCol}\` >= DATE_SUB(:since, INTERVAL 15 SECOND) ORDER BY buyer_id ASC LIMIT 5001`,
+      { since: graph.dbSyncedAt }
+    );
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      graph.dbSyncedAt = nextDbNow;
+      globalGraph.seq = graphInvalidationSeq;
+      return graph;
+    }
+
+    if (rows.length > 5000) {
+      console.log(`[GRAPH DELTA] rows>5000, scheduling stale-while-revalidate full refresh`);
+      triggerBackgroundRefresh();
+      return graph;
+    }
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const key = String(row.buyer_id);
+      const prevNode = graph.nodeMap.get(key);
+      const nextNode = normalizeNode(row, 0);
+      graph.nodeMap.set(key, nextNode);
+
+      if (prevNode && prevNode.parent_id !== null && prevNode.parent_id !== prevNode.buyer_id) {
+        const oldPKey = String(prevNode.parent_id);
+        const oldList = graph.childrenMap.get(oldPKey);
+        if (oldList) {
+          const idx = oldList.findIndex((c) => c.buyer_id === nextNode.buyer_id);
+          if (idx !== -1) oldList.splice(idx, 1);
+        }
+      }
+
+      if (nextNode.parent_id !== null && nextNode.parent_id !== nextNode.buyer_id) {
+        const newPKey = String(nextNode.parent_id);
+        let newList = graph.childrenMap.get(newPKey);
+        if (!newList) {
+          newList = [];
+          graph.childrenMap.set(newPKey, newList);
+        }
+        const existingIdx = newList.findIndex((c) => c.buyer_id === nextNode.buyer_id);
+        if (existingIdx !== -1) newList[existingIdx] = nextNode;
+        else newList.push(nextNode);
+      }
+
+      if (!prevNode) {
+        let joined = nextNode.join_date ? parseDateLoose(nextNode.join_date) : null;
+        if (!joined && nextNode.is_baseline === 0 && nextNode.discovered_at) joined = parseDateLoose(nextNode.discovered_at);
+        if (joined) {
+          const mk = monthKeyOf(joined);
+          let bucket = graph.joinIndex.get(mk);
+          if (!bucket) {
+            bucket = [];
+            graph.joinIndex.set(mk, bucket);
+          }
+          bucket.push(nextNode.buyer_id);
+        }
+      }
+    }
+
+    graph.dbSyncedAt = nextDbNow;
+    graph.builtAt = Date.now();
+    globalGraph.at = Date.now();
+    globalGraph.seq = graphInvalidationSeq;
+    treeCache.clear();
+    console.log(`[GRAPH DELTA] patched=${rows.length} ms=${Date.now() - startedAt}`);
+    return graph;
+  })().finally(() => {
+    if (globalGraphDeltaInflight === p) globalGraphDeltaInflight = null;
+  });
+
+  globalGraphDeltaInflight = p;
   return p;
 }
 
@@ -2690,10 +2787,16 @@ async function fetchTurnoverRows(buyerId, limit = 12) {
 
 const hardRefreshAllCaches = (rootId) => {
   try { if (typeof invalidateResponseCache === 'function') invalidateResponseCache(rootId); } catch {}
-  try { if (typeof exports.invalidateTree === 'function') exports.invalidateTree(rootId); } catch {}
   try {
-    if (typeof globalGraph !== 'undefined') globalGraph = null;
-    if (typeof refreshGlobalGraph === 'function') refreshGlobalGraph(true).catch(() => {});
+    if (rootId !== undefined && rootId !== null) treeCache.delete(String(rootId));
+    else treeCache.clear();
+  } catch {}
+  try {
+    if (globalGraph && globalGraph.value && typeof patchGlobalGraphDelta === 'function') {
+      patchGlobalGraphDelta().catch((err) => console.warn('[GRAPH DELTA WARN]:', err.message));
+    } else if (typeof refreshGlobalGraph === 'function') {
+      refreshGlobalGraph().catch(() => {});
+    }
   } catch {}
 };
 
