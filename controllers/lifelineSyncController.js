@@ -320,6 +320,29 @@ exports.syncLifelines = async (req, res) => {
       }
     }
 
+    let _selfRow = null;
+    let _stRow = null;
+    try {
+      const _ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+      const _curMk = `${_ist.getUTCFullYear()}${String(_ist.getUTCMonth() + 1).padStart(2, '0')}`;
+      const _pair = await Promise.race([
+        Promise.all([
+          sequelize.query(
+            'SELECT self_pv, amt FROM rcm_active_view WHERE owner_id = :id AND buyer_id = :id AND month_key = :mk LIMIT 1',
+            { replacements: { id: Number(buyerId), mk: _curMk } }
+          ).then(([r]) => (Array.isArray(r) ? r[0] || null : null)).catch(() => null),
+          sequelize.query(
+            'SELECT buyers, total_members, inactive_members, terminated_members FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
+            { replacements: { id: Number(buyerId), mk: _curMk } }
+          ).then(([r]) => (Array.isArray(r) ? r[0] || null : null)).catch(() => null)
+        ]),
+        new Promise((resolve) => setTimeout(() => resolve([null, null]), 1500))
+      ]);
+      _selfRow = _pair[0];
+      _stRow = _pair[1];
+    } catch {}
+    const _macroSelfPv = safeNumber(firstDefined(macroInfo.selfPv, macroInfo.self_pv, 0), 0);
+
     sendSafe(res, 200, {
       success: true,
       pendingBuild: false,
@@ -338,7 +361,12 @@ exports.syncLifelines = async (req, res) => {
         kyc_status: macroInfo.kycStatus || macroInfo.identity?.kyc_status || '',
         join_date: macroInfo.joinDate || macroInfo.identity?.join_date || '',
         total_pv: firstDefined(macroInfo.totalPv, macroInfo.total_pv, 0),
-        self_pv: firstDefined(macroInfo.selfPv, macroInfo.self_pv, 0),
+        self_pv: _macroSelfPv > 0 ? _macroSelfPv : safeNumber(_selfRow?.self_pv, 0),
+        self_repurchase_amt: round2(safeNumber(_selfRow?.amt, 0)),
+        total_team: safeNumber(_stRow?.total_members, 0),
+        active_purchasers: safeNumber(_stRow?.buyers, 0),
+        inactive_members: safeNumber(_stRow?.inactive_members, 0),
+        terminated_members: safeNumber(_stRow?.terminated_members, 0),
         closed_month_pv: macroInfo.closedMonthPv ?? null,
         closed_self_pv: macroInfo.closedSelfPv ?? null,
         directLegs: macroInfo.directLegs || macroInfo.legs || []

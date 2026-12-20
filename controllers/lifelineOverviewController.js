@@ -237,7 +237,7 @@ exports.getLifelinesOverview = async (req, res) => {
       treePromise.catch(() => {});
       const activeMk = cleanReq || currentKey;
       let fallbackDbDegraded = false;
-      const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows] = await Promise.all([
+      const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows, selfViewRows] = await Promise.all([
         typeof loadIdentities === 'function'
           ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 2000, new Map())
           : Promise.resolve(new Map()),
@@ -262,7 +262,7 @@ exports.getLifelinesOverview = async (req, res) => {
           : Promise.resolve([]),
         withTimeout(
           select(
-            'SELECT buyer_id, name, pv, self_pv, total_group_pv AS group_pv, current_pv AS total_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+            'SELECT buyer_id, name, self_pv, current_pv, total_group_pv AS group_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
             { id: Number(rootId) }
           ).catch(() => { fallbackDbDegraded = true; return []; }),
           4000,
@@ -270,12 +270,21 @@ exports.getLifelinesOverview = async (req, res) => {
         ),
         typeof fetchTurnoverRows === 'function'
           ? withTimeout(fetchTurnoverRows(rootId, historyMonths).catch(() => []), 1500, [])
-          : Promise.resolve([])
+          : Promise.resolve([]),
+        withTimeout(
+          select(
+            'SELECT self_pv, amt FROM rcm_active_view WHERE owner_id = :id AND buyer_id = :id AND month_key = :mk LIMIT 1',
+            { id: Number(rootId), mk: activeMk }
+          ).catch(() => []),
+          2000,
+          []
+        )
       ]);
 
       const idInfo = (idMap && typeof idMap.get === 'function' ? (idMap.get(Number(rootId)) || idMap.get(String(rootId))) : null) || {};
       const stRow = stRows[0] || {};
       const rootRow = rootNodeRows[0] || {};
+      const selfViewRow = (Array.isArray(selfViewRows) && selfViewRows[0]) || {};
       const legAggMap = new Map();
       let sumLegAmt = 0;
       let sumLegActive = 0;
@@ -345,11 +354,20 @@ exports.getLifelinesOverview = async (req, res) => {
             }));
 
       const legsPvSum = round2(directLegsFallback.reduce((s, l) => s + safeNumber(l.total_pv, 0), 0));
-      const selfPvVal = round2(liveSummary && liveSummary.selfPv !== undefined && liveSummary.selfPv !== null ? safeNumber(liveSummary.selfPv, 0) : safeNumber(rootRow.self_pv, 0));
+      const rootSelfPv = Math.max(
+        safeNumber(selfViewRow.self_pv, 0),
+        safeNumber(rootRow.self_pv, 0),
+        safeNumber(rootRow.current_pv, 0)
+      );
+      const liveSelfPv = liveSummary && liveSummary.selfPv !== undefined && liveSummary.selfPv !== null ? safeNumber(liveSummary.selfPv, 0) : 0;
+      const selfPvVal = round2(liveSelfPv > 0 ? liveSelfPv : rootSelfPv);
+      const selfAmtVal = round2(Math.max(
+        safeNumber(selfViewRow.amt, 0),
+        safeNumber(rootRow.repurchase_amt, 0)
+      ));
       const fallbackPv = round2(Math.max(
         safeNumber(liveSummary?.totalGroupPv, 0),
         safeNumber(stRow.macro_pv, 0),
-        safeNumber(rootRow.total_pv, 0),
         safeNumber(rootRow.group_pv, 0),
         legsPvSum + selfPvVal
       ));
@@ -363,6 +381,42 @@ exports.getLifelinesOverview = async (req, res) => {
       const resolvedHighestPin = idInfo.highest_pin || idInfo.max_pin || idInfo.curr_pin || 'ASSOCIATE BUYER';
       const resolvedCurrPin = idInfo.curr_pin || resolvedHighestPin;
       const crawlSt = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;
+
+      if (!isPastReq && targetMemberId === rootId) {
+        try {
+          const _fs = require('fs');
+          const _os = require('os');
+          const _path = require('path');
+          const _lgFile = _path.join(_os.tmpdir(), `rcm_ov_lg_${rootId}_${activeMk}.json`);
+          let _lg = await _ovRedisGet(`ov:lg:${rootId}:${activeMk}`).catch(() => null);
+          if (!_lg && _fs.existsSync(_lgFile)) {
+            const _parsed = JSON.parse(_fs.readFileSync(_lgFile, 'utf8'));
+            if (_parsed && _parsed.data && (Date.now() - Number(_parsed.at || 0)) < 24 * 60 * 60 * 1000) {
+              _lg = _parsed.data;
+            }
+          }
+          if (_lg && Number(_lg.total_team || _lg.totals?.totalMembers || 0) > 0 && Array.isArray(_lg.legs) && _lg.legs.length > 0) {
+            const _bestPv = round2(Math.max(safeNumber(_lg.total_pv, 0), fallbackPv));
+            const _bestSelf = round2(selfPvVal > 0 ? selfPvVal : safeNumber(_lg.self_pv, 0));
+            const _bestSelfAmt = round2(selfAmtVal > 0 ? selfAmtVal : safeNumber(_lg.self_repurchase_amt ?? _lg.totals?.selfRepurchaseAmt, 0));
+            return sendSafe(res, 200, {
+              success: true,
+              warming: true,
+              data: {
+                ..._lg,
+                warming: true,
+                hasCompleteData: true,
+                total_pv: _bestPv,
+                self_pv: _bestSelf,
+                self_purchased: _bestSelf > 0 || _bestSelfAmt > 0,
+                self_repurchase_amt: _bestSelfAmt,
+                totals: { ...(_lg.totals || {}), totalPv: _bestPv, selfPv: _bestSelf, selfRepurchaseAmt: _bestSelfAmt },
+                crawl: { running: Boolean(crawlSt?.running) }
+              }
+            });
+          }
+        } catch {}
+      }
 
       if (
         (fallbackDbDegraded || treeTimedOut) &&
@@ -400,9 +454,9 @@ exports.getLifelinesOverview = async (req, res) => {
           isViewingPastMonth: isPastReq,
           total_pv: fallbackPv,
           self_pv: selfPvVal,
-          self_purchased: selfPvVal > 0,
+          self_purchased: selfPvVal > 0 || selfAmtVal > 0,
           total_repurchase_amt: totalRepurchase,
-          self_repurchase_amt: round2(safeNumber(rootRow.repurchase_amt, 0)),
+          self_repurchase_amt: selfAmtVal,
           active_purchasers: activeCnt,
           inactive_members: inactiveCnt,
           terminated_members: terminatedCnt,
@@ -410,6 +464,7 @@ exports.getLifelinesOverview = async (req, res) => {
           totals: {
             totalPv: fallbackPv,
             selfPv: selfPvVal,
+            selfRepurchaseAmt: selfAmtVal,
             totalRepurchaseAmt: totalRepurchase,
             activePurchasers: activeCnt,
             active: activeCnt,
@@ -418,6 +473,7 @@ exports.getLifelinesOverview = async (req, res) => {
             terminated: terminatedCnt,
             totalMembers: totalTeamCnt
           },
+          hasCompleteData: fallbackPv > 0 && Array.isArray(directLegsFallback) && directLegsFallback.length > 0,
           directLegs: directLegsFallback,
           legs: directLegsFallback,
           active_purchasers_by_leg: activeByLegFallback,
@@ -444,6 +500,53 @@ exports.getLifelinesOverview = async (req, res) => {
       liveSummary,
       liveMacro
     });
+
+    if (!isPastReq && targetMemberId === rootId && overviewData) {
+      const _mk = overviewData.selectedMonthKey || cleanReq || currentKey;
+      const _totMembers = safeNumber(overviewData.total_team ?? overviewData.totals?.totalMembers, 0);
+      const _totBuyers = safeNumber(overviewData.active_purchasers ?? overviewData.totals?.activePurchasers, 0);
+      const _totInactive = safeNumber(overviewData.inactive_members ?? overviewData.totals?.inactive, 0);
+      const _totTerm = safeNumber(overviewData.terminated_members ?? overviewData.totals?.terminated, 0);
+      const _totPv = round2(safeNumber(overviewData.total_pv ?? overviewData.totals?.totalPv, 0));
+      if (_totMembers > 0) {
+        setImmediate(() => {
+          try {
+            const _fs = require('fs');
+            const _os = require('os');
+            const _path = require('path');
+            const _lgFile = _path.join(_os.tmpdir(), `rcm_ov_lg_${rootId}_${_mk}.json`);
+            _fs.writeFileSync(_lgFile, JSON.stringify({ at: Date.now(), data: overviewData }), 'utf8');
+          } catch {}
+          try { _ovRedisSet(`ov:lg:${rootId}:${_mk}`, overviewData, 6 * 3600).catch(() => {}); } catch {}
+          try {
+            const _seq = require('../models').sequelize;
+            if (_seq) {
+              _seq.query(
+                `UPDATE rcm_sync_state
+                 SET total_members = :totalMembers,
+                     buyers = :buyers,
+                     inactive_members = :inactive,
+                     terminated_members = :terminated,
+                     macro_pv = GREATEST(COALESCE(macro_pv, 0), :macroPv),
+                     updated_at = NOW()
+                 WHERE owner_id = :id AND month_key = :mk`,
+                {
+                  replacements: {
+                    id: Number(rootId),
+                    mk: _mk,
+                    totalMembers: _totMembers,
+                    buyers: _totBuyers,
+                    inactive: _totInactive,
+                    terminated: _totTerm,
+                    macroPv: _totPv
+                  }
+                }
+              ).catch(() => {});
+            }
+          } catch {}
+        });
+      }
+    }
 
     return sendSafe(res, 200, { success: true, data: overviewData });
   } catch (error) {

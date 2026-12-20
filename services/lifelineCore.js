@@ -2360,7 +2360,7 @@ async function buildSubtreeOverview({
 
   const headIds = legs.map((l) => l.head.buyer_id);
 
-  const [historyRows, historicalSnapshot, identityMap, recentJoinMap] = await Promise.all([
+  const [historyRows, historicalSnapshot, identityMap, recentJoinMap, selfActiveRow] = await Promise.all([
     isRoot
       ? withTimeout(fetchTurnoverRows(focusNum, Math.max(historyMonths, 12)).catch(() => []), 3000, [])
       : Promise.resolve([]),
@@ -2368,24 +2368,37 @@ async function buildSubtreeOverview({
       ? loadHistoricalMonthData(rootId, cleanRequestedMonth).catch(() => null)
       : Promise.resolve(null),
     loadIdentities([focusNum, ...headIds]),
-    loadRecentJoiningIdentities(joinCutoff, joinEnd)
+    loadRecentJoiningIdentities(joinCutoff, joinEnd),
+    isRoot
+      ? withTimeout(
+          sequelize.query(
+            'SELECT self_pv, amt FROM rcm_active_view WHERE owner_id = :id AND buyer_id = :id AND month_key = :mk LIMIT 1',
+            { replacements: { id: focusNum, mk: isViewingPastMonth ? cleanRequestedMonth : currentKey } }
+          ).then(([rows]) => (Array.isArray(rows) ? rows[0] || null : null)).catch(() => null),
+          2000,
+          null
+        )
+      : Promise.resolve(null)
   ]);
 
   const turnoverCurrent = isRoot ? (historyRows.find((h) => rowMonthKey(h) === currentKey) || null) : null;
   const turnoverClosed = isRoot ? (historyRows.find((h) => rowMonthKey(h) === closedKey) || null) : null;
   const closedSummary = historicalSnapshot?.summaryRow || null;
+  const selfActiveAmt = safeNumber(selfActiveRow?.amt, 0);
+  const selfActivePv = safeNumber(selfActiveRow?.self_pv, 0);
 
   const selfRepurchaseAmt = isViewingPastMonth
-    ? firstPositive(closedSummary?.self_repurchase_amt, rootNode?.repurchase_amt)
-    : (rootNode ? rootNode.repurchase_amt : 0);
+    ? firstPositive(closedSummary?.self_repurchase_amt, selfActiveAmt, rootNode?.repurchase_amt)
+    : round2(firstPositive(selfActiveAmt, rootNode?.repurchase_amt, turnoverCurrent?.self_repurchase_amt));
 
   const hasLiveMacro = Boolean(!isViewingPastMonth && isRoot && liveMacro && liveMacro.ok);
+  const liveMacroSelfPv = hasLiveMacro && liveMacro.selfPvVerified && liveMacro.selfPv !== null ? safeNumber(liveMacro.selfPv, 0) : 0;
 
   const selfPv = isViewingPastMonth
-    ? firstPositive(closedSummary?.self_pv, rootNode?.self_pv)
-    : (hasLiveMacro && liveMacro.selfPvVerified && liveMacro.selfPv !== null
-        ? round2(liveMacro.selfPv)
-        : firstPositive(rootNode?.self_pv, turnoverCurrent?.self_pv));
+    ? firstPositive(closedSummary?.self_pv, selfActivePv, rootNode?.self_pv)
+    : (liveMacroSelfPv > 0
+        ? round2(liveMacroSelfPv)
+        : round2(firstPositive(selfActivePv, rootNode?.self_pv, turnoverCurrent?.self_pv)));
 
   const activeLive = (!isViewingPastMonth && isRoot && liveSummary?.exists) ? liveSummary : { exists: false };
 
