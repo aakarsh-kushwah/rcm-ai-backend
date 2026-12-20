@@ -634,16 +634,32 @@ exports.liveCheckLifelines = async (req, res) => {
 exports.logoutLifelines = async (req, res) => {
   try {
     setNoStore(res);
-    if (req.lifelinesRoot) {
-      removeSessionSafely(req.lifelinesRoot);
-      treeCache.delete(String(req.lifelinesRoot));
-      invalidateResponseCache(req.lifelinesRoot);
+    const rootCandidates = [
+      req.lifelinesRoot,
+      req.sanitizedBuyerId,
+      req.body?.buyerId,
+      req.body?.buyer_id,
+      req.query?.buyerId
+    ].map((v) => String(v || '').trim()).filter(Boolean);
+
+    for (const rootId of [...new Set(rootCandidates)]) {
+      try { await removeSessionSafely(rootId); } catch {}
+      try { treeCache.delete(rootId); } catch {}
+      try { invalidateResponseCache(rootId); } catch {}
     }
-    revokeToken(req.lifelinesToken);
+
+    const headerToken = String(
+      req.lifelinesToken ||
+      req.headers?.['x-lifelines-token'] ||
+      ''
+    ).trim();
+    if (headerToken) {
+      try { revokeToken(headerToken); } catch {}
+    }
   } catch (err) {
     console.warn('Error in logoutLifelines:', err.message);
   }
-  return sendSafe(res, 200, { success: true });
+  return sendSafe(res, 200, { success: true, loggedOut: true });
 };
 
 exports.getSyncStatus = async (req, res) => {
