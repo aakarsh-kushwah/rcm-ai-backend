@@ -239,14 +239,14 @@ exports.getLifelinesOverview = async (req, res) => {
       let fallbackDbDegraded = false;
       const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows, selfViewRows, metaLegRows] = await Promise.all([
         typeof loadIdentities === 'function'
-          ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 2000, new Map())
+          ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 3500, new Map())
           : Promise.resolve(new Map()),
         withTimeout(
           select(
             'SELECT buyers, total_members, inactive_members, terminated_members, macro_pv FROM rcm_sync_state WHERE owner_id = :id AND month_key = :mk LIMIT 1',
             { id: Number(rootId), mk: activeMk }
           ).catch(() => { fallbackDbDegraded = true; return []; }),
-          4500,
+          6000,
           []
         ),
         withTimeout(
@@ -254,29 +254,29 @@ exports.getLifelinesOverview = async (req, res) => {
             'SELECT leg, COUNT(*) AS active_cnt, COALESCE(SUM(self_pv), 0) AS pv_sum, COALESCE(SUM(amt), 0) AS amt_sum FROM rcm_active_view WHERE owner_id = :id AND month_key = :mk AND self_pv > 0 AND buyer_id != :id GROUP BY leg',
             { id: Number(rootId), mk: activeMk }
           ).catch(() => []),
-          2000,
+          6000,
           []
         ),
         typeof fetchChildrenRows === 'function'
-          ? withTimeout(fetchChildrenRows(rootId, isPastReq ? activeMk : null).catch(() => []), 4000, [])
+          ? withTimeout(fetchChildrenRows(rootId, isPastReq ? activeMk : null).catch(() => []), 6500, [])
           : Promise.resolve([]),
         withTimeout(
           select(
             'SELECT buyer_id, name, self_pv, current_pv, total_group_pv AS group_pv, repurchase_amt FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
             { id: Number(rootId) }
           ).catch(() => { fallbackDbDegraded = true; return []; }),
-          4000,
+          6000,
           []
         ),
         typeof fetchTurnoverRows === 'function'
-          ? withTimeout(fetchTurnoverRows(rootId, historyMonths).catch(() => []), 1500, [])
+          ? withTimeout(fetchTurnoverRows(rootId, historyMonths).catch(() => []), 3000, [])
           : Promise.resolve([]),
         withTimeout(
           select(
             'SELECT self_pv, amt FROM rcm_active_view WHERE owner_id = :id AND buyer_id = :id AND month_key = :mk LIMIT 1',
             { id: Number(rootId), mk: activeMk }
           ).catch(() => []),
-          2000,
+          4500,
           []
         ),
         withTimeout(
@@ -284,7 +284,7 @@ exports.getLifelinesOverview = async (req, res) => {
             'SELECT leg_heads FROM rcm_tree_meta WHERE owner_id = :id LIMIT 1',
             { id: Number(rootId) }
           ).catch(() => []),
-          1500,
+          4500,
           []
         )
       ]);

@@ -3008,6 +3008,52 @@ async function pickDeltaCandidates(rootId, limit = DELTA_SCAN_LIMIT, excludeLegI
   try {
     const collected = [];
     const seenNodes = new Set([rootStr]);
+
+    // 0) Priority: any-depth PV-gap parents inside this owner's tree (fixes deep >25 missing branches)
+    const rootNum = Number(rootId);
+    const gapLimit = Math.min(Math.max(120, Math.floor((Number(limit) || 800) * 0.6)), 500);
+    if (Number.isFinite(rootNum) && rootNum > 0) {
+      const gapRows = await dbRetry(
+        () =>
+          sequelize.query(
+            `SELECT CAST(p.buyer_id AS CHAR) AS buyer_id,
+                    (COALESCE(p.total_group_pv, 0) - COALESCE(p.self_pv, 0) - COALESCE((
+                      SELECT SUM(COALESCE(c.total_group_pv, 0))
+                        FROM rcm_downline_nodes c
+                       WHERE c.parent_id = CAST(p.buyer_id AS CHAR)
+                    ), 0)) AS gap_pv
+               FROM (
+                 SELECT :rootNum AS buyer_id
+                 UNION ALL
+                 SELECT buyer_id FROM rcm_tree_members WHERE owner_id = :rootNum
+               ) scope
+               JOIN rcm_downline_nodes p ON p.buyer_id = scope.buyer_id
+              WHERE COALESCE(p.status, 1) = 1
+                AND COALESCE(p.total_group_pv, 0) > 1
+             HAVING gap_pv > 1
+              ORDER BY gap_pv DESC
+              LIMIT :gapLim`,
+            {
+              replacements: { rootNum, gapLim: gapLimit },
+              type: sequelize.QueryTypes.SELECT
+            }
+          ),
+        2,
+        200
+      ).catch(() => []);
+
+      for (const gr of gapRows) {
+        const gid = String(gr.buyer_id || '').trim();
+        if (!gid || seenNodes.has(gid)) continue;
+        if (candidates.length >= (Number(limit) || 800)) break;
+        seenNodes.add(gid);
+        candidates.push(gid);
+      }
+      if (gapRows.length > 0) {
+        console.log(`[DELTA PV-GAP] root=${rootStr} prioritized=${gapRows.length} topGap=${Math.round(Number(gapRows[0].gap_pv || 0))}`);
+      }
+    }
+
     let frontier = [rootStr];
 
     for (let depth = 0; depth < 25 && frontier.length > 0 && collected.length < maxPool; depth++) {
