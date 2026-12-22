@@ -237,7 +237,7 @@ exports.getLifelinesOverview = async (req, res) => {
       treePromise.catch(() => {});
       const activeMk = cleanReq || currentKey;
       let fallbackDbDegraded = false;
-      const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows, selfViewRows] = await Promise.all([
+      const [idMap, stRows, legAggRows, childRows, rootNodeRows, historyRows, selfViewRows, metaLegRows] = await Promise.all([
         typeof loadIdentities === 'function'
           ? withTimeout(loadIdentities([rootId]).catch(() => new Map()), 2000, new Map())
           : Promise.resolve(new Map()),
@@ -278,6 +278,14 @@ exports.getLifelinesOverview = async (req, res) => {
           ).catch(() => []),
           2000,
           []
+        ),
+        withTimeout(
+          select(
+            'SELECT leg_heads FROM rcm_tree_meta WHERE owner_id = :id LIMIT 1',
+            { id: Number(rootId) }
+          ).catch(() => []),
+          1500,
+          []
         )
       ]);
 
@@ -296,8 +304,28 @@ exports.getLifelinesOverview = async (req, res) => {
         sumLegActive += safeNumber(r.active_cnt, 0);
       }
 
-      let directLegsFallback = (Array.isArray(childRows) ? childRows : []).map((ch, idx) => {
-        const lk = String(ch.leg || ch.root_leg || String.fromCharCode(65 + idx)).toUpperCase().replace(/^LEG\s*/, '').trim() || String.fromCharCode(65 + idx);
+      const metaHeadMap = new Map();
+      try {
+        const rawHeads = Array.isArray(metaLegRows) && metaLegRows[0] ? metaLegRows[0].leg_heads : null;
+        const parsedHeads = typeof rawHeads === 'string' ? JSON.parse(rawHeads) : rawHeads;
+        if (parsedHeads && typeof parsedHeads === 'object' && !Array.isArray(parsedHeads)) {
+          for (const [rawL, rawV] of Object.entries(parsedHeads)) {
+            const l = String(rawL || '').toUpperCase().replace(/^LEG\s*/, '').trim();
+            const hid = Number(rawV && typeof rawV === 'object' ? (rawV.buyer_id || rawV.headId || rawV.id) : rawV);
+            if (/^[A-Z0-9]{1,8}$/.test(l) && Number.isFinite(hid) && hid > 0) metaHeadMap.set(hid, l);
+          }
+        }
+      } catch (_) {}
+      const fallbackChildren = Array.isArray(childRows) ? childRows.slice() : [];
+      const rawChildLegs = fallbackChildren.map((ch) => String(ch.leg || ch.root_leg || '').toUpperCase().replace(/^LEG\s*/, '').trim());
+      const childLegsDistinctValid =
+        fallbackChildren.length > 0 &&
+        rawChildLegs.every((l) => /^[A-Z]$/.test(l)) &&
+        new Set(rawChildLegs).size === fallbackChildren.length;
+
+      let directLegsFallback = fallbackChildren.map((ch, idx) => {
+        const metaLk = metaHeadMap.get(Number(ch.buyer_id));
+        const lk = metaLk || (childLegsDistinctValid ? rawChildLegs[idx] : String.fromCharCode(65 + idx));
         const agg = legAggMap.get(lk) || {};
         const _chPv = safeNumber(ch.total_group_pv, 0) > 0 ? safeNumber(ch.total_group_pv, 0) : (safeNumber(ch.group_pv, 0) > 0 ? safeNumber(ch.group_pv, 0) : (safeNumber(ch.total_pv, 0) > 0 ? safeNumber(ch.total_pv, 0) : safeNumber(ch.pv, 0))); const legPv = round2(_chPv > 0 ? _chPv : safeNumber(agg.pv_sum, 0));
         return {
@@ -315,7 +343,7 @@ exports.getLifelinesOverview = async (req, res) => {
           active_purchasers: safeNumber(agg.active_cnt, 0),
           repurchase_amt: round2(safeNumber(agg.amt_sum, 0))
         };
-      });
+      }).sort((a, b) => String(a.leg || '').localeCompare(String(b.leg || '')));
 
       if (directLegsFallback.length === 0 && legAggMap.size > 0) {
         directLegsFallback = Array.from(legAggMap.entries())

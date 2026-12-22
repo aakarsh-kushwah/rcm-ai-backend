@@ -2020,23 +2020,82 @@ function classifyNode(node) {
   return 'inactive';
 }
 
-function assignLegLetters(heads, { useStoredLeg = true } = {}) {
-  const sortedById = heads.slice().sort((a, b) => a.buyer_id - b.buyer_id);
+const metaLegHeadsCache = new Map();
+async function loadMetaLegHeadMap(ownerId) {
+  const id = Number(ownerId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const now = Date.now();
+  const hit = metaLegHeadsCache.get(id);
+  if (hit && hit.exp > now) return hit.map;
+  try {
+    const rows = await withTimeout(
+      sequelize.query(
+        'SELECT leg_heads FROM rcm_tree_meta WHERE owner_id = :id LIMIT 1',
+        { replacements: { id } }
+      ).then(([r]) => (Array.isArray(r) ? r : [])).catch(() => []),
+      1500,
+      []
+    );
+    const raw = rows[0]?.leg_heads;
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const map = new Map();
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [rawLetter, rawVal] of Object.entries(parsed)) {
+        const letter = parseLegLetter(rawLetter);
+        const headId = Number(rawVal && typeof rawVal === 'object' ? (rawVal.buyer_id || rawVal.headId || rawVal.id) : rawVal);
+        if (letter && Number.isFinite(headId) && headId > 0) {
+          map.set(headId, letter);
+        }
+      }
+    }
+    const result = map.size > 0 ? map : null;
+    if (metaLegHeadsCache.size > 500) metaLegHeadsCache.clear();
+    metaLegHeadsCache.set(id, { map: result, exp: now + 60000 });
+    return result;
+  } catch (_) {
+    return null;
+  }
+}
+
+function assignLegLetters(heads, { useStoredLeg = true, rootId = null, headLegMap = null } = {}) {
+  const pvOf = (h) => Number(h?.total_group_pv ?? h?.group_pv ?? h?.total_pv ?? h?.pv ?? 0) || 0;
+  const sortedByPv = heads.slice().sort((a, b) => (pvOf(b) - pvOf(a)) || (a.buyer_id - b.buyer_id));
   const used = new Set();
   const letterOf = new Map();
 
-  if (useStoredLeg) {
-    for (const head of sortedById) {
-      const letter = parseLegLetter(head.leg_type);
-      if (letter && !used.has(letter)) {
+  // 1) Canonical owner-relative leg map from rcm_tree_meta.leg_heads
+  if (headLegMap && typeof headLegMap.get === 'function' && headLegMap.size > 0) {
+    for (const head of sortedByPv) {
+      const letter = parseLegLetter(headLegMap.get(Number(head.buyer_id)));
+      if (letter) {
         used.add(letter);
         letterOf.set(head.buyer_id, letter);
       }
     }
   }
 
+  // 2) Trust stored leg_type ONLY if owned by this root OR every direct child has a distinct valid letter
+  if (useStoredLeg && letterOf.size < sortedByPv.length) {
+    const rootNum = Number(rootId);
+    const stored = sortedByPv.map((h) => ({ h, letter: parseLegLetter(h.leg_type) }));
+    const allDistinctValid =
+      stored.length > 0 &&
+      stored.every((s) => Boolean(s.letter)) &&
+      new Set(stored.map((s) => s.letter)).size === stored.length;
+
+    for (const { h, letter } of stored) {
+      if (letterOf.has(h.buyer_id) || !letter) continue;
+      const ownedByRoot = Number.isFinite(rootNum) && rootNum > 0 && Number(h.root_buyer_id) === rootNum;
+      if ((ownedByRoot || allDistinctValid) && !used.has(letter)) {
+        used.add(letter);
+        letterOf.set(h.buyer_id, letter);
+      }
+    }
+  }
+
+  // 3) Deterministic fallback ordered by group PV desc, buyer_id asc
   let cursor = 0;
-  for (const head of sortedById) {
+  for (const head of sortedByPv) {
     if (letterOf.has(head.buyer_id)) continue;
     while (used.has(legLabel(cursor))) cursor += 1;
     const letter = legLabel(cursor);
@@ -2044,7 +2103,7 @@ function assignLegLetters(heads, { useStoredLeg = true } = {}) {
     letterOf.set(head.buyer_id, letter);
   }
 
-  return sortedById
+  return sortedByPv
     .map((head) => ({ head, letter: letterOf.get(head.buyer_id) }))
     .sort((a, b) => (a.letter < b.letter ? -1 : a.letter > b.letter ? 1 : a.head.buyer_id - b.head.buyer_id));
 }
@@ -2076,11 +2135,11 @@ function findRootLegLetter(tree, rootId, memberId, rootLegMap = null) {
   return match ? match.letter : (parseLegLetter(topUnderRoot.leg_type) || null);
 }
 
-function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
+function analyzeTree(tree, rootId, { useStoredLegForHeads = true, headLegMap = null } = {}) {
   const rootKey = String(rootId);
   const rootNode = tree.nodeMap.get(rootKey) || null;
   const heads = tree.childrenMap.get(rootKey) || [];
-  const orderedHeads = assignLegLetters(heads, { useStoredLeg: useStoredLegForHeads });
+  const orderedHeads = assignLegLetters(heads, { useStoredLeg: useStoredLegForHeads, rootId, headLegMap });
 
   const totals = { members: 0, active: 0, inactive: 0, terminated: 0, pv: 0, repurchase: 0 };
   const members = [];
@@ -2127,7 +2186,11 @@ function analyzeTree(tree, rootId, { useStoredLegForHeads = true } = {}) {
 const analysisCache = new WeakMap();
 function analyzeTreeCached(tree, rootId, opts = {}) {
   const useStored = opts.useStoredLegForHeads !== false;
-  const key = `${rootId}:${useStored ? 1 : 0}`;
+  const headLegMap = opts.headLegMap || null;
+  const metaSig = headLegMap && headLegMap.size > 0
+    ? [...headLegMap.entries()].sort((a, b) => a[0] - b[0]).map(([id, l]) => `${id}=${l}`).join(',')
+    : '';
+  const key = `${rootId}:${useStored ? 1 : 0}:${metaSig}`;
   let bucket = analysisCache.get(tree);
   if (!bucket) {
     bucket = new Map();
@@ -2135,7 +2198,7 @@ function analyzeTreeCached(tree, rootId, opts = {}) {
   }
   const hit = bucket.get(key);
   if (hit) return hit;
-  const result = analyzeTree(tree, rootId, { useStoredLegForHeads: useStored });
+  const result = analyzeTree(tree, rootId, { useStoredLegForHeads: useStored, headLegMap });
   if (bucket.size >= 4) bucket.delete(bucket.keys().next().value);
   bucket.set(key, result);
   return result;
@@ -2356,7 +2419,8 @@ async function buildSubtreeOverview({
     ? (await loadMonthAdjustedTree(rootId, cleanRequestedMonth)).tree
     : tree;
 
-  const { rootNode, legs, members, memberById, totals } = analyzeTreeCached(effectiveTree, focusNum, { useStoredLegForHeads: isRoot });
+  const metaHeadLegMap = await loadMetaLegHeadMap(focusNum);
+  const { rootNode, legs, members, memberById, totals } = analyzeTreeCached(effectiveTree, focusNum, { useStoredLegForHeads: isRoot, headLegMap: metaHeadLegMap });
 
   const now = new Date();
   let baseDate = now;
