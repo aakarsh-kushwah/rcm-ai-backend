@@ -403,11 +403,29 @@ async function syncCurrentMonthJoiningAlerts(ownerId, monthKey = null) {
     const monthNames = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
     const monShort = monthNames[Math.max(0, Number(mm) - 1)] || "";
 
-    const nodes = await DownlineNode.findAll({
-      where: { root_buyer_id: owner },
-      attributes: ["buyer_id", "name", "parent_id", "leg_type", "level", "self_pv", "repurchase_amt", "is_baseline"],
-      raw: true
-    }).catch(() => []);
+    const sq = DownlineNode && DownlineNode.sequelize;
+    let nodes = [];
+    let usedTreeMembers = false;
+    if (sq) {
+      nodes = await sq.query(
+        `SELECT n.buyer_id, n.name, n.parent_id,
+                COALESCE(tm.leg, n.leg_type) AS leg_type,
+                COALESCE(tm.depth, n.level) AS level,
+                n.self_pv, n.repurchase_amt, n.is_baseline
+           FROM rcm_tree_members tm
+           INNER JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
+          WHERE tm.owner_id = :owner`,
+        { replacements: { owner }, type: sq.QueryTypes.SELECT }
+      ).catch(() => []);
+      usedTreeMembers = nodes.length > 0;
+    }
+    if (!nodes || nodes.length === 0) {
+      nodes = await DownlineNode.findAll({
+        where: { root_buyer_id: owner },
+        attributes: ["buyer_id", "name", "parent_id", "leg_type", "level", "self_pv", "repurchase_amt", "is_baseline"],
+        raw: true
+      }).catch(() => []);
+    }
     if (!nodes || nodes.length === 0) return 0;
 
     const nodeById = new Map();
@@ -419,11 +437,29 @@ async function syncCurrentMonthJoiningAlerts(ownerId, monthKey = null) {
     }
     if (ids.length === 0) return 0;
 
-    const idRows = await RcmIdentity.findAll({
-      where: { buyer_id: ids },
-      attributes: ["buyer_id", "name", "sponsor_id", "sponsor_name", "join_date", "district"],
-      raw: true
-    }).catch(() => []);
+    let idRows = [];
+    if (usedTreeMembers && sq) {
+      idRows = await sq.query(
+        `SELECT i.buyer_id, i.name, i.sponsor_id, i.sponsor_name, i.join_date, i.district
+           FROM rcm_tree_members tm
+           INNER JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
+           INNER JOIN rcm_identities i ON i.buyer_id = tm.buyer_id
+          WHERE tm.owner_id = :owner
+            AND tm.buyer_id <> :owner
+            AND (n.is_baseline = 0 OR CAST(i.join_date AS CHAR) LIKE :yearLike)`,
+        { replacements: { owner, yearLike: `%${yyyy}%` }, type: sq.QueryTypes.SELECT }
+      ).catch(() => []);
+    } else {
+      for (let i = 0; i < ids.length; i += 500) {
+        const slice = ids.slice(i, i + 500);
+        const chunk = await RcmIdentity.findAll({
+          where: { buyer_id: slice },
+          attributes: ["buyer_id", "name", "sponsor_id", "sponsor_name", "join_date", "district"],
+          raw: true
+        }).catch(() => []);
+        if (chunk.length) idRows.push(...chunk);
+      }
+    }
 
     let createdCount = 0;
     for (const idr of idRows) {

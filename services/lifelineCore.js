@@ -2274,14 +2274,19 @@ async function getAvailableMonthKeys(rootId, historyRows = []) {
   try {
     const snapDesc = await getSnapshotDesc();
     if (snapDesc && snapDesc.month_key) {
-      const hasRootCol = Boolean(snapDesc.root_buyer_id);
       const rows = await select(
-        `SELECT DISTINCT month_key
-           FROM rcm_member_monthly_snapshots
-          WHERE 1=1
-            ${hasRootCol ? 'AND root_buyer_id = :rootId' : ''}
-          ORDER BY month_key DESC
-          LIMIT 24`,
+        `SELECT DISTINCT month_key FROM (
+           SELECT s.month_key
+             FROM rcm_member_monthly_snapshots s
+            WHERE s.buyer_id = :rootId
+           UNION ALL
+           SELECT DISTINCT s.month_key
+             FROM rcm_tree_members tm
+             INNER JOIN rcm_member_monthly_snapshots s ON s.buyer_id = tm.buyer_id
+            WHERE tm.owner_id = :rootId
+         ) snap_months
+         ORDER BY month_key DESC
+         LIMIT 24`,
         { rootId: Number(rootId) }
       ).catch(() => []);
       for (const r of rows) {
@@ -2315,10 +2320,16 @@ async function loadHistoricalMonthData(rootId, monthKey) {
         : 'id';
 
   const snapRows = await select(
-    `SELECT * FROM rcm_member_monthly_snapshots
-     WHERE month_key IN (:cleanKey, :dashedKey)
-       ${hasRootCol ? 'AND root_buyer_id = :rootId' : ''}
-     ORDER BY \`${orderCol}\` DESC
+    `SELECT s.* FROM rcm_member_monthly_snapshots s
+     WHERE s.month_key IN (:cleanKey, :dashedKey)
+       AND (
+         s.buyer_id = :rootId
+         OR EXISTS (
+           SELECT 1 FROM rcm_tree_members tm
+            WHERE tm.owner_id = :rootId AND tm.buyer_id = s.buyer_id
+         )
+       )
+     ORDER BY s.\`${orderCol}\` DESC
      LIMIT 1000`,
     { cleanKey, dashedKey, rootId: Number(rootId) }
   ).catch(() => []);
@@ -2422,7 +2433,7 @@ async function buildSubtreeOverview({
   const rootIsActivePurchaser = Boolean(
     rootNode && !isNodeTerminatedStrict(rootNode) && (rootNode.pv > 0 || rootNode.repurchase_amt > 0 || selfPv > 0)
   );
-  const treeActivePurchasers = totals.active + (rootIsActivePurchaser ? 1 : 0);
+  /* option-a-downline-only */ const treeActivePurchasers = totals.active;
 
   const liveCounts = activeLive.exists && activeLive.counts ? activeLive.counts : null;
   const hasTreeData = totals.members > 0;

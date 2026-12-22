@@ -1038,8 +1038,32 @@ function extractPv(obj) {
 }
 
 // rethrow=true is used by the batched writer so failed writes are counted (and the run can't end falsely VERIFIED).
+function isPlaceholderAssociateName(val) {
+  const s = String(val || '').trim();
+  return !s || /^Associate\s*#/i.test(s);
+}
+
 async function safeUpsert(model, payload, label, { rethrow = false } = {}) {
   if (!model || !model.upsert) return;
+  if (model === DownlineNode && payload?.buyer_id && isPlaceholderAssociateName(payload.name) && sequelize) {
+    try {
+      const [found] = await sequelize.query(
+        'SELECT name FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+        { replacements: { id: String(payload.buyer_id) } }
+      );
+      let bestName = found && found[0] ? String(found[0].name || '').trim() : '';
+      if (isPlaceholderAssociateName(bestName)) {
+        const [idFound] = await sequelize.query(
+          'SELECT name FROM rcm_identities WHERE buyer_id = :id LIMIT 1',
+          { replacements: { id: String(payload.buyer_id) } }
+        ).catch(() => [[]]);
+        bestName = idFound && idFound[0] ? String(idFound[0].name || '').trim() : '';
+      }
+      if (bestName && !isPlaceholderAssociateName(bestName)) {
+        payload = { ...payload, name: bestName };
+      }
+    } catch (_) {}
+  }
   try {
     await dbRetry(() => model.upsert(payload), 3, 250);
     if (
@@ -1178,13 +1202,15 @@ async function persistParsedNode(parsed, parentId, level, rootId, monthKey, disc
 
   if (preserveLivePv && DownlineNode && typeof DownlineNode.update === 'function') {
     const structuralUpdate = {
-      name: parsed.name,
       status: parsed.status,
       terminated: parsed.status === 0 ? 1 : 0,
       level: level || 0,
       kyc_status: parsed.kycStatus || 'A',
       last_synced_at: new Date()
     };
+    if (!isPlaceholderAssociateName(parsed.name)) {
+      structuralUpdate.name = String(parsed.name).trim();
+    }
     if (parentId) {
       structuralUpdate.parent_id = String(parentId);
       structuralUpdate.parent_dist_no = String(parentId);
@@ -1640,21 +1666,21 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
     await safeUpsert(DownlineNode, payload, `DownlineNode leg ${leg.distno}`);
   }
 
-  await safeUpsert(MemberMonthlySnapshot, {
+  const rootSnapPayload = {
     buyer_id: String(buyerId),
     month_key: currentMonthKey,
-    month: currentMonth,
-    year: currentYear,
-    associate_name: associateName,
-    pin_level: pinLevel,
+    curr_pin: pinLevel ? String(pinLevel).slice(0, 60) : null,
     pv: round2(selfPvCurrent),
     self_pv: round2(selfPvCurrent),
-    total_pv: round2(totalPvCurrent),
     total_group_pv: round2(totalPvCurrent),
     repurchase_amt: selfPvCurrent > 0 ? round2(rootAmounts.repurchaseAmt) : 0,
     status: profile.terminated ? 0 : 1,
-    last_synced_at: new Date()
-  }, 'MemberMonthlySnapshot current');
+    snapshotted_at: new Date()
+  };
+  if (!isPlaceholderAssociateName(associateName)) {
+    rootSnapPayload.name = String(associateName).trim().slice(0, 100);
+  }
+  await safeUpsert(MemberMonthlySnapshot, rootSnapPayload, 'MemberMonthlySnapshot current');
 
   await upsertTurnoverHistorySafe({
     buyerId,
@@ -1749,7 +1775,7 @@ async function refreshBuyerCount(ownerId, monthKey) {
       () =>
         sequelize.query(
           `UPDATE rcm_sync_state
-              SET buyers = (SELECT COUNT(*) FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk),
+              SET buyers = (SELECT COUNT(*) FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk AND buyer_id <> :owner),
                   updated_at = :now
             WHERE owner_id = :owner AND month_key = :mk`,
           { replacements: { owner: Number(ownerId), mk: String(monthKey), now: new Date() } }
@@ -1775,7 +1801,7 @@ async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranch
           await sequelize.query(
             `UPDATE rcm_downline_nodes d JOIN rcm_downline_nodes a ON a.buyer_id = :id
                 SET d.self_pv = 0, d.current_pv = 0, d.total_group_pv = 0
-              WHERE a.lft IS NOT NULL AND d.root_buyer_id = :owner AND d.lft BETWEEN a.lft AND a.rgt`,
+              WHERE a.lft IS NOT NULL AND a.rgt >= a.lft AND d.lft BETWEEN a.lft AND a.rgt AND (a.buyer_id = :owner OR EXISTS (SELECT 1 FROM rcm_tree_members tm WHERE tm.owner_id = :owner AND tm.buyer_id = a.buyer_id))`,
             { replacements: { id, owner }, transaction: t }
           );
         }
@@ -2028,6 +2054,50 @@ async function runSkeletonSync({
     nodeBatchMap.clear();
     lastNodeFlushMs = Date.now();
 
+    const phNameLookupIds = [...new Set(
+      entries
+        .filter((r) => Object.prototype.hasOwnProperty.call(r, 'name') && isPlaceholderAssociateName(r.name))
+        .map((r) => String(r.buyer_id || '').trim())
+        .filter(Boolean)
+    )];
+    if (phNameLookupIds.length > 0 && sequelize) {
+      const dbNameMap = new Map();
+      const existsInDb = new Set();
+      try {
+        const existingRows = await sequelize.query(
+          'SELECT buyer_id, name FROM rcm_downline_nodes WHERE buyer_id IN (:ids)',
+          { replacements: { ids: phNameLookupIds }, type: sequelize.QueryTypes.SELECT }
+        ).catch(() => []);
+        for (const er of (Array.isArray(existingRows) ? existingRows : [])) {
+          const idKey = String(er.buyer_id || '').trim();
+          existsInDb.add(idKey);
+          const n = String(er.name || '').trim();
+          if (n && !isPlaceholderAssociateName(n)) dbNameMap.set(idKey, n);
+        }
+        const stillMissing = phNameLookupIds.filter((id) => !dbNameMap.has(id));
+        if (stillMissing.length > 0) {
+          const idRows = await sequelize.query(
+            'SELECT buyer_id, name FROM rcm_identities WHERE buyer_id IN (:ids)',
+            { replacements: { ids: stillMissing }, type: sequelize.QueryTypes.SELECT }
+          ).catch(() => []);
+          for (const ir of (Array.isArray(idRows) ? idRows : [])) {
+            const idKey = String(ir.buyer_id || '').trim();
+            const n = String(ir.name || '').trim();
+            if (n && !isPlaceholderAssociateName(n)) dbNameMap.set(idKey, n);
+          }
+        }
+      } catch (_) {}
+      for (const r of entries) {
+        if (!Object.prototype.hasOwnProperty.call(r, 'name') || !isPlaceholderAssociateName(r.name)) continue;
+        const idKey = String(r.buyer_id || '').trim();
+        if (dbNameMap.has(idKey)) {
+          r.name = dbNameMap.get(idKey);
+        } else if (existsInDb.has(idKey)) {
+          delete r.name;
+        }
+      }
+    }
+
     const rawAttrs = DownlineNode && DownlineNode.rawAttributes ? DownlineNode.rawAttributes : null;
     const groups = new Map();
     for (const row of entries) {
@@ -2091,7 +2161,11 @@ async function runSkeletonSync({
       delete payload.parent_dist_no;
     }
     const prevQueued = nodeBatchMap.get(payload.buyer_id);
-    nodeBatchMap.set(payload.buyer_id, prevQueued ? { ...prevQueued, ...payload } : payload);
+    const mergedPayload = prevQueued ? { ...prevQueued, ...payload } : payload;
+    if (prevQueued && !isPlaceholderAssociateName(prevQueued.name) && isPlaceholderAssociateName(payload.name)) {
+      mergedPayload.name = prevQueued.name;
+    }
+    nodeBatchMap.set(payload.buyer_id, mergedPayload);
     if (nodeBatchMap.size >= NODE_BATCH_SIZE || (Date.now() - lastNodeFlushMs) >= NODE_BATCH_MS) {
       await flushNodeBatch(false);
     }
@@ -2515,18 +2589,22 @@ async function runSkeletonSync({
     await writer.add(() =>
       safeUpsert(
         MemberMonthlySnapshot,
-        {
-          buyer_id: String(item.id),
-          month_key: monthKey,
-          month: m,
-          year: y,
-          associate_name: info.name || item.name || existingName || `Associate #${item.id}`,
-          pv: finalPv,
-          self_pv: finalPv,
-          repurchase_amt: round2(info.amt),
-          status: dbStatus,
-          last_synced_at: new Date()
-        },
+        (() => {
+          const snapName = info.name || item.name || existingName || '';
+          const payload = {
+            buyer_id: String(item.id),
+            month_key: monthKey,
+            pv: finalPv,
+            self_pv: finalPv,
+            repurchase_amt: round2(info.amt),
+            status: dbStatus,
+            snapshotted_at: new Date()
+          };
+          if (!isPlaceholderAssociateName(snapName)) {
+            payload.name = String(snapName).trim().slice(0, 100);
+          }
+          return payload;
+        })(),
         `MemberMonthlySnapshot ${item.id}`,
         { rethrow: true }
       )
@@ -2593,7 +2671,7 @@ async function runSkeletonSync({
             ownerId: root,
             monthKey,
             rows: slice,
-            deleteStale: i === 0 && isExactVerified && !useDeltaCheckpoints && allViewList.length <= MAX_VIEW_ROWS
+            deleteStale: i === 0 && isExactVerified && !useDeltaCheckpoints && allViewList.length <= CHUNK
           });
           await yieldLoop();
         }

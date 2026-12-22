@@ -334,28 +334,24 @@ function getOwnerTreeScope(rootId, schema, force) {
     60 * 1000,
     () =>
       runReport(async (sq) => {
-        if (!schema.hasLftRgt) return { kind: 'cte', lft: null, rgt: null, legs: [] };
-
-        const [rootRows, directRows] = await Promise.all([
-          qs(sq, 'SELECT buyer_id, lft, rgt FROM rcm_downline_nodes WHERE buyer_id = :r LIMIT 1', {
-            r: Number(rootId)
-          }),
+        const [metaRows, directRows] = await Promise.all([
           qs(
             sq,
-            `SELECT buyer_id, ${schema.nameCol ? `${schema.nameCol} AS node_name,` : ''} leg_type, lft, rgt, total_group_pv
+            `SELECT owner_id, member_count, leg_source, leg_heads, reconciled_at
+               FROM rcm_tree_meta
+              WHERE owner_id = :r
+              LIMIT 1`,
+            { r: Number(rootId) }
+          ).catch(() => []),
+          qs(
+            sq,
+            `SELECT buyer_id, ${schema.nameCol ? `${schema.nameCol} AS node_name,` : ''} leg_type, ${schema.hasLftRgt ? 'lft, rgt,' : 'NULL AS lft, NULL AS rgt,'} total_group_pv
                FROM rcm_downline_nodes
               WHERE parent_id = :rStr
               ORDER BY COALESCE(total_group_pv, 0) DESC, buyer_id ASC`,
             { rStr: String(rootId) }
           )
         ]);
-
-        const root = rootRows[0];
-        const rootLft = root && root.lft !== null ? Number(root.lft) : null;
-        const rootRgt = root && root.rgt !== null ? Number(root.rgt) : null;
-        const allKidsHaveBounds =
-          directRows.length > 0 &&
-          directRows.every((d) => d.lft !== null && d.rgt !== null && Number(d.rgt) >= Number(d.lft));
 
         // Preserve stored leg_type only if every direct child has a distinct valid single letter
         const storedLetters = directRows.map((d) => normLeg(d.leg_type));
@@ -371,6 +367,59 @@ function getOwnerTreeScope(rootId, schema, force) {
           lft: d.lft !== null ? Number(d.lft) : null,
           rgt: d.rgt !== null ? Number(d.rgt) : null
         }));
+
+        const metaRow = metaRows[0] || null;
+        if (metaRow && metaRow.reconciled_at) {
+          let tmLegs = legs;
+          if (metaRow.leg_heads) {
+            try {
+              const parsedHeads = typeof metaRow.leg_heads === 'string' ? JSON.parse(metaRow.leg_heads) : metaRow.leg_heads;
+              if (parsedHeads && typeof parsedHeads === 'object' && !Array.isArray(parsedHeads)) {
+                const directById = new Map(directRows.map((d) => [Number(d.buyer_id), d]));
+                const built = [];
+                for (const [rawLetter, rawVal] of Object.entries(parsedHeads)) {
+                  const letter = normLeg(rawLetter);
+                  const headId = Number(rawVal && typeof rawVal === 'object' ? (rawVal.buyer_id || rawVal.headId || rawVal.id) : rawVal);
+                  if (!letter || !Number.isFinite(headId) || headId <= 0) continue;
+                  const d = directById.get(headId);
+                  built.push({
+                    letter,
+                    headId,
+                    headName: d ? (d.node_name || null) : null,
+                    lft: d && d.lft !== null ? Number(d.lft) : null,
+                    rgt: d && d.rgt !== null ? Number(d.rgt) : null
+                  });
+                }
+                if (built.length > 0) {
+                  built.sort((a, b) => a.letter.localeCompare(b.letter));
+                  tmLegs = built;
+                }
+              }
+            } catch (_) {}
+          }
+          return {
+            kind: 'tm',
+            lft: null,
+            rgt: null,
+            legs: tmLegs,
+            memberCount: Number(metaRow.member_count || 0),
+            legSource: metaRow.leg_source || null
+          };
+        }
+
+        if (!schema.hasLftRgt) return { kind: 'cte', lft: null, rgt: null, legs };
+
+        const rootRows = await qs(
+          sq,
+          'SELECT buyer_id, lft, rgt FROM rcm_downline_nodes WHERE buyer_id = :r LIMIT 1',
+          { r: Number(rootId) }
+        );
+        const root = rootRows[0];
+        const rootLft = root && root.lft !== null ? Number(root.lft) : null;
+        const rootRgt = root && root.rgt !== null ? Number(root.rgt) : null;
+        const allKidsHaveBounds =
+          directRows.length > 0 &&
+          directRows.every((d) => d.lft !== null && d.rgt !== null && Number(d.rgt) >= Number(d.lft));
 
         if (rootLft !== null && rootRgt !== null && rootRgt >= rootLft && (directRows.length === 0 || allKidsHaveBounds)) {
           return { kind: 'lft', lft: rootLft, rgt: rootRgt, legs };
@@ -427,7 +476,18 @@ function buildScope(ctx, { leg = '', needIdentity = false } = {}) {
   let prefix = '';
   let from;
 
-  if (ctx.kind === 'lft') {
+  if (ctx.kind === 'tm') {
+    from = 'rcm_tree_members tm INNER JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id';
+    where.push('tm.owner_id = :rootId', 'n.buyer_id <> :rootId');
+    if (leg && leg !== 'ALL') {
+      if (leg === 'OTHER') {
+        where.push("(tm.leg IS NULL OR TRIM(tm.leg) = '' OR tm.leg = 'OTHER')");
+      } else {
+        where.push('tm.leg = :legTm');
+        params.legTm = leg;
+      }
+    }
+  } else if (ctx.kind === 'lft') {
     from = 'rcm_downline_nodes n';
     if (leg && leg !== 'ALL') {
       const targetLeg = ctx.treeScope.legs.find((l) => l.letter === leg);
@@ -518,7 +578,9 @@ function getBucketCounts(ctx) {
           const nonActive = nonActivePred(pv);
 
           let legExpr = 'n.leg_type';
-          if (ctx.kind === 'lft' && ctx.treeScope.legs.length > 0) {
+          if (ctx.kind === 'tm') {
+            legExpr = 'tm.leg';
+          } else if (ctx.kind === 'lft' && ctx.treeScope.legs.length > 0) {
             const parts = ctx.treeScope.legs.map((l, idx) => {
               scope.params[`lf${idx}`] = l.lft;
               scope.params[`rg${idx}`] = l.rgt;
@@ -554,13 +616,17 @@ function nodeSelectCols(ctx, scope) {
   const cols = [
     'n.buyer_id AS buyer_id',
     'n.parent_id AS parent_id',
-    'n.leg_type AS leg_type',
+    ctx.kind === 'tm' ? 'tm.leg AS leg_type' : 'n.leg_type AS leg_type',
     'n.status AS status',
     `COALESCE(${scope.pv}, 0) AS sel_pv`
   ];
   if (ctx.schema.hasLftRgt) cols.push('n.lft AS node_lft');
   if (ctx.schema.nameCol) cols.push(`n.${ctx.schema.nameCol} AS node_name`);
-  if (ctx.schema.depthCol) cols.push(`n.${ctx.schema.depthCol} AS depth`);
+  if (ctx.kind === 'tm') {
+    cols.push('tm.depth AS depth');
+  } else if (ctx.schema.depthCol) {
+    cols.push(`n.${ctx.schema.depthCol} AS depth`);
+  }
   if (ctx.schema.kycCol) cols.push(`n.${ctx.schema.kycCol} AS node_kyc`);
   if (ctx.isCurrent) {
     cols.push(`${ctx.schema.nodeAmtExpr} AS sel_amt`);
@@ -1006,42 +1072,51 @@ async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilt
     getAvailableMonthKeysFast(rootId, ctx.currentKey, force)
   ]);
 
-  const bundle = await runReport(
-    async (sq) => {
-      const scope = buildScope(ctx);
-      const activeRows = await qs(
+  /* phase5-ap-pool-fix */
+  /* phase5-selectreport-fix */
+  const rowCap = Math.min(Math.max((Number(limit) || 250) * 4, 500), 5000);
+  const scope = buildScope(ctx);
+  const [activeRows, viewRows, selfNodeRows] = await Promise.all([
+    runReport(
+      (sq) => qs(
         sq,
         `${scope.prefix}
          SELECT ${nodeSelectCols(ctx, scope)}
            FROM ${scope.from}
           WHERE ${[...scope.where, `(${bucketPred('active', scope.pv)})`].join(' AND ')}
           ORDER BY ${scope.pv} DESC, n.buyer_id ASC
-          LIMIT 25000`,
+          LIMIT ${rowCap}`,
         scope.params
-      );
-      const viewRows = await qs(
+      ),
+      { timeoutMs: 6000 }
+    ),
+    runReport(
+      (sq) => qs(
         sq,
         `SELECT buyer_id, amt, amt_known, purchase_count, prev_pv, last_added_pv,
                 first_purchase_at, last_purchase_at, reactivated, self_pv
            FROM rcm_active_view
           WHERE owner_id = :o AND month_key = :mk
-          LIMIT 25000`,
+          LIMIT ${rowCap}`,
         { o: ctx.rootId, mk: ctx.mk }
-      );
-      const selfNodeRows = ctx.isCurrent
-        ? await qs(
+      ),
+      { timeoutMs: 4000 }
+    ),
+    ctx.isCurrent
+      ? runReport(
+          (sq) => qs(
             sq,
             `SELECT n.buyer_id AS buyer_id, n.parent_id AS parent_id, n.self_pv AS sel_pv,
                     ${ctx.schema.nodeAmtExpr} AS sel_amt
                ${ctx.schema.nameCol ? `, n.${ctx.schema.nameCol} AS node_name` : ''}
                FROM rcm_downline_nodes n WHERE n.buyer_id = :rootId LIMIT 1`,
             { rootId: ctx.rootId }
-          )
-        : [];
-      return { activeRows, viewRows, selfNodeRows };
-    },
-    { timeoutMs: 8000 }
-  );
+          ),
+          { timeoutMs: 3000 }
+        )
+      : Promise.resolve([])
+  ]);
+  const bundle = { activeRows, viewRows, selfNodeRows };
 
   const viewMap = new Map(bundle.viewRows.map((r) => [Number(r.buyer_id), r]));
   const rootNum = ctx.rootId;
@@ -1151,7 +1226,7 @@ async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilt
     isViewingPastMonth: !ctx.isCurrent,
     hasSnapshotData: downline.length > 0 || bundle.viewRows.length > 0,
     availableMonthKeys: availKeys,
-    totalActivePurchasers: downline.length + (selfPurchaser ? 1 : 0),
+    /* option-a-downline-only */ totalActivePurchasers: downline.length,
     downlineActivePurchasers: downline.length,
     totalInactiveMembers: counts.totals.inactive,
     totalTerminatedMembers: counts.totals.terminated,
@@ -1181,7 +1256,7 @@ exports.getActivePurchasers = async (req, res) => {
     const cacheKey = `ap:v3:${rootId}:${requestedMonthKey || 'cur'}:${legFilter || 'ALL'}:${limit}`;
     const payload = await coalesce(
       cacheKey,
-      20 * 1000,
+      60 * 1000,
       () => buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilter, limit, force }),
       { shared: false, force }
     );

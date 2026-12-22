@@ -522,22 +522,14 @@ exports.getLifelinesOverview = async (req, res) => {
             const _seq = require('../models').sequelize;
             if (_seq) {
               _seq.query(
-                `UPDATE rcm_sync_state
-                 SET total_members = :totalMembers,
-                     buyers = :buyers,
-                     inactive_members = :inactive,
-                     terminated_members = :terminated,
-                     macro_pv = GREATEST(COALESCE(macro_pv, 0), :macroPv),
+                /* phase3-overview-sync-guard: canonical counts owned by rcmActiveView/rcmGroupScraper */ `UPDATE rcm_sync_state
+                 SET macro_pv = GREATEST(COALESCE(macro_pv, 0), :macroPv),
                      updated_at = NOW()
                  WHERE owner_id = :id AND month_key = :mk`,
                 {
                   replacements: {
                     id: Number(rootId),
                     mk: _mk,
-                    totalMembers: _totMembers,
-                    buyers: _totBuyers,
-                    inactive: _totInactive,
-                    terminated: _totTerm,
                     macroPv: _totPv
                   }
                 }

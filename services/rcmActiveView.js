@@ -283,7 +283,7 @@ function invalidateReportCaches(ownerId, { force = false } = {}) {
   if (!force && now - (lastReportInvalidateAt.get(key) || 0) < 2000) return;
   lastReportInvalidateAt.set(key, now);
   if (lastReportInvalidateAt.size > 5000) lastReportInvalidateAt.clear();
-  for (const prefix of [`cnt:v2:${key}:`, `ap:v2:${key}:`, `aq|${key}|`, `mem:v1:${key}`]) {
+  for (const prefix of [`scope:v3:${key}`, `cnt:v3:${key}:`, `ap:v3:${key}:`, `cnt:v2:${key}:`, `ap:v2:${key}:`, `aq|${key}|`, `mem:v1:${key}`]) {
     dbx.invalidateCoalesce(prefix);
   }
 }
