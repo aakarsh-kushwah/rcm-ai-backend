@@ -1074,7 +1074,8 @@ async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilt
 
   /* phase5-ap-pool-fix */
   /* phase5-selectreport-fix */
-  const rowCap = Math.min(Math.max((Number(limit) || 250) * 4, 500), 5000);
+  // Keep full active set (up to 5000) so small ?limit= values never truncate totals/byLeg/new-vs-repeat counts.
+  const rowCap = 5000;
   const scope = buildScope(ctx);
   const [activeRows, viewRows, selfNodeRows] = await Promise.all([
     runReport(

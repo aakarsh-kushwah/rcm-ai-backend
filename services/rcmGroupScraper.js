@@ -1302,11 +1302,13 @@ async function fetchPvChildren(session, distNo, month, year) {
   const seen = new Set(); // dedupe: overlapping pages during live changes would inflate kidsSum
   let page = 1;
   let total = null;
+  let lastRowsLen = 0;
 
   for (;;) {
     const url = `${ECOM_BASE}/user/business-info/your-purchase-volume/all/${page}/${PV_PAGE_SIZE}?distno=${distNo}&month=${month}&year=${year}`;
     const res = await getWithRetry(session, url, `pv-list ${distNo} p${page}`);
     const rows = extractPurchaseVolumeList(res);
+    lastRowsLen = rows.length;
     const t = res.data?.data?.totalCount;
     if (t !== undefined && t !== null && !Number.isNaN(Number(t))) total = Number(t);
 
@@ -1330,6 +1332,11 @@ async function fetchPvChildren(session, distNo, month, year) {
     page += 1;
     if (page > MAX_PV_PAGES) break;
   }
+  const isComplete =
+    out.length > 0 &&
+    page <= MAX_PV_PAGES &&
+    (total !== null ? out.length >= total : lastRowsLen < PV_PAGE_SIZE);
+  Object.defineProperty(out, '_complete', { value: isComplete, enumerable: false });
   return out;
 }
 
@@ -1786,12 +1793,13 @@ async function refreshBuyerCount(ownerId, monthKey) {
   } catch {}
 }
 
-async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranchIds = [] }) {
+async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranchIds = [], vanishedProvisionalIds = [] }) {
   if (!sequelize) return;
   const owner = Number(root);
   const mk = String(monthKey);
   const stale = [...new Set(staleIds.map(String))];
   const zeroed = [...new Set(zeroedBranchIds.map(String))];
+  const vanishedProv = [...new Set(vanishedProvisionalIds.map(String))];
 
   await dbRetry(
     () =>
@@ -1810,6 +1818,18 @@ async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranch
           const ids = stale.slice(i, i + 300);
           await sequelize.query(
             'UPDATE rcm_downline_nodes SET self_pv = 0, current_pv = 0 WHERE buyer_id IN (:ids) AND month_key = :mk',
+            { replacements: { ids, mk }, transaction: t }
+          );
+          await sequelize.query(
+            'DELETE FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk AND buyer_id IN (:ids)',
+            { replacements: { owner, mk, ids }, transaction: t }
+          );
+        }
+        // 2b) vanished 10-digit provisional ids (KYC converted to 8-digit or removed): zero PV + deactivate
+        for (let i = 0; i < vanishedProv.length; i += 300) {
+          const ids = vanishedProv.slice(i, i + 300);
+          await sequelize.query(
+            'UPDATE rcm_downline_nodes SET self_pv = 0, current_pv = 0, total_group_pv = 0, status = 0 WHERE buyer_id IN (:ids) AND month_key = :mk',
             { replacements: { ids, mk }, transaction: t }
           );
           await sequelize.query(
@@ -1912,6 +1932,7 @@ async function runSkeletonSync({
   const viewRows = new Map();
   const failed = [];
   const staleBuyerIds = new Set();
+  const vanishedProvisionalIds = new Set();
   const zeroedBranches = [];
   const deltaNodeIds = new Set();
   let aborted = false;
@@ -1972,20 +1993,36 @@ async function runSkeletonSync({
     }
   };
 
-  // Scoped to THIS owner's subtree only (the old query also pulled every buyer with PV from all owners).
+  // Scoped to THIS owner's subtree via rcm_tree_members (fallback to root_buyer_id if tree_members empty).
   const prevNodeMap = new Map();
+  const prevProvKidsByParent = new Map();
   if (sequelize && isCurrentMonth) {
     try {
-      const [prevRows] = await sequelize.query(
-        `SELECT buyer_id, self_pv, total_group_pv, repurchase_amt, parent_id, leg_type, level, name, status, root_buyer_id
-           FROM rcm_downline_nodes
-          WHERE month_key = :monthKey AND root_buyer_id = :root
+      let [prevRows] = await sequelize.query(
+        `SELECT n.buyer_id, n.self_pv, n.total_group_pv, n.repurchase_amt, n.parent_id, n.leg_type, n.level, n.name, n.status, n.root_buyer_id
+           FROM (
+             SELECT :root AS buyer_id
+             UNION
+             SELECT tm.buyer_id FROM rcm_tree_members tm WHERE tm.owner_id = :root
+           ) s
+           JOIN rcm_downline_nodes n ON n.buyer_id = s.buyer_id
+          WHERE n.month_key = :monthKey
           LIMIT :cap`,
         { replacements: { root: Number(root), monthKey, cap: MAX_NESTED_SET_NODES } }
-      );
+      ).catch(() => [[]]);
+      if (!prevRows || prevRows.length <= 1) {
+        [prevRows] = await sequelize.query(
+          `SELECT buyer_id, self_pv, total_group_pv, repurchase_amt, parent_id, leg_type, level, name, status, root_buyer_id
+             FROM rcm_downline_nodes
+            WHERE month_key = :monthKey AND root_buyer_id = :root
+            LIMIT :cap`,
+          { replacements: { root: Number(root), monthKey, cap: MAX_NESTED_SET_NODES } }
+        ).catch(() => [[]]);
+      }
       let n = 0;
       for (const r of prevRows || []) {
-        prevNodeMap.set(String(r.buyer_id), {
+        const bid = String(r.buyer_id);
+        const rec = {
           selfPv: parseNum(r.self_pv),
           groupPv: parseNum(r.total_group_pv),
           amt: parseNum(r.repurchase_amt),
@@ -1995,7 +2032,13 @@ async function runSkeletonSync({
           name: r.name || '',
           status: r.status !== undefined && r.status !== null ? Number(r.status) : 1,
           rootBuyerId: r.root_buyer_id ? Number(r.root_buyer_id) : null
-        });
+        };
+        prevNodeMap.set(bid, rec);
+        if (rec.parentId && /^\d{10}$/.test(bid)) {
+          let list = prevProvKidsByParent.get(rec.parentId);
+          if (!list) { list = []; prevProvKidsByParent.set(rec.parentId, list); }
+          list.push({ id: bid, name: rec.name, selfPv: rec.selfPv, groupPv: rec.groupPv, status: rec.status });
+        }
         if (++n % 1000 === 0) await yieldLoop();
       }
     } catch {}
@@ -2284,6 +2327,53 @@ async function runSkeletonSync({
 
     const kids = await fetchPvChildren(session, item.id, m, y);
     const kidsSum = kids.reduce((s, k) => s + k.groupPv, 0);
+
+    // Detect vanished 10-digit provisional IDs (KYC converted to 8-digit or removed)
+    if (isCurrentMonth && kids._complete === true && kids.length > 0) {
+      const prevProvList = prevProvKidsByParent.get(String(item.id));
+      if (prevProvList && prevProvList.length > 0) {
+        const liveKidIds = new Set(kids.map((k) => String(k.id)));
+        const missingProv = prevProvList.filter(
+          (p) => !liveKidIds.has(p.id) && (p.selfPv > MONEY_EPS || p.groupPv > MONEY_EPS || p.status === 1)
+        );
+        if (missingProv.length > 0) {
+          const normName = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          const livePermNames = new Set(
+            kids
+              .filter((k) => !/^\d{10}$/.test(String(k.id)) && k.name)
+              .map((k) => normName(k.name))
+              .filter((s) => s.length >= 5)
+          );
+          const matchedByName = [];
+          const unmatched = [];
+          for (const p of missingProv) {
+            const nn = normName(p.name);
+            if (nn.length >= 5 && livePermNames.has(nn)) matchedByName.push(p.id);
+            else unmatched.push(p);
+          }
+          const confirmedGone = [...matchedByName];
+          if (unmatched.length > 0 && kids.length <= 100) {
+            const confirmKids = await fetchPvChildren(session, item.id, m, y).catch((e) => {
+              if (e && e.message === 'SESSION_EXPIRED') throw e;
+              return null;
+            });
+            if (confirmKids && confirmKids._complete === true && confirmKids.length > 0) {
+              const confirmIds = new Set(confirmKids.map((k) => String(k.id)));
+              for (const u of unmatched) {
+                if (!confirmIds.has(u.id)) confirmedGone.push(u.id);
+              }
+            }
+          }
+          for (const vid of confirmedGone) {
+            if (!vanishedProvisionalIds.has(vid)) {
+              vanishedProvisionalIds.add(vid);
+              staleBuyerIds.add(vid);
+              console.log(`[PROVISIONAL AUTO-ZERO] owner=${root} parent=${item.id} vanished=${vid}`);
+            }
+          }
+        }
+      }
+    }
     let selfPv = round2(item.groupPv - kidsSum);
     if (selfPv < 0) selfPv = 0;
 
@@ -2658,7 +2748,11 @@ async function runSkeletonSync({
 
   const isExactVerified = Math.abs(sk.macroPv - sk.processedPv) <= MONEY_EPS && sk.amountsFailed === 0 && !aborted && !timedOut;
   sk.state = isExactVerified ? 'VERIFIED' : 'BOUNDED';
+  sk.timedOut = Boolean(timedOut);
   sk.finishedAt = new Date();
+  console.log(
+    `[SKELETON DONE] owner=${root} state=${sk.state} processed=${sk.processedPv} macro=${sk.macroPv} failed=${sk.amountsFailed} timedOut=${timedOut} aborted=${aborted} vanishedProv=${vanishedProvisionalIds.size} ckptUsed=${useDeltaCheckpoints} ms=${Date.now() - startedAtMs}`
+  );
 
   if (activeView) {
     try {
@@ -2683,14 +2777,31 @@ async function runSkeletonSync({
   }
 
   // Atomic finalize: purge zero-PV buyers and derive rcm_sync_state.buyers from rcm_active_view (same txn).
-  if (!aborted && !timedOut && isCurrentMonth) {
+  if (!aborted && isCurrentMonth && (!timedOut || vanishedProvisionalIds.size > 0)) {
     try {
-      await finalizeOwnerCounts({
-        root,
-        monthKey,
-        staleIds: [...staleBuyerIds],
-        zeroedBranchIds: zeroedBranches
-      });
+      if (!timedOut) {
+        await finalizeOwnerCounts({
+          root,
+          monthKey,
+          staleIds: [...staleBuyerIds],
+          zeroedBranchIds: zeroedBranches,
+          vanishedProvisionalIds: [...vanishedProvisionalIds]
+        });
+      } else if (sequelize) {
+        const ids = [...vanishedProvisionalIds];
+        for (let i = 0; i < ids.length; i += 300) {
+          const slice = ids.slice(i, i + 300);
+          await sequelize.query(
+            'UPDATE rcm_downline_nodes SET self_pv = 0, current_pv = 0, total_group_pv = 0, status = 0 WHERE buyer_id IN (:ids) AND month_key = :mk',
+            { replacements: { ids: slice, mk: monthKey } }
+          );
+          await sequelize.query(
+            'DELETE FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk AND buyer_id IN (:ids)',
+            { replacements: { owner: Number(root), mk: monthKey, ids: slice } }
+          );
+        }
+        await refreshBuyerCount(root, monthKey);
+      }
     } catch (err) {
       console.warn(`[FINALIZE COUNTS WARN] ${root}:`, err.message);
     }
@@ -3476,9 +3587,10 @@ function startBackgroundTreeCrawler({
         const activeAncestor = await findActiveAncestorCrawl(root);
         const coalescedToRunningUpline = Boolean(
           activeAncestor &&
-          activeAncestor.mode === 'FULL' &&
-          !hasMissingLegs &&
-          !hasLegChange &&
+          (
+            (activeAncestor.mode === 'FULL' && !hasMissingLegs && !hasLegChange) ||
+            (activeAncestor.mode === 'DELTA' && !hasMissingLegs)
+          ) &&
           forceFullCrawl !== true
         );
 
@@ -3541,7 +3653,7 @@ function startBackgroundTreeCrawler({
         const activeAncestorAfterSkeleton = await findActiveAncestorCrawl(root);
         const skipDueToAncestorFull = Boolean(
           activeAncestorAfterSkeleton &&
-          activeAncestorAfterSkeleton.mode === 'FULL' &&
+          (activeAncestorAfterSkeleton.mode === 'FULL' || activeAncestorAfterSkeleton.mode === 'DELTA') &&
           !hasMissingLegs &&
           !runFull
         );

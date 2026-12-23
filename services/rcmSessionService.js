@@ -583,7 +583,7 @@ async function bumpSessionCheckNow(buyerId) {
   if (!ok) return false;
   const seq = getSessionSequelize();
   await seq.query(
-    'UPDATE rcm_shared_sessions SET next_check_at = :now, last_active_at = :now WHERE buyer_id = :buyerId AND needs_relogin = 0',
+    'UPDATE rcm_shared_sessions SET next_check_at = :now, last_active_at = :now WHERE buyer_id = :buyerId AND needs_relogin IN (0, 1)',
     { replacements: { now: new Date(), buyerId: numId } }
   ).catch(() => {});
   return true;
@@ -594,30 +594,83 @@ async function getDueWatcherSessions(limit = 5) {
   if (!ok) return [];
   const seq = getSessionSequelize();
   const now = new Date();
-  const dormantCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
   const safeLim = Math.max(1, Math.min(20, Number(limit) || 5));
-  const [rows] = await seq.query(
-    `SELECT buyer_id, last_active_at, last_checked_at, last_macro_pv
-       FROM rcm_shared_sessions
-      WHERE needs_relogin = 0
-        AND expires_at > :now
-        AND last_active_at >= :dormantCutoff
-        AND (next_check_at IS NULL OR next_check_at <= :now)
-      ORDER BY COALESCE(next_check_at, saved_at) ASC
-      LIMIT ${safeLim}`,
-    { replacements: { now, dormantCutoff } }
-  ).catch(() => [[]]);
-  return Array.isArray(rows) ? rows : [];
+
+  try {
+    const [rows] = await seq.query(
+      `SELECT buyer_id, last_active_at, last_checked_at, last_macro_pv, needs_relogin, expires_at
+         FROM (
+           SELECT s.buyer_id,
+                  s.last_active_at,
+                  s.last_checked_at,
+                  s.last_macro_pv,
+                  s.needs_relogin,
+                  s.expires_at,
+                  COALESCE(s.next_check_at, s.saved_at) AS sort_at
+             FROM rcm_shared_sessions s
+            WHERE (s.next_check_at IS NULL OR s.next_check_at <= :now)
+              AND (
+                (s.needs_relogin = 0 AND s.expires_at > :now)
+                OR (
+                  s.needs_relogin IN (0, 1)
+                  AND EXISTS (
+                    SELECT 1 FROM rcm_lifeline_credentials c
+                     WHERE CAST(c.buyer_id AS UNSIGNED) = s.buyer_id
+                       AND c.password_enc IS NOT NULL
+                       AND c.password_enc <> ''
+                  )
+                )
+              )
+           UNION ALL
+           SELECT CAST(c.buyer_id AS UNSIGNED) AS buyer_id,
+                  COALESCE(MAX(c.last_used_at), MAX(c.updated_at), :now) AS last_active_at,
+                  NULL AS last_checked_at,
+                  0 AS last_macro_pv,
+                  1 AS needs_relogin,
+                  NULL AS expires_at,
+                  TIMESTAMP('1970-01-02 00:00:00') AS sort_at
+             FROM rcm_lifeline_credentials c
+            WHERE c.password_enc IS NOT NULL
+              AND c.password_enc <> ''
+              AND CAST(c.buyer_id AS UNSIGNED) > 0
+              AND NOT EXISTS (
+                SELECT 1 FROM rcm_shared_sessions s2
+                 WHERE s2.buyer_id = CAST(c.buyer_id AS UNSIGNED)
+              )
+            GROUP BY CAST(c.buyer_id AS UNSIGNED)
+         ) due
+        ORDER BY due.sort_at ASC
+        LIMIT ${safeLim}`,
+      { replacements: { now } }
+    );
+    return Array.isArray(rows) ? rows : [];
+  } catch (err) {
+    console.warn('[WATCHER QUEUE FALLBACK]:', err.message);
+    const dormantCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const [rows] = await seq.query(
+      `SELECT buyer_id, last_active_at, last_checked_at, last_macro_pv, needs_relogin, expires_at
+         FROM rcm_shared_sessions
+        WHERE needs_relogin = 0
+          AND expires_at > :now
+          AND last_active_at >= :dormantCutoff
+          AND (next_check_at IS NULL OR next_check_at <= :now)
+        ORDER BY COALESCE(next_check_at, saved_at) ASC
+        LIMIT ${safeLim}`,
+      { replacements: { now, dormantCutoff } }
+    ).catch(() => [[]]);
+    return Array.isArray(rows) ? rows : [];
+  }
 }
 
-async function updateWatcherSessionMeta(buyerId, { nextCheckAt, lastMacroPv, needsRelogin } = {}) {
+async function updateWatcherSessionMeta(buyerId, { nextCheckAt, lastMacroPv, needsRelogin, ensureRow } = {}) {
   const numId = Number(buyerId);
   if (!Number.isFinite(numId) || numId <= 0) return;
   const ok = await ensureSessionTable();
   if (!ok) return;
   const seq = getSessionSequelize();
+  const now = new Date();
   const sets = ['last_checked_at = :now'];
-  const replacements = { buyerId: numId, now: new Date() };
+  const replacements = { buyerId: numId, now };
   if (nextCheckAt) {
     sets.push('next_check_at = :nextCheckAt');
     replacements.nextCheckAt = nextCheckAt;
@@ -626,14 +679,36 @@ async function updateWatcherSessionMeta(buyerId, { nextCheckAt, lastMacroPv, nee
     sets.push('last_macro_pv = :lastMacroPv');
     replacements.lastMacroPv = lastMacroPv;
   }
+  let numericRelogin = null;
   if (typeof needsRelogin === 'boolean') {
+    numericRelogin = needsRelogin ? 1 : 0;
+  } else if (typeof needsRelogin === 'number' && (needsRelogin === 0 || needsRelogin === 1 || needsRelogin === 2)) {
+    numericRelogin = needsRelogin;
+  }
+  if (numericRelogin !== null) {
     sets.push('needs_relogin = :needsRelogin');
-    replacements.needsRelogin = needsRelogin ? 1 : 0;
+    replacements.needsRelogin = numericRelogin;
   }
   await seq.query(
     `UPDATE rcm_shared_sessions SET ${sets.join(', ')} WHERE buyer_id = :buyerId`,
     { replacements }
   ).catch(() => {});
+
+  if (ensureRow && numericRelogin !== null) {
+    await seq.query(
+      `INSERT IGNORE INTO rcm_shared_sessions
+         (buyer_id, payload_enc, last_active_at, next_check_at, needs_relogin, saved_at, expires_at)
+       VALUES (:buyerId, '', :now, :insNextCheck, :insNeedsRelogin, :now, :now)`,
+      {
+        replacements: {
+          buyerId: numId,
+          now,
+          insNextCheck: nextCheckAt || new Date(now.getTime() + 24 * 60 * 60 * 1000),
+          insNeedsRelogin: numericRelogin
+        }
+      }
+    ).catch(() => {});
+  }
 }
 
 async function saveSession(buyerIdOrSession, maybeSession) {
@@ -664,7 +739,7 @@ async function saveSession(buyerIdOrSession, maybeSession) {
 
     if (serialized.token) {
       writeDiskSession(bId, { ...serialized, savedAt: now });
-      saveDbSession(bId, { ...serialized, savedAt: now }).catch(() => {});
+      await saveDbSession(bId, { ...serialized, savedAt: now }).catch(() => {});
     }
 
     if (redisClient && typeof redisClient.set === 'function' && redisClient.status === 'ready') {
@@ -749,12 +824,15 @@ async function getSession(buyerId, opts = {}) {
   return null;
 }
 
-async function clearSession(buyerId) {
+async function clearSession(buyerId, opts = {}) {
   const bId = String(buyerId || '').trim();
   if (bId) {
     sessionCache.delete(bId);
     writeDiskSession(bId, null);
-    updateWatcherSessionMeta(bId, { needsRelogin: true }).catch(() => {});
+    if (!opts || !opts.skipMeta) {
+      const reloginCode = (opts && typeof opts.needsRelogin === 'number') ? opts.needsRelogin : true;
+      await updateWatcherSessionMeta(bId, { needsRelogin: reloginCode }).catch(() => {});
+    }
     try {
       if (redisClient && typeof redisClient.del === 'function' && redisClient.status === 'ready') {
         await redisClient.del(redisKey(bId)).catch(() => null);
