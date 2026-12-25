@@ -1804,8 +1804,35 @@ async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranch
   await dbRetry(
     () =>
       sequelize.transaction(async (t) => {
+        // [SHRINK-GUARD] Block mass-zero (>3% or >5 active buyers) from transient portal zeros
+        let allowDestructiveZero = true;
+        if (zeroed.length > 0 || stale.length > 0) {
+          const [curRows] = await sequelize.query(
+            'SELECT COUNT(*) AS cnt FROM rcm_active_view WHERE owner_id = :owner AND month_key = :mk',
+            { replacements: { owner, mk }, transaction: t }
+          );
+          const curActive = Number(curRows && curRows[0] ? curRows[0].cnt : 0);
+          let wouldDrop = stale.length;
+          if (zeroed.length > 0) {
+            const [brRows] = await sequelize.query(
+              `SELECT COUNT(DISTINCT av.buyer_id) AS cnt
+                 FROM rcm_active_view av
+                 JOIN rcm_downline_nodes d ON d.buyer_id = av.buyer_id
+                 JOIN rcm_downline_nodes a ON a.buyer_id IN (:zIds)
+                WHERE av.owner_id = :owner AND av.month_key = :mk
+                  AND a.lft IS NOT NULL AND a.rgt >= a.lft AND d.lft BETWEEN a.lft AND a.rgt`,
+              { replacements: { owner, mk, zIds: zeroed }, transaction: t }
+            );
+            wouldDrop += Number(brRows && brRows[0] ? brRows[0].cnt : 0);
+          }
+          const maxSafeDrop = Math.max(5, Math.floor(curActive * 0.03));
+          if (curActive > 0 && wouldDrop > maxSafeDrop) {
+            allowDestructiveZero = false;
+            console.warn(`[SHRINK-GUARD] Blocked mass-zero for owner=${owner} mk=${mk} (wouldDrop=${wouldDrop} > maxSafe=${maxSafeDrop} of ${curActive})`);
+          }
+        }
         // 1) whole branches whose group PV dropped to 0: zero the branch root and its subtree (needs lft/rgt)
-        for (const id of zeroed) {
+        for (const id of (allowDestructiveZero ? zeroed : [])) {
           await sequelize.query(
             `UPDATE rcm_downline_nodes d JOIN rcm_downline_nodes a ON a.buyer_id = :id
                 SET d.self_pv = 0, d.current_pv = 0, d.total_group_pv = 0
@@ -1814,7 +1841,7 @@ async function finalizeOwnerCounts({ root, monthKey, staleIds = [], zeroedBranch
           );
         }
         // 2) explicit stale ids: zero node + remove from view (chunked)
-        for (let i = 0; i < stale.length; i += 300) {
+        for (let i = 0; allowDestructiveZero && i < stale.length; i += 300) {
           const ids = stale.slice(i, i + 300);
           await sequelize.query(
             'UPDATE rcm_downline_nodes SET self_pv = 0, current_pv = 0 WHERE buyer_id IN (:ids) AND month_key = :mk',

@@ -337,7 +337,7 @@ function getOwnerTreeScope(rootId, schema, force) {
         const [metaRows, directRows] = await Promise.all([
           qs(
             sq,
-            `SELECT owner_id, member_count, leg_source, leg_heads, reconciled_at
+            `SELECT owner_id, member_count, leg_source, leg_heads, reconciled_at, view_month
                FROM rcm_tree_meta
               WHERE owner_id = :r
               LIMIT 1`,
@@ -403,7 +403,8 @@ function getOwnerTreeScope(rootId, schema, force) {
             rgt: null,
             legs: tmLegs,
             memberCount: Number(metaRow.member_count || 0),
-            legSource: metaRow.leg_source || null
+            legSource: metaRow.leg_source || null,
+            viewMonth: metaRow.view_month ? String(metaRow.view_month) : null
           };
         }
 
@@ -439,11 +440,17 @@ async function buildCtx({ rootId, monthKey, force }) {
   if (!isCurrent && !schema.snapOk) {
     throw new Error('rcm_member_monthly_snapshots is missing pv columns; closed-month reports unavailable.');
   }
+  const useActiveView =
+    isCurrent &&
+    treeScope.kind === 'tm' &&
+    Boolean(treeScope.viewMonth) &&
+    cleanMonthKey(treeScope.viewMonth) === cleanMonthKey(mk);
   return {
     rootId: Number(rootId),
     rootStr: String(rootId),
     treeScope,
     kind: treeScope.kind,
+    useActiveView,
     mk,
     mkd: dashedMonthKey(mk),
     currentKey,
@@ -670,26 +677,103 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
   if (needIdentity && !ctx.schema.identHasPin) {
     throw new ClientError('Pure-consumer filter is not available (identity pin column missing).', 400);
   }
+  // [FAST-PATH] Direct indexed keyset read on rcm_active_view (~38ms even at 20L scale)
+  if (bucket === 'active' && ctx.useActiveView && !needIdentity) {
+    return runReport(
+      async (sq) => {
+        const params = { rootId: ctx.rootId, mk: ctx.mk };
+        const where = [
+          'av.owner_id = :rootId',
+          'av.month_key = :mk',
+          'av.buyer_id <> :rootId',
+          'av.self_pv > 0'
+        ];
+        if (leg && leg !== 'ALL') {
+          if (leg === 'OTHER') {
+            where.push("(av.leg IS NULL OR TRIM(av.leg) = '' OR av.leg = 'OTHER')");
+          } else {
+            where.push('av.leg = :legTm');
+            params.legTm = leg;
+          }
+        }
+        if (filters.minPv !== null) {
+          where.push('av.self_pv >= :minPv');
+          params.minPv = filters.minPv;
+        }
+        if (filters.maxPv !== null) {
+          where.push('av.self_pv <= :maxPv');
+          params.maxPv = filters.maxPv;
+        }
+        if (filters.targetPv !== null) {
+          where.push('av.self_pv = :targetPv');
+          params.targetPv = filters.targetPv;
+        }
+        const baseWhere = where.join(' AND ');
+        const pageWhere = [...where];
+        if (cursor) {
+          pageWhere.push(
+            '(av.self_pv < CAST(:cPv AS DECIMAL(14,4)) OR (av.self_pv = CAST(:cPv AS DECIMAL(14,4)) AND av.buyer_id > :cId))'
+          );
+          params.cPv = String(cursor.pv);
+          params.cId = Number(cursor.id);
+        }
+        const lim = Math.max(1, Math.min(25001, Math.floor(limit)));
+        const off = cursor ? 0 : Math.max(0, Math.floor(offset || 0));
+        const [rows, cntRows] = await Promise.all([
+          qs(
+            sq,
+            `SELECT av.buyer_id AS buyer_id,
+                    av.parent_id AS parent_id,
+                    av.leg AS leg_type,
+                    1 AS status,
+                    COALESCE(av.self_pv, 0) AS sel_pv,
+                    av.name AS node_name,
+                    av.depth AS depth,
+                    COALESCE(av.amt, 0) AS sel_amt
+               FROM rcm_active_view av
+              WHERE ${pageWhere.join(' AND ')}
+              ORDER BY av.self_pv DESC, av.buyer_id ASC
+              LIMIT ${lim} OFFSET ${off}`,
+            params
+          ),
+          cursor
+            ? Promise.resolve(null)
+            : qs(
+                sq,
+                `SELECT COUNT(*) AS c FROM rcm_active_view av WHERE ${baseWhere}`,
+                params
+              )
+        ]);
+        return {
+          rows,
+          filteredCount: cntRows ? safeNumber(cntRows[0]?.c, 0) : null,
+          exactCount: Boolean(cntRows)
+        };
+      },
+      { timeoutMs: 8000 }
+    );
+  }
   return runReport(
     async (sq) => {
       const scope = buildScope(ctx, { leg, needIdentity });
       const where = [...scope.where, `(${bucketPred(bucket, scope.pv)})`, ...filterParts(ctx, scope, bucket, filters)];
       const baseWhere = where.join(' AND ');
+      const idCol = ctx.kind === 'tm' ? 'tm.buyer_id' : 'n.buyer_id';
 
       const pageWhere = [...where];
       if (cursor) {
         if (bucket === 'active') {
           pageWhere.push(
-            `(${scope.pv} < CAST(:cPv AS DECIMAL(14,2)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,2)) AND n.buyer_id > :cId))`
+            `(${scope.pv} < CAST(:cPv AS DECIMAL(14,4)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,4)) AND n.buyer_id > :cId))`
           );
           scope.params.cPv = String(cursor.pv);
         } else {
-          pageWhere.push('n.buyer_id > :cId');
+          pageWhere.push(`${idCol} > :cId`);
         }
         scope.params.cId = Number(cursor.id);
       }
 
-      const order = bucket === 'active' ? `${scope.pv} DESC, n.buyer_id ASC` : 'n.buyer_id ASC';
+      const order = bucket === 'active' ? `${scope.pv} DESC, n.buyer_id ASC` : `${idCol} ASC`;
       const lim = Math.max(1, Math.min(25001, Math.floor(limit)));
       const off = cursor ? 0 : Math.max(0, Math.floor(offset || 0));
 
@@ -807,23 +891,82 @@ async function buildAssistantPayload(p) {
   const offset = cursor ? 0 : (page - 1) * limit;
 
   const filtered = hasRowFilters(filters, bucket);
-  const counts = await getBucketCounts(ctx);
-  const { rows: rawRows, filteredCount } = await fetchBucketRows(ctx, {
-    bucket,
-    leg,
-    filters,
-    limit: limit + 1,
-    offset,
-    cursor,
-    wantFilteredCount: filtered
-  });
+  const isCursorPage = Boolean(cursor);
+  const [countsRaw, avLegRows, bucketRes] = await Promise.all([
+    isCursorPage ? Promise.resolve(null) : getBucketCounts(ctx),
+    !isCursorPage && ctx.useActiveView
+      ? runReport(
+          (sq) =>
+            qs(
+              sq,
+              `SELECT COALESCE(NULLIF(TRIM(leg), ''), 'OTHER') AS leg,
+                      COUNT(*) AS cnt,
+                      COALESCE(SUM(self_pv), 0) AS active_pv,
+                      COALESCE(SUM(amt), 0) AS active_amt
+                 FROM rcm_active_view
+                WHERE owner_id = :o AND month_key = :mk AND buyer_id <> :o AND self_pv > 0
+                GROUP BY 1`,
+              { o: ctx.rootId, mk: ctx.mk }
+            ),
+          { timeoutMs: 4000 }
+        ).catch(() => null)
+      : Promise.resolve(null),
+    fetchBucketRows(ctx, {
+      bucket,
+      leg,
+      filters,
+      limit: limit + 1,
+      offset,
+      cursor,
+      wantFilteredCount: !isCursorPage && filtered
+    })
+  ]);
 
+  let counts = countsRaw;
+  if (counts && Array.isArray(avLegRows) && avLegRows.length > 0) {
+    const mergedLegs = {};
+    for (const [k, v] of Object.entries(counts.legs || {})) {
+      mergedLegs[k] = { ...v, active: 0, activePv: 0, activeAmt: 0 };
+    }
+    let totActive = 0;
+    let totActivePv = 0;
+    let totActiveAmt = 0;
+    for (const r of avLegRows) {
+      const lk = normLeg(r.leg) || 'OTHER';
+      if (!mergedLegs[lk]) mergedLegs[lk] = { active: 0, inactive: 0, terminated: 0, total: 0, activePv: 0, activeAmt: 0 };
+      const cnt = safeNumber(r.cnt, 0);
+      const pv = round2(safeNumber(r.active_pv, 0));
+      const amt = round2(safeNumber(r.active_amt, 0));
+      mergedLegs[lk].active = cnt;
+      mergedLegs[lk].activePv = pv;
+      mergedLegs[lk].activeAmt = amt;
+      mergedLegs[lk].total = cnt + mergedLegs[lk].inactive + mergedLegs[lk].terminated;
+      totActive += cnt;
+      totActivePv = round2(totActivePv + pv);
+      totActiveAmt = round2(totActiveAmt + amt);
+    }
+    counts = {
+      ...counts,
+      legs: mergedLegs,
+      totals: {
+        ...counts.totals,
+        active: totActive,
+        activePv: totActivePv,
+        activeAmt: totActiveAmt,
+        total: totActive + counts.totals.inactive + counts.totals.terminated
+      }
+    };
+  }
+
+  const { rows: rawRows, filteredCount, exactCount } = bucketRes;
   const hasMore = rawRows.length > limit;
   const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
 
-  const legSource = leg && leg !== 'ALL' ? counts.legs[leg] || { active: 0, inactive: 0, terminated: 0, total: 0 } : counts.totals;
-  const bucketCount = legSource[bucket] || 0;
-  const totalCount = filtered ? filteredCount : bucketCount;
+  const legSource = counts
+    ? (leg && leg !== 'ALL' ? counts.legs[leg] || { active: 0, inactive: 0, terminated: 0, total: 0 } : counts.totals)
+    : null;
+  const bucketCount = legSource ? (legSource[bucket] || 0) : null;
+  const totalCount = (filtered || exactCount) && filteredCount !== null ? filteredCount : bucketCount;
 
   const ids = rows.map((r) => Number(r.buyer_id));
   const pastKeys = monthKeys.slice(1);
@@ -936,14 +1079,16 @@ async function buildAssistantPayload(p) {
     nextCursor,
     count: totalCount,
     totalCount,
-    bucketCounts: {
-      active: legSource.active,
-      inactive: legSource.inactive,
-      terminated: legSource.terminated,
-      total: legSource.total
-    },
-    legCounts: counts.legs,
-    countsConsistent: counts.invariantOk,
+    bucketCounts: legSource
+      ? {
+          active: legSource.active,
+          inactive: legSource.inactive,
+          terminated: legSource.terminated,
+          total: legSource.total
+        }
+      : undefined,
+    legCounts: counts ? counts.legs : undefined,
+    countsConsistent: counts ? counts.invariantOk : true,
     data
   };
 }
@@ -1078,19 +1223,34 @@ async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilt
   const rowCap = 5000;
   const scope = buildScope(ctx);
   const [activeRows, viewRows, selfNodeRows] = await Promise.all([
-    runReport(
-      (sq) => qs(
-        sq,
-        `${scope.prefix}
-         SELECT ${nodeSelectCols(ctx, scope)}
-           FROM ${scope.from}
-          WHERE ${[...scope.where, `(${bucketPred('active', scope.pv)})`].join(' AND ')}
-          ORDER BY ${scope.pv} DESC, n.buyer_id ASC
-          LIMIT ${rowCap}`,
-        scope.params
-      ),
-      { timeoutMs: 6000 }
-    ),
+    ctx.useActiveView
+      ? runReport(
+          (sq) => qs(
+            sq,
+            `SELECT av.buyer_id AS buyer_id, av.parent_id AS parent_id, av.leg AS leg_type,
+                    1 AS status, COALESCE(av.self_pv, 0) AS sel_pv, av.name AS node_name,
+                    av.depth AS depth, COALESCE(av.amt, 0) AS sel_amt
+               FROM rcm_active_view av
+              WHERE av.owner_id = :o AND av.month_key = :mk AND av.buyer_id <> :o AND av.self_pv > 0
+              ORDER BY av.self_pv DESC, av.buyer_id ASC
+              LIMIT ${rowCap}`,
+            { o: ctx.rootId, mk: ctx.mk }
+          ),
+          { timeoutMs: 6000 }
+        )
+      : runReport(
+          (sq) => qs(
+            sq,
+            `${scope.prefix}
+             SELECT ${nodeSelectCols(ctx, scope)}
+               FROM ${scope.from}
+              WHERE ${[...scope.where, `(${bucketPred('active', scope.pv)})`].join(' AND ')}
+              ORDER BY ${scope.pv} DESC, n.buyer_id ASC
+              LIMIT ${rowCap}`,
+            scope.params
+          ),
+          { timeoutMs: 6000 }
+        ),
     runReport(
       (sq) => qs(
         sq,

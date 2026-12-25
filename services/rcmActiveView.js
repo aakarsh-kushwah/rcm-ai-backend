@@ -519,7 +519,8 @@ async function replaceOwnerView({ ownerId, monthKey, rows, deleteStale }) {
       { owner, mKey }
     ).catch(() => []);
     const stored = cntRows && cntRows[0] ? num(cntRows[0].cnt) : 0;
-    const touchedPartial = stored > 0 && incoming < stored * 0.7;
+    const maxSafeDrop = Math.max(3, Math.floor(stored * 0.03));
+    const touchedPartial = stored > 0 && incoming < (stored - maxSafeDrop);
     if (touchedPartial) {
       console.warn(
         `[rcmActiveView] deleteStale skipped for ${owner}:${mKey} (partial run: ${incoming} incoming vs ${stored} stored). reconcileOwner() will heal.`
