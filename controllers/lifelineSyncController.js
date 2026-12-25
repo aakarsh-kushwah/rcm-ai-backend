@@ -567,7 +567,12 @@ exports.liveCheckLifelines = async (req, res) => {
       }
     }
 
-    const session = await withTimeout(retrieveSessionSafely(rootId), 3000, null);
+    const session = await withTimeout(retrieveSessionSafely(rootId), 3000, '__TIMEOUT__');
+    if (session === '__TIMEOUT__') {
+      return sendSafe(res, 200, {
+        success: true, hasSession: true, sessionExpired: false, liveCheckSkipped: true, pvChanged: false, deltaTriggered: false
+      });
+    }
     if (!session) {
       return sendSafe(res, 200, {
         success: true, hasSession: false, sessionExpired: true, pvChanged: false, deltaTriggered: false

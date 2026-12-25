@@ -1101,7 +1101,7 @@ async function buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilt
           LIMIT ${rowCap}`,
         { o: ctx.rootId, mk: ctx.mk }
       ),
-      { timeoutMs: 4000 }
+      { timeoutMs: 8000 }
     ),
     ctx.isCurrent
       ? runReport(
@@ -1257,7 +1257,7 @@ exports.getActivePurchasers = async (req, res) => {
     const cacheKey = `ap:v3:${rootId}:${requestedMonthKey || 'cur'}:${legFilter || 'ALL'}:${limit}`;
     const payload = await coalesce(
       cacheKey,
-      60 * 1000,
+      15 * 1000,
       () => buildActivePurchasersPayload({ rootId, requestedMonthKey, legFilter, limit, force }),
       { shared: false, force }
     );
@@ -1536,7 +1536,7 @@ exports.getGroupAlerts = async (req, res) => {
       async () => {
         const resData = await withDeadline(
           alertService.getAlertsForOwner(rootId, { type, limit }),
-          4000,
+          10000,
           'ALERTS_TIMEOUT'
         );
         return {

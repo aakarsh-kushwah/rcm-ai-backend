@@ -61,8 +61,8 @@ async function ensureAlertsTable() {
       ].join('\n'));
       return true;
     } catch (err) {
-      tableReadyPromise = null;
-      console.warn('[rcmAlertService] Table init warning:', err.message);
+      setTimeout(() => { tableReadyPromise = null; }, 60000);
+      console.warn('[rcmAlertService] Table init warning (retrying in 60s):', err.message);
       return false;
     }
   })();
