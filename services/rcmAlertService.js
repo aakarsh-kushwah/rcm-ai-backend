@@ -1,4 +1,6 @@
 'use strict';
+let alertPushHelper = null;
+try { alertPushHelper = require('./rcmAlertPushHelper'); } catch (_) {}
 
 let models = {};
 try {
@@ -169,6 +171,9 @@ async function insertAlertRow(row) {
 
   if (socketService && typeof socketService.emitToBuyer === 'function') {
     socketService.emitToBuyer(Number(row.owner_id), 'lifelines:alert', saved);
+  }
+  if (alertPushHelper && typeof alertPushHelper.dispatchAlertPushForRow === 'function') {
+    alertPushHelper.dispatchAlertPushForRow(saved).catch(() => {});
   }
   return saved;
 }
@@ -584,7 +589,60 @@ async function syncJoiningsFromTree(ownerId, tree, monthKey = null) {
   }
 }
 
+
+// --- Safe compatibility wrappers for rcmGroupScraper.js (additive, does not alter existing functions) ---
+async function ensureLifelineUpgradeSchema() {
+  return ensureAlertsTable();
+}
+
+async function getOwnerSyncMeta() {
+  return { baselineSeeded: true, alertsEnabled: true };
+}
+
+async function markOwnerBaselineSeeded() {
+  return { ok: true };
+}
+
+async function touchOwnerSyncTimestamp() {
+  return { ok: true };
+}
+
+async function recordMemberEvent(payload = {}) {
+  try {
+    if (!payload || payload.silentMode || payload.isPvDrop || payload.isTerminated) {
+      return { ok: true, skipped: true };
+    }
+    const res = await processMemberAlertDelta({
+      ownerId: payload.ownerId,
+      buyerId: payload.buyerId,
+      buyerName: payload.buyerName,
+      leg: payload.leg,
+      level: payload.level,
+      newPv: payload.newPv,
+      newAmt: payload.newAmt,
+      prevPv: payload.prevPv,
+      prevState: payload.prevState,
+      isNewJoining: Boolean(payload.isNewJoining),
+      sponsorId: payload.sponsorId,
+      sponsorName: payload.sponsorName,
+      parentId: payload.parentId,
+      joinDate: payload.joinDate,
+      monthKey: payload.monthKey || getCurrentMonthKey()
+    });
+    return res || { ok: true };
+  } catch (err) {
+    console.warn('[rcmAlertService] recordMemberEvent warning:', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
 module.exports = {
+  getCurrentMonthKey,
+  ensureLifelineUpgradeSchema,
+  getOwnerSyncMeta,
+  markOwnerBaselineSeeded,
+  touchOwnerSyncTimestamp,
+  recordMemberEvent,
   syncJoiningsFromTree,
   syncCurrentMonthJoiningAlerts,
   ensureAlertsTable,
