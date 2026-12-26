@@ -1,4 +1,5 @@
 'use strict';
+/* rcm-patch-v4 */
 
 /**
  * @file controllers/lifelineReportsController.js
@@ -576,7 +577,7 @@ function getBucketCounts(ctx) {
   const key = `cnt:v3:${ctx.rootId}:${ctx.mk}:${ctx.kind}`;
   return coalesce(
     key,
-    ctx.isCurrent ? 15 * 1000 : 10 * 60 * 1000,
+    ctx.isCurrent ? 3 * 1000 : 10 * 60 * 1000,
     () =>
       runReport(
         async (sq) => {
@@ -940,10 +941,23 @@ async function buildAssistantPayload(p) {
       mergedLegs[lk].active = cnt;
       mergedLegs[lk].activePv = pv;
       mergedLegs[lk].activeAmt = amt;
-      mergedLegs[lk].total = cnt + mergedLegs[lk].inactive + mergedLegs[lk].terminated;
       totActive += cnt;
       totActivePv = round2(totActivePv + pv);
       totActiveAmt = round2(totActiveAmt + amt);
+    }
+    let totInactive = 0;
+    let totTerminated = 0;
+    for (const [lk, v] of Object.entries(mergedLegs)) {
+      const oldLeg = counts.legs && counts.legs[lk];
+      if (oldLeg && safeNumber(oldLeg.total, 0) > 0) {
+        const diff = safeNumber(v.active, 0) - safeNumber(oldLeg.active, 0);
+        if (diff !== 0) {
+          v.inactive = Math.max(0, safeNumber(oldLeg.inactive, 0) - diff);
+        }
+      }
+      v.total = safeNumber(v.active, 0) + safeNumber(v.inactive, 0) + safeNumber(v.terminated, 0);
+      totInactive += safeNumber(v.inactive, 0);
+      totTerminated += safeNumber(v.terminated, 0);
     }
     counts = {
       ...counts,
@@ -951,9 +965,11 @@ async function buildAssistantPayload(p) {
       totals: {
         ...counts.totals,
         active: totActive,
+        inactive: totInactive,
+        terminated: totTerminated,
         activePv: totActivePv,
         activeAmt: totActiveAmt,
-        total: totActive + counts.totals.inactive + counts.totals.terminated
+        total: totActive + totInactive + totTerminated
       }
     };
   }

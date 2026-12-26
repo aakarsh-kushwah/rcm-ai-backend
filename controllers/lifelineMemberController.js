@@ -1,3 +1,6 @@
+/* rcm-step5-node-search */
+/* rcm-step3c-node-profile */
+/* rcm-step3a-member-profile */
 'use strict';
 
 const core = require('../services/lifelineCore');
@@ -331,13 +334,18 @@ exports.getMemberFullProfile = async (req, res) => {
       raw = nodeRows[0] || null;
     }
     const nodeBase = targetNodeBase || (raw ? normalizeNode(raw, 0) : null);
+    const nodeProfileRows = await select(
+      'SELECT mobile_no, city, district, state, proposer_id, proposer_name, doj, is_display_wall FROM rcm_downline_nodes WHERE buyer_id = :memberId LIMIT 1',
+      { memberId }
+    ).catch(() => []);
+    const nodeProfile = nodeProfileRows[0] || null;
 
     if (!identity.buyer_id && !identity.name && !nodeBase) {
       return sendSafe(res, 404, { success: false, message: 'Member profile not found.' });
     }
 
     const sponsorId = firstDefined(identity.sponsor_id, nodeBase?.sponsor_id, nodeBase?.parent_id) || null;
-    const proposerId = firstDefined(identity.proposer_id, nodeBase?.proposer_id) || null;
+    const proposerId = firstDefined(identity.proposer_id, nodeProfile?.proposer_id, nodeBase?.proposer_id) || null;
 
     const discoveredDescIds = [];
     for (const { descIdNum, descNode } of ownedDescendants) {
@@ -435,6 +443,14 @@ exports.getMemberFullProfile = async (req, res) => {
     const name = pickValidName(identity.name, node?.name) || `Associate #${memberId}`;
     const terminated = node && isNodeTerminatedStrict(node, identity);
     const actualDirectCount = Math.max(directKidsOfTarget.length, node ? node.children_count : 0);
+    const monthlyPvRows = await select(
+      `SELECT month_key, COALESCE(self_pv, 0) AS self_pv
+         FROM rcm_member_monthly_snapshots
+        WHERE buyer_id = :memberId AND COALESCE(self_pv, 0) > 0
+        ORDER BY month_key DESC
+        LIMIT 7`,
+      { memberId }
+    ).catch(() => []);
 
     const sent = sendSafe(res, 200, {
       success: true,
@@ -442,7 +458,9 @@ exports.getMemberFullProfile = async (req, res) => {
         buyer_id: memberId,
         name,
         applicant_name: name,
-        join_date: identity.join_date || node?.join_date || null,
+        join_date: identity.join_date || nodeProfile?.doj || nodeBase?.doj || node?.doj || node?.join_date || null,
+        doj: identity.join_date || nodeProfile?.doj || nodeBase?.doj || node?.doj || null,
+        is_display_wall: Boolean(nodeProfile?.is_display_wall || nodeBase?.is_display_wall || node?.is_display_wall),
         kyc_status: node?.kyc_status || identity.kyc_status || (terminated ? 'Terminated' : null),
         curr_pin: identity.curr_pin || null,
         max_pin: identity.max_pin || null,
@@ -457,12 +475,12 @@ exports.getMemberFullProfile = async (req, res) => {
         address_line: identity.address || null,
         post_village: identity.post_village || null,
         tehsil: identity.tehsil || null,
-        city: identity.city || null,
-        district: identity.district || null,
-        state: identity.state || null,
+        city: identity.city || nodeProfile?.city || nodeBase?.city || node?.city || null,
+        district: identity.district || nodeProfile?.district || nodeBase?.district || node?.district || null,
+        state: identity.state || nodeProfile?.state || nodeBase?.state || node?.state || null,
         pincode: identity.pincode || null,
-        mobile: pickMobile(identity),
-        mobile_no: pickMobile(identity),
+        mobile: pickMobile(identity) || nodeProfile?.mobile_no || nodeBase?.mobile_no || node?.mobile_no || null,
+        mobile_no: pickMobile(identity) || nodeProfile?.mobile_no || nodeBase?.mobile_no || node?.mobile_no || null,
         self_pv: node ? round2(node.self_pv) : 0,
         current_pv: node ? round2(node.self_pv) : 0,
         repurchase_amt: node ? round2(node.repurchase_amt) : 0,
@@ -471,6 +489,7 @@ exports.getMemberFullProfile = async (req, res) => {
         direct_referrals: actualDirectCount,
         status: node ? node.status : 1,
         photo_url: pickPhoto(identity),
+        monthly_pv_history: monthlyPvRows.map((r) => ({ month_key: String(r.month_key), self_pv: round2(r.self_pv) })),
         selected_month_key: activeMonthKey,
         is_viewing_past_month: isPastMonth,
         this_month_key: activeMonthKey,
@@ -560,6 +579,40 @@ async function runLifelineSearch({ rootId, rawQ, limit, requestedMonthKey }) {
           seenIds.add(id);
           scored.push({ node, rank: 4 });
         }
+      }
+    }
+  }
+
+  if (scored.length === 0) {
+    const seenFallback = new Set();
+    let fallbackRows = [];
+    if (digitsOnly.length >= 6) {
+      const mobileKey = digitsOnly.length > 10 ? digitsOnly.slice(-10) : digitsOnly;
+      fallbackRows = await withTimeout(
+        select(
+          'SELECT buyer_id FROM rcm_downline_nodes WHERE mobile_no LIKE :mk LIMIT 30',
+          { mk: `%${mobileKey}%` }
+        ).catch(() => []),
+        1500,
+        []
+      );
+    } else if (qLower.length >= 3) {
+      fallbackRows = await withTimeout(
+        select(
+          'SELECT buyer_id FROM rcm_downline_nodes WHERE LOWER(city) LIKE :ql OR LOWER(district) LIKE :ql LIMIT 30',
+          { ql: `%${qLower}%` }
+        ).catch(() => []),
+        1500,
+        []
+      );
+    }
+    for (const r of fallbackRows) {
+      const id = Number(r.buyer_id);
+      if (seenFallback.has(id)) continue;
+      const node = tree.nodeMap.get(String(id));
+      if (node) {
+        seenFallback.add(id);
+        scored.push({ node, rank: 4 });
       }
     }
   }

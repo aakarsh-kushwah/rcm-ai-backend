@@ -1,3 +1,4 @@
+/* rcm-patch-v2 */
 const { getSmartCache: _ovRedisGet, setSmartCache: _ovRedisSet } = require('../config/redis');
 'use strict';
 
@@ -400,10 +401,13 @@ exports.getLifelinesOverview = async (req, res) => {
         legsPvSum + selfPvVal
       ));
       const totalRepurchase = round2(safeNumber(liveSummary?.repurchaseAmt, 0) > 0 ? safeNumber(liveSummary.repurchaseAmt, 0) : (sumLegAmt > 0 ? sumLegAmt : safeNumber(rootRow.repurchase_amt, 0)));
-      const activeCnt = Math.max(safeNumber(stRow.buyers, 0), sumLegActive);
-      const inactiveCnt = safeNumber(stRow.inactive_members, 0);
+      const activeCnt = sumLegActive > 0 ? sumLegActive : safeNumber(stRow.buyers, 0);
       const terminatedCnt = safeNumber(stRow.terminated_members, 0);
-      const totalTeamCnt = Math.max(safeNumber(stRow.total_members, 0), activeCnt + inactiveCnt + terminatedCnt);
+      const baseTotalTeam = safeNumber(stRow.total_members, 0);
+      const inactiveCnt = baseTotalTeam > 0
+        ? Math.max(0, baseTotalTeam - terminatedCnt - activeCnt)
+        : safeNumber(stRow.inactive_members, 0);
+      const totalTeamCnt = Math.max(baseTotalTeam, activeCnt + inactiveCnt + terminatedCnt);
       const resolvedName = idInfo.name || rootRow.name || `Leader #${rootId}`;
       const resolvedPhoto = idInfo.custom_photo_url || idInfo.profile_photo_url || idInfo.photo_url || null;
       const resolvedHighestPin = idInfo.highest_pin || idInfo.max_pin || idInfo.curr_pin || 'ASSOCIATE BUYER';
@@ -427,6 +431,39 @@ exports.getLifelinesOverview = async (req, res) => {
             const _bestPv = round2(Math.max(safeNumber(_lg.total_pv, 0), fallbackPv));
             const _bestSelf = round2(selfPvVal > 0 ? selfPvVal : safeNumber(_lg.self_pv, 0));
             const _bestSelfAmt = round2(selfAmtVal > 0 ? selfAmtVal : safeNumber(_lg.self_repurchase_amt ?? _lg.totals?.selfRepurchaseAmt, 0));
+            const _hasFreshLegs = sumLegActive > 0 && directLegsFallback.length > 0;
+            const _mergedLegs = _hasFreshLegs
+              ? _lg.legs.map((l) => {
+                  const fl = directLegsFallback.find((d) => d.leg === l.leg);
+                  if (!fl) return l;
+                  const legPvBest = round2(Math.max(safeNumber(l.pv, 0), safeNumber(fl.total_pv, 0)));
+                  return {
+                    ...l,
+                    pv: legPvBest,
+                    subtree_pv: legPvBest,
+                    total_leg_subtree_pv: legPvBest,
+                    active_members: fl.active_purchasers,
+                    active_purchasers: fl.active_purchasers,
+                    repurchase_amt: fl.repurchase_amt > 0 ? fl.repurchase_amt : l.repurchase_amt
+                  };
+                })
+              : _lg.legs;
+            const _bestActive = _hasFreshLegs
+              ? _mergedLegs.reduce((s, l) => s + safeNumber(l.active_purchasers, 0), 0)
+              : safeNumber(_lg.active_purchasers ?? _lg.totals?.activePurchasers, 0);
+            const _lgTeam = safeNumber(_lg.total_team ?? _lg.totals?.totalMembers, 0);
+            const _lgTerm = safeNumber(_lg.terminated_members ?? _lg.totals?.terminated, 0);
+            const _bestInactive = _lgTeam > 0
+              ? Math.max(0, _lgTeam - _lgTerm - _bestActive)
+              : safeNumber(_lg.inactive_members ?? _lg.totals?.inactive, 0);
+            const _bestActiveByLeg = _mergedLegs.map((l) => ({
+              leg: l.leg,
+              leg_type: l.leg_type || `Leg ${l.leg}`,
+              head_id: l.head_id || l.buyer_id || 0,
+              head_name: l.head_name || l.name || `Leg ${l.leg}`,
+              active_purchasers: safeNumber(l.active_purchasers, 0),
+              pv: safeNumber(l.pv, 0)
+            }));
             return sendSafe(res, 200, {
               success: true,
               warming: true,
@@ -438,7 +475,21 @@ exports.getLifelinesOverview = async (req, res) => {
                 self_pv: _bestSelf,
                 self_purchased: _bestSelf > 0 || _bestSelfAmt > 0,
                 self_repurchase_amt: _bestSelfAmt,
-                totals: { ...(_lg.totals || {}), totalPv: _bestPv, selfPv: _bestSelf, selfRepurchaseAmt: _bestSelfAmt },
+                active_purchasers: _bestActive,
+                inactive_members: _bestInactive,
+                directLegs: _mergedLegs,
+                legs: _mergedLegs,
+                active_purchasers_by_leg: _bestActiveByLeg,
+                totals: {
+                  ...(_lg.totals || {}),
+                  totalPv: _bestPv,
+                  selfPv: _bestSelf,
+                  selfRepurchaseAmt: _bestSelfAmt,
+                  activePurchasers: _bestActive,
+                  active: _bestActive,
+                  inactive: _bestInactive,
+                  zeroPv: _bestInactive
+                },
                 crawl: { running: Boolean(crawlSt?.running) }
               }
             });

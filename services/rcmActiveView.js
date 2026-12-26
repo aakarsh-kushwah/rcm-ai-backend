@@ -1,4 +1,6 @@
+/* rcm-patch-v5 */
 ﻿'use strict';
+/* rcm-patch-v3 */
 
 /**
  * services/rcmActiveView.js  (v3.3 — patched for live rcm_ai DB)
@@ -428,7 +430,7 @@ async function upsertRowsInternal({ owner, mKey, rows, seq, stamp }) {
        VALUES :rows
        ON DUPLICATE KEY UPDATE
          parent_id = COALESCE(VALUES(parent_id), parent_id),
-         leg = COALESCE(VALUES(leg), leg),
+         leg = IF(buyer_id = owner_id, 'SELF', COALESCE(VALUES(leg), leg)),
          depth = IF(VALUES(depth) > 0, VALUES(depth), depth),
          name = IF(
            VALUES(name) IS NOT NULL AND VALUES(name) <> '' AND VALUES(name) NOT LIKE 'Associate #%',
@@ -1145,6 +1147,27 @@ async function saveSyncState({ ownerId, monthKey, sk = {} }) {
     console.warn(`[rcmActiveView] saveSyncState canonical count failed for ${owner}:`, e.message);
   }
 
+  // 3. Derive true processed_pv & verified_amt from rcm_active_view so partial/delta crawls never leave coverage stuck at ~38%
+  let avSumPv = 0;
+  let avSumAmt = 0;
+  try {
+    const avRows = await select(
+      `SELECT ROUND(COALESCE(SUM(self_pv), 0), 2) AS av_pv,
+              ROUND(COALESCE(SUM(amt), 0), 2) AS av_amt
+         FROM rcm_active_view
+        WHERE owner_id = :owner AND month_key = :mKey AND self_pv > 0`,
+      { owner, mKey }
+    ).catch(() => []);
+    if (avRows && avRows[0]) {
+      avSumPv = num(avRows[0].av_pv);
+      avSumAmt = num(avRows[0].av_amt);
+    }
+  } catch {}
+  const effMacroPv = round2(Math.max(num(sk.macroPv), avSumPv));
+  const effProcessedPv = round2(Math.max(num(sk.processedPv), avSumPv));
+  const effResidualPv = round2(Math.max(0, effMacroPv - effProcessedPv));
+  const effVerifiedAmt = round2(Math.max(num(sk.verifiedAmt), avSumAmt));
+
   await sequelize.query(
     `INSERT INTO rcm_sync_state
        (owner_id, month_key, state, macro_pv, processed_pv, residual_pv, verified_amt, est_low, est_high,
@@ -1155,15 +1178,15 @@ async function saveSyncState({ ownerId, monthKey, sk = {} }) {
         :buyers, :liveNodes, :coverage, :anomalies, :pvMismatch, :verifiedAt, :now)
      ON DUPLICATE KEY UPDATE
        state = VALUES(state), macro_pv = VALUES(macro_pv),
-       residual_pv = IF(:preserveProcessed = 1, GREATEST(0, ROUND(VALUES(macro_pv) - GREATEST(processed_pv, VALUES(processed_pv)), 2)), VALUES(residual_pv)),
+       residual_pv = GREATEST(0, ROUND(VALUES(macro_pv) - IF(:preserveProcessed = 1, GREATEST(processed_pv, VALUES(processed_pv)), VALUES(processed_pv)), 2)),
        processed_pv = IF(:preserveProcessed = 1, GREATEST(processed_pv, VALUES(processed_pv)), VALUES(processed_pv)),
-       verified_amt = VALUES(verified_amt),
+       verified_amt = GREATEST(verified_amt, VALUES(verified_amt)),
        est_low = VALUES(est_low), est_high = VALUES(est_high),
        total_members = IF(VALUES(total_members) > 0, VALUES(total_members), total_members),
        terminated_members = IF(VALUES(total_members) > 0, VALUES(terminated_members), terminated_members),
        inactive_members = IF(VALUES(total_members) > 0, VALUES(inactive_members), inactive_members),
        buyers = VALUES(buyers), live_nodes = VALUES(live_nodes),
-       coverage_pct = IF(:preserveProcessed = 1, GREATEST(coverage_pct, VALUES(coverage_pct)), VALUES(coverage_pct)),
+       coverage_pct = IF(VALUES(macro_pv) > 0, ROUND(LEAST(100, (IF(:preserveProcessed = 1, GREATEST(processed_pv, VALUES(processed_pv)), VALUES(processed_pv)) / VALUES(macro_pv)) * 100), 1), VALUES(coverage_pct)),
        anomalies = VALUES(anomalies), pv_mismatch = VALUES(pv_mismatch),
        verified_at = IF(VALUES(state) = 'VERIFIED', VALUES(verified_at), verified_at),
        updated_at = VALUES(updated_at)`,
@@ -1172,11 +1195,11 @@ async function saveSyncState({ ownerId, monthKey, sk = {} }) {
         owner,
         monthKey: mKey,
         state: sk.state || 'BOUNDED',
-        macroPv: sk.macroPv || 0,
-        processedPv: sk.processedPv || 0,
-        residualPv: sk.residualPv || 0,
+        macroPv: effMacroPv,
+        processedPv: effProcessedPv,
+        residualPv: effResidualPv,
         preserveProcessed: sk.timedOut === true ? 1 : 0,
-        verifiedAmt: sk.verifiedAmt || 0,
+        verifiedAmt: effVerifiedAmt,
         estLow: sk.estLow === null || sk.estLow === undefined ? null : sk.estLow,
         estHigh: sk.estHigh === null || sk.estHigh === undefined ? null : sk.estHigh,
         totalMem,
@@ -1203,9 +1226,10 @@ async function getSummary(ownerId, monthKey) {
   const [stateRows, legRows] = await Promise.all([
     select('SELECT * FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :monthKey', { owner, monthKey: mKey }),
     select(
-      `SELECT leg, COUNT(*) AS buyers, SUM(self_pv) AS pv, SUM(amt) AS amt, SUM(amt_known = 0) AS amt_unknown,
+      `SELECT CASE WHEN buyer_id = :owner THEN 'SELF' ELSE leg END AS leg,
+              COUNT(*) AS buyers, SUM(self_pv) AS pv, SUM(amt) AS amt, SUM(amt_known = 0) AS amt_unknown,
               SUM(reactivated = 1) AS reactivated_buyers, SUM(buyer_id = :owner) AS self_rows
-         FROM rcm_active_view WHERE owner_id = :owner AND month_key = :monthKey GROUP BY leg`,
+         FROM rcm_active_view WHERE owner_id = :owner AND month_key = :monthKey AND self_pv > 0 GROUP BY 1`,
       { owner, monthKey: mKey }
     )
   ]);

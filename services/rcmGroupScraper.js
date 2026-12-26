@@ -1,4 +1,6 @@
 ﻿'use strict';
+/* rcm-patch-v3 */
+/* rcm-patch-v1 */
 
 /**
  * rcmGroupScraper.js  (hardened build)
@@ -16,6 +18,8 @@
  */
 
 const axios = require('axios');
+const portalGovernor = require('./portalGovernor');
+const isPortalStop = (m) => m === 'PORTAL_PAUSED' || m === 'PORTAL_BLOCKED';
 let models = {};
 try {
   models = require('../models');
@@ -880,6 +884,15 @@ function buildIdentityPayload(buyerId, fields) {
   return payload;
 }
 
+function hasExplicitStatus(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (typeof item.terminated === 'boolean') return true;
+  if (item.status !== undefined && item.status !== null && String(item.status).trim() !== '') return true;
+  if (item.is_terminated !== undefined && item.is_terminated !== null) return true;
+  if (/terminat/i.test(item.remark || '') || /terminated/i.test(getNodeText(item))) return true;
+  return false;
+}
+
 function normalizeNumericStatus(item) {
   if (!item) return 1;
   if (typeof item.terminated === 'boolean') return item.terminated ? 0 : 1;
@@ -924,7 +937,7 @@ function parseDownlineItem(item, index) {
   };
 }
 
-async function safeGet(session, url) {
+async function safeGet(session, url, opts = {}) {
   try {
     const remain = portalCircuitOpenUntil - Date.now();
     if (remain > 0) {
@@ -952,15 +965,20 @@ async function safeGet(session, url) {
     if (cookieHeader) headers['Cookie'] = cookieHeader;
 
     let res;
-    if (session?.client) {
-      res = await session.client.get(url, { headers, timeout: 15000, validateStatus: () => true });
-    } else {
-      res = await axios.get(url, { headers, timeout: 15000, validateStatus: () => true });
+    const config = { headers, timeout: 15000, validateStatus: () => true, signal: opts.signal };
+    const client = session?.client || axios;
+    res = await portalGovernor.executePortalCall(
+      () => client.get(url, config),
+      { ...portalGovernor.getContext(), signal: opts.signal }
+    );
+    if (res.status === 200 && typeof res.data === 'string' && /^\s*<(!doctype|html)/i.test(res.data)) {
+      notePortalStatus(503, session);
+      return { status: 503, data: null, error: 'HTML_MAINTENANCE_PAGE' };
     }
     notePortalStatus(res.status, session);
     return res;
   } catch (err) {
-    if (err.message === 'PORTAL_PAUSED') throw err;
+    if (isPortalStop(err.message)) throw err;
     // local network error (Wi-Fi drop, NAT reset): retried by getWithRetry, never counted against the portal
     return { status: 0, data: null, error: err.message };
   }
@@ -969,13 +987,15 @@ async function safeGet(session, url) {
 const safeGetSoft = (session, url) =>
   safeGet(session, url).catch((e) => ({ status: 0, data: null, error: e.message }));
 
-async function getWithRetry(session, url, label, tries = FETCH_TRIES) {
+async function getWithRetry(session, url, label, tries = FETCH_TRIES, opts = {}) {
   let lastStatus = 0;
   for (let attempt = 1; attempt <= tries; attempt++) {
-    const res = await safeGet(session, url);
+    if (opts.signal?.aborted) throw new Error('ABORTED');
+    const res = await safeGet(session, url, opts);
     lastStatus = res.status;
 
-    if (res.status === 401 || res.status === 403) throw new Error('SESSION_EXPIRED');
+    if (res.status === 401) throw Object.assign(new Error('SESSION_EXPIRED'), { status: 401 });
+    if (res.status === 403) throw Object.assign(new Error('PORTAL_BLOCKED'), { status: 403 });
     if (res.status === 200) return res;
 
     const retryable = res.status === 0 || res.status === 429 || res.status >= 500;
@@ -1276,10 +1296,10 @@ async function fetchDownline(session, distNo, tries = FETCH_TRIES) {
   return extractDownlineList(res);
 }
 
-async function fetchPvOnlyFull(session, distNo, month, year) {
+async function fetchPvOnlyFull(session, distNo, month, year, opts = {}) {
   try {
     const url = `${ECOM_BASE}/user/business-info/your-purchase-volume/pvOnly?distno=${distNo}&month=${month}&year=${year}`;
-    const res = await getWithRetry(session, url, `pvOnly ${distNo}`, 2);
+    const res = await getWithRetry(session, url, `pvOnly ${distNo}`, 2, opts);
     const d = res.data?.data;
     if (!d || typeof d !== 'object') return { ok: false };
     const groupRaw = d.cumulative_pv ?? d.self_total_pv ?? d.total_pv ?? d.tot_pv ?? d.purchase_volume;
@@ -1293,7 +1313,7 @@ async function fetchPvOnlyFull(session, distNo, month, year) {
     };
   } catch (err) {
     if (err.message === 'SESSION_EXPIRED') throw err;
-    return { ok: false, error: err.message };
+    return { ok: false, status: err.status || 0, error: err.message };
   }
 }
 
@@ -1316,6 +1336,7 @@ async function fetchPvChildren(session, distNo, month, year) {
       const id = getRawId(r);
       if (!id || seen.has(id)) continue;
       seen.add(id);
+      const stKnown = hasExplicitStatus(r);
       out.push({
         id,
         name: sanitizeName(r.dist_name || r.name),
@@ -1323,7 +1344,8 @@ async function fetchPvChildren(session, distNo, month, year) {
         groupPv: parseNum(r.pv),
         selfPv: parseNum(r.self_pv ?? r.current_pv ?? 0),
         showDownLink: r.show_down_link,
-        terminated: normalizeNumericStatus(r) === 0
+        statusKnown: stKnown,
+        terminated: stKnown ? normalizeNumericStatus(r) === 0 : null
       });
     }
 
@@ -1357,7 +1379,7 @@ async function fetchDistributorInfo(session, distNo) {
       kycStatus: row.kyc_status || null
     };
   } catch (e) {
-    if (e.message === 'SESSION_EXPIRED') throw e;
+    if (e.message === 'SESSION_EXPIRED' || isPortalStop(e.message)) throw e;
     return { ok: false, error: e.message };
   }
 }
@@ -1535,6 +1557,9 @@ async function syncOverviewFast({ session, buyerId, month, year, io }) {
   console.log(`[FAST SYNC] Starting overview sync for associate: ${buyerId}`);
 
   const downlineRes = await safeGetSoft(session, `${DOWNLINE_API_URL}?dist_no=${buyerId}`);
+  if (downlineRes.status !== 200) {
+    throw new Error(downlineRes.status === 401 ? 'SESSION_EXPIRED' : 'PORTAL_PAUSED');
+  }
   const downlineList = extractDownlineList(downlineRes);
 
   const parsedLegs = downlineList
@@ -2352,7 +2377,9 @@ async function runSkeletonSync({
       return;
     }
 
-    const kids = await fetchPvChildren(session, item.id, m, y);
+    portalGovernor.claimNode(item.id, 'crawl');
+    const kids = await fetchPvChildren(session, item.id, m, y)
+      .finally(() => portalGovernor.releaseNode(item.id, 'crawl'));
     const kidsSum = kids.reduce((s, k) => s + k.groupPv, 0);
 
     // Detect vanished 10-digit provisional IDs (KYC converted to 8-digit or removed)
@@ -2667,7 +2694,8 @@ async function runSkeletonSync({
     if (pvRes.dropped) sk.pvMismatch += 1;
     if (!pvRes.verified) sk.anomalies += 1;
 
-    const isTermFlag = Boolean(info.terminated || item.wasTerm);
+    const hasAuthTerm = Boolean(info && info.ok && typeof info.terminated === 'boolean');
+    const isTermFlag = hasAuthTerm ? info.terminated : Boolean(item.wasTerm);
     const dbStatus = finalPv > MONEY_EPS ? 1 : (isTermFlag ? 0 : 1);
 
     const nodeWrite = {
@@ -2748,7 +2776,7 @@ async function runSkeletonSync({
         if (err.message === 'SESSION_EXPIRED') {
           aborted = true;
           state.error = 'SESSION_EXPIRED';
-        } else if (err.message === 'PORTAL_PAUSED') {
+        } else if (isPortalStop(err.message)) {
           aborted = true;
           state.error = 'PORTAL_PAUSED';
         } else if (item.type === 'live') {
@@ -3340,7 +3368,9 @@ async function runStructureCrawl({
     crawledBranchNodes.push(key);
 
     try {
-      const children = await fetchDownline(session, key);
+      portalGovernor.claimNode(key, 'crawl');
+      const children = await fetchDownline(session, key)
+        .finally(() => portalGovernor.releaseNode(key, 'crawl'));
       if (DownlineNode && typeof DownlineNode.update === 'function') {
         await dbRetry(
           () => DownlineNode.update({ children_count: children.length, last_synced_at: new Date() }, { where: { buyer_id: key } }),
@@ -3437,7 +3467,7 @@ async function runStructureCrawl({
       if (err.message === 'SESSION_EXPIRED') {
         aborted = true;
         state.error = 'SESSION_EXPIRED';
-      } else if (err.message === 'PORTAL_PAUSED') {
+      } else if (isPortalStop(err.message)) {
         aborted = true;
         state.error = 'PORTAL_PAUSED';
       }
@@ -3546,7 +3576,7 @@ function startBackgroundTreeCrawler({
 
         const topPvRows = effectiveMacroPv > 0
           ? await fetchPvChildren(session, root, m, y).catch((e) => {
-              if (e.message === 'SESSION_EXPIRED' || e.message === 'PORTAL_PAUSED') throw e;
+              if (e.message === 'SESSION_EXPIRED' || isPortalStop(e.message)) throw e;
               return [];
             })
           : [];
@@ -3669,7 +3699,7 @@ function startBackgroundTreeCrawler({
         }
       } catch (err) {
         state.error = err.message;
-        if (err.message === 'SESSION_EXPIRED' || err.message === 'PORTAL_PAUSED') aborted = true;
+        if (err.message === 'SESSION_EXPIRED' || isPortalStop(err.message)) aborted = true;
       }
 
       if (!aborted) {
@@ -4020,7 +4050,7 @@ async function syncRecentJoiningsGentle({ session, rootId, monthKey = null }) {
         }
       }
     } catch (err) {
-      if (err.message === 'SESSION_EXPIRED' || err.message === 'PORTAL_PAUSED') break;
+      if (err.message === 'SESSION_EXPIRED' || isPortalStop(err.message)) break;
     }
   }
 

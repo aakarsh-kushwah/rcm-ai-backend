@@ -1,4 +1,5 @@
 ﻿'use strict';
+/* rcm-patch-v2 */
 
 /**
  * controllers/lifelinesLiveController.js
@@ -131,10 +132,30 @@ function isInCooldown(rootId) {
   return Boolean(at && Date.now() - at < REFRESH_COOLDOWN_MS);
 }
 
+const portalGovernor = require('../services/portalGovernor');
+
+function triggerLivePostCrawlSweep() {
+  try {
+    const pvWatcher = require('../services/pvWatcherService');
+    if (pvWatcher && typeof pvWatcher.runDbReconcileSweep === 'function') {
+      pvWatcher.runDbReconcileSweep().catch(() => {});
+    }
+  } catch {}
+}
+
 function startRefresh(rootId, session, { knownMacroPv = 0, includeStructure = true, forceFullCrawl = false, bypassCooldown = false } = {}) {
   const key = String(rootId);
   const nowMs = Date.now();
   pruneRefreshMaps(nowMs);
+
+  const isManual = Boolean(forceFullCrawl || bypassCooldown);
+  const crawlCtx = isManual
+    ? { engine: 'live-manual-crawl', priority: 'user' }
+    : { engine: 'live-bg-crawl', priority: 'background' };
+  const govGate = portalGovernor.canRunBackground(crawlCtx);
+  if (!govGate.allowed) {
+    return { started: false, refreshing: false, throttled: true, paused: true, reason: govGate.reason };
+  }
 
   if (isRefreshing(key)) return { started: false, refreshing: true, throttled: false };
   if (!bypassCooldown && isInCooldown(key)) return { started: false, refreshing: false, throttled: true };
@@ -143,24 +164,27 @@ function startRefresh(rootId, session, { knownMacroPv = 0, includeStructure = tr
   refreshing.set(key, nowMs);
   lastRefreshStartedAt.set(key, nowMs);
 
-  const now = new Date();
-  const month = now.getMonth() + 1;
-  const year = now.getFullYear();
+  const ist = portalGovernor.getIstParts();
+  const month = ist.month;
+  const year = ist.year;
 
   if (includeStructure && typeof rcmGroupScraper.startBackgroundTreeCrawler === 'function') {
     try {
-      rcmGroupScraper.startBackgroundTreeCrawler({
-        session,
-        buyerId: key,
-        month,
-        year,
-        knownMacroPv,
-        forceFullCrawl: forceFullCrawl ? true : null,
-        onComplete: ({ isComplete }) => {
-          invalidateTreeSafe(key);
-          if (isComplete) refreshing.delete(key);
-        }
-      });
+      portalGovernor.runWithContext(crawlCtx, () =>
+        rcmGroupScraper.startBackgroundTreeCrawler({
+          session,
+          buyerId: key,
+          month,
+          year,
+          knownMacroPv,
+          forceFullCrawl: forceFullCrawl ? true : null,
+          onComplete: ({ isComplete, error }) => {
+            invalidateTreeSafe(key);
+            if (!error && isComplete) triggerLivePostCrawlSweep();
+            if (isComplete) refreshing.delete(key);
+          }
+        })
+      );
       return { started: true, refreshing: true, throttled: false };
     } catch (err) {
       console.warn(`[LIVE CRAWLER START WARN] ${key}:`, err.message);
@@ -169,13 +193,19 @@ function startRefresh(rootId, session, { knownMacroPv = 0, includeStructure = tr
   }
 
   if (typeof rcmGroupScraper.syncSkeletonNow === 'function') {
-    rcmGroupScraper
-      .syncSkeletonNow({ session, buyerId: key, month, year, knownMacroPv })
-      .catch((err) => console.warn(`[LIVE REFRESH WARN] ${key}:`, err.message))
-      .finally(() => {
-        invalidateTreeSafe(key);
-        refreshing.delete(key);
-      });
+    portalGovernor.runWithContext(crawlCtx, () =>
+      rcmGroupScraper
+        .syncSkeletonNow({ session, buyerId: key, month, year, knownMacroPv })
+        .catch((err) => {
+          if (err && (err.message === 'PORTAL_PAUSED' || err.message === 'PORTAL_BLOCKED')) return;
+          console.warn(`[LIVE REFRESH WARN] ${key}:`, err.message);
+        })
+        .finally(() => {
+          invalidateTreeSafe(key);
+          triggerLivePostCrawlSweep();
+          refreshing.delete(key);
+        })
+    );
     return { started: true, refreshing: true, throttled: false };
   }
 

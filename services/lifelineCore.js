@@ -1,4 +1,5 @@
 'use strict';
+/* rcm-patch-v2 */
 const sanitizeMonthKeyParam = (v) => {
   if (!v || typeof v === 'object') return '';
   const s = String(v).trim();
@@ -31,7 +32,25 @@ const { emitProgress } = require('../services/socketService');
 const { issueToken, revokeToken, allowAttempt, clearAttempts } = require('../services/lifelinesAuth');
 const activeView = require('../services/rcmActiveView');
 const { runMonthEndClosingJob, syncSingleRootSnapshot } = require('../services/closingCronService');
+const portalGovernor = require('../services/portalGovernor');
 const postSyncSnapshotCooldown = new Map();
+
+function triggerPostCrawlSweepSafe() {
+  try {
+    const pvWatcher = require('./pvWatcherService');
+    if (pvWatcher && typeof pvWatcher.runDbReconcileSweep === 'function') {
+      pvWatcher.runDbReconcileSweep().catch(() => {});
+    }
+  } catch {}
+}
+
+function evictMapFifo(map, maxSize = 3000) {
+  while (map.size > maxSize) {
+    const firstKey = map.keys().next().value;
+    if (firstKey === undefined) break;
+    map.delete(firstKey);
+  }
+}
 
 const ECOM_BASE = 'https://ecomapi.rcmworld.com/api';
 const SENDER_EMAIL = process.env.LIFELINE_SENDER_EMAIL || 'teamdekho777@gmail.com';
@@ -300,6 +319,22 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
     } catch {}
     return true;
   }
+  const forceSync = Boolean(macroInfo?.force || macroInfo?.forceFullCrawl);
+  const crawlCtx = forceSync
+    ? { engine: 'manual-crawl', priority: 'user' }
+    : { engine: 'bg-crawl', priority: 'background' };
+  const govGate = portalGovernor.canRunBackground(crawlCtx);
+  if (!govGate.allowed) {
+    emitProgress('LIFELINES_SYNC_PROGRESS', {
+      buyerId,
+      status: 'completed',
+      paused: true,
+      percent: 100,
+      isComplete: true,
+      message: 'Showing latest synced data.'
+    });
+    return false;
+  }
   const crawlKey = String(buyerId);
   if (activeBackgroundCrawls.has(crawlKey)) return false;
   if (activeBackgroundCrawls.size >= MAX_CONCURRENT_CRAWLS) return false;
@@ -307,7 +342,6 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
   setImmediate(async () => {
     let didMutate = false;
     try {
-      const forceSync = Boolean(macroInfo?.force || macroInfo?.forceFullCrawl);
       const liveTotalPv = Number(firstDefined(macroInfo?.totalPv, macroInfo?.total_pv, 0)) || 0;
       const liveSelfPv = Number(firstDefined(macroInfo?.selfPv, macroInfo?.self_pv, 0)) || 0;
 
@@ -340,7 +374,7 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
           const selfSame = Math.abs(liveSelfPv - dbSelfPv) <= 0.05;
           if (pvSame && selfSame) {
             deltaCrawlGateMap.set(crawlKey, { at: Date.now(), totalPv: liveTotalPv, selfPv: liveSelfPv });
-            if (deltaCrawlGateMap.size > 3000) deltaCrawlGateMap.clear();
+            evictMapFifo(deltaCrawlGateMap, 3000);
             emitProgress('LIFELINES_SYNC_PROGRESS', { buyerId, status: 'completed', percent: 100, isComplete: true, message: 'Data is already up to date.' });
             return;
           }
@@ -360,16 +394,18 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
       }
 
       didMutate = true;
-      await scrapeGroupSafe(session, buyerId, macroInfo);
+      await portalGovernor.runWithContext(crawlCtx, () => scrapeGroupSafe(session, buyerId, macroInfo));
+      triggerPostCrawlSweepSafe();
       if (liveTotalPv > 0) {
         deltaCrawlGateMap.set(crawlKey, { at: Date.now(), totalPv: liveTotalPv, selfPv: liveSelfPv });
-        if (deltaCrawlGateMap.size > 3000) deltaCrawlGateMap.clear();
+        evictMapFifo(deltaCrawlGateMap, 3000);
       }
       if (typeof syncSingleRootSnapshot === 'function' && String(process.env.ENABLE_POST_SYNC_SNAPSHOT || 'false').toLowerCase() === 'true' && String(process.env.SERVER_ROLE || 'all').toLowerCase() !== 'api') {
         const snapKey = String(buyerId);
         const lastSnapAt = postSyncSnapshotCooldown.get(snapKey) || 0;
         if (Date.now() - lastSnapAt > 6 * 60 * 60 * 1000) {
           postSyncSnapshotCooldown.set(snapKey, Date.now());
+          evictMapFifo(postSyncSnapshotCooldown, 3000);
           const snapTimer = setTimeout(() => {
             syncSingleRootSnapshot(buyerId).catch(() => {});
           }, 25000);
@@ -377,15 +413,30 @@ function triggerBackgroundDeltaCrawl(session, buyerId, macroInfo = {}) {
         }
       }
     } catch (err) {
-      console.error('[BACKGROUND CRAWL ERROR]:', err.message);
-      try {
-        emitProgress('LIFELINES_SYNC_PROGRESS', {
-          buyerId,
-          status: 'error',
-          isComplete: true,
-          message: 'Tree sync failed.'
-        });
-      } catch { /* ignore socket errors */ }
+      const isPortalStop = err && (err.message === 'PORTAL_PAUSED' || err.message === 'PORTAL_BLOCKED');
+      if (isPortalStop) {
+        console.warn(`[BACKGROUND CRAWL PAUSED] buyer=${buyerId}: ${err.code || err.message}`);
+        try {
+          emitProgress('LIFELINES_SYNC_PROGRESS', {
+            buyerId,
+            status: 'completed',
+            paused: true,
+            percent: 100,
+            isComplete: true,
+            message: 'Showing latest synced data.'
+          });
+        } catch { /* ignore socket errors */ }
+      } else {
+        console.error('[BACKGROUND CRAWL ERROR]:', err.message);
+        try {
+          emitProgress('LIFELINES_SYNC_PROGRESS', {
+            buyerId,
+            status: 'error',
+            isComplete: true,
+            message: 'Tree sync failed.'
+          });
+        } catch { /* ignore socket errors */ }
+      }
     } finally {
       activeBackgroundCrawls.delete(crawlKey);
       if (didMutate) invalidateTree(buyerId);
@@ -409,6 +460,7 @@ async function scrapeGroupSafe(session, buyerId, macroInfo) {
       forceFullCrawl: null,
       onComplete: ({ phase, count, isComplete, error }) => {
         invalidateTree(buyerId);
+        if (!error && isComplete) triggerPostCrawlSweepSafe();
         if (typeof emitProgress === 'function' && isComplete) {
           emitProgress('LIFELINES_SYNC_PROGRESS', {
             buyerId,
@@ -1496,7 +1548,7 @@ async function syncLivePortalMacro({ rootId, session = null, force = false, mont
         ? withTimeout(rcmGroupScraper.fetchPvOnlyFull(activeSession, rootNum, m, y), 4000, { ok: false })
         : Promise.resolve({ ok: false }),
       typeof rcmGroupScraper.fetchDistributorInfo === 'function'
-        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(activeSession, rootNum), 3500, { ok: false })
+        ? withTimeout(rcmGroupScraper.fetchDistributorInfo(activeSession, rootNum).catch(() => ({ ok: false })), 3500, { ok: false })
         : Promise.resolve({ ok: false }),
       typeof rcmGroupScraper.fetchPvChildren === 'function'
         ? withTimeout(
@@ -2511,11 +2563,11 @@ async function buildSubtreeOverview({
     ? firstPositive(closedSummary?.terminated_members, totals.terminated)
     : (hasTreeData ? totals.terminated : (liveCounts?.terminatedMembers || 0));
 
-  const effectiveActive = isViewingPastMonth
+  let effectiveActive = isViewingPastMonth
     ? firstPositive(closedSummary?.active_members, treeActivePurchasers)
     : treeActivePurchasers;
 
-  const effectiveInactive = isViewingPastMonth
+  let effectiveInactive = isViewingPastMonth
     ? safeNumber(closedSummary?.inactive_members, totals.inactive)
     : (hasTreeData ? totals.inactive : Math.max(0, effectiveTotalTeam - effectiveTerminated - totals.active));
 
@@ -2542,7 +2594,12 @@ async function buildSubtreeOverview({
     const legRepurchase = isViewingPastMonth
       ? round2(leg.repurchase)
       : (liveLeg && liveLeg.amt > 0 ? round2(liveLeg.amt) : round2(leg.repurchase));
-    const legActivePurchasers = leg.active;
+    const useLiveLegActive = Boolean(
+      isRoot && !isViewingPastMonth && activeLive.exists && Array.isArray(activeLive.legs) && activeLive.legs.length > 0
+    );
+    const legActivePurchasers = useLiveLegActive
+      ? (liveLeg ? Math.max(0, safeNumber(liveLeg.buyers, 0)) : 0)
+      : leg.active;
     if (!isValidDisplayName(legIdentity.name) && isValidDisplayName(head.name)) {
       scheduleIdentityNameHeal(head.buyer_id, head.name);
     }
@@ -2574,6 +2631,13 @@ async function buildSubtreeOverview({
       has_children: (effectiveTree.childrenMap.get(String(head.buyer_id)) || []).length > 0
     };
   });
+
+  if (!isViewingPastMonth && directLegs.length > 0) {
+    effectiveActive = directLegs.reduce((s, l) => s + safeNumber(l.active_purchasers, 0), 0);
+    if (effectiveTotalTeam > 0) {
+      effectiveInactive = Math.max(0, effectiveTotalTeam - effectiveTerminated - effectiveActive);
+    }
+  }
 
   const memberIdentities = new Map(recentJoinMap);
   const candidateIds = new Set();

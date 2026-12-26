@@ -1,797 +1,860 @@
 'use strict';
+/* rcm-patch-v1 */
 
 /**
  * services/pvWatcherService.js
  *
- * Production-grade, RCM-portal-safe Background PV Watcher:
- *  - 1-Call Macro PV Gatekeeper (0 extra calls when leg PV is unchanged)
- *  - Silent Auto-Relogin from encrypted rcm_lifeline_credentials (with cooldown + pacing)
- *  - Wrong-Password Circuit Breaker (sets needs_relogin = 2 to protect RCM IDs)
- *  - Smart User Activity Tiers (including dormant users) + Surge Mode + Night Quiet Window (IST)
- *  - Global Rate Limit + Portal Circuit Breaker + Coalesced Deep Pruned Delta Crawl
- *  - Bottom-Up Upline Propagation via rcm_tree_members
+ * Background PV watcher:
+ *  - IST night shield (no checks / no logins) + morning ramp-up
+ *  - Activity tiers, hourly login budget, no dormant auto-relogin
+ *  - portalGovernor integration with a local fallback breaker
+ *  - Set-based write-through into rcm_active_view (uplines + reconcile sweep)
+ *
+ * Schema (verified on production TiDB):
+ *  - rcm_active_view PK (owner_id, month_key, buyer_id), parent_id BIGINT, member_state 'A'
+ *  - rcm_tree_members PK (owner_id, buyer_id)
+ *  - rcm_downline_nodes PK (buyer_id), parent_id VARCHAR, timestamp column last_synced_at
  */
 
 const rcmSessionService = require('./rcmSessionService');
 const rcmGroupScraper = require('./rcmGroupScraper');
-
-let socketService = null;
-try { socketService = require('./socketService'); } catch {}
-
-const TICK_INTERVAL_MS = Math.max(20000, Number(process.env.PV_WATCHER_TICK_MS) || 45000);
-const BATCH_SIZE = Math.max(1, Math.min(8, Number(process.env.PV_WATCHER_BATCH_SIZE) || 4));
-const DEEP_CRAWL_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.PV_WATCHER_DEEP_COOLDOWN_MS) || 10 * 60 * 1000);
-const RELOGIN_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.PV_WATCHER_RELOGIN_COOLDOWN_MS) || 25 * 60 * 1000);
-const MIN_LOGIN_GAP_MS = Math.max(2000, Number(process.env.PV_WATCHER_MIN_LOGIN_GAP_MS) || 4000);
-const MAX_RELOGINS_PER_TICK = Math.max(1, Math.min(3, Number(process.env.PV_WATCHER_MAX_RELOGINS_PER_TICK) || 2));
-const CIRCUIT_PAUSE_MS = 3 * 60 * 1000;
-const SLOW_PORTAL_MS = 4500;
-const PV_EPS = 0.05;
-
-let watcherTimer = null;
-let tickRunning = false;
-let consecutivePortalErrors = 0;
-let reconcileBootTimer = null;
-let reconcileSweepTimer = null;
-let gapReconcileDebounceTimer = null;
 const gapHunterService = require('./gapHunterService');
-let reconcileSweepRunning = false;
-let lastReconcileSweepAt = Date.now() - 60 * 60 * 1000;
-const RECONCILE_SWEEP_MS = Math.max(60000, Number(process.env.PV_WATCHER_RECONCILE_MS) || 5 * 60 * 1000);
-const RECONCILE_OWNER_COOLDOWN_MS = 10 * 60 * 1000;
-const MAX_RECONCILE_PER_SWEEP = 2;
-const lastReconcileAtMap = new Map();
-let circuitOpenUntil = 0;
 
-const lastDeepCrawlAtMap = new Map();
-const lastReloginAttemptMap = new Map();
-const blockedReloginIds = new Set();
+function optional(path) {
+  try { return require(path); } catch { return null; }
+}
+const socketService = optional('./socketService');
 
-function getSequelize() {
-  try {
-    const models = require('../models');
-    return models && models.sequelize ? models.sequelize : null;
-  } catch {
-    return null;
+const envNum = (name, def, min, max) => {
+  const raw = process.env[name];
+  const n = raw === undefined || raw === '' ? def : Number(raw);
+  return Math.min(max, Math.max(min, Number.isFinite(n) ? n : def));
+};
+const envMinutes = (name, def) => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(process.env[name] || '');
+  return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : def;
+};
+
+const MIN = 60 * 1000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+const CFG = {
+  tickMs: envNum('PV_WATCHER_TICK_MS', 45000, 20000, 10 * MIN),
+  batch: envNum('PV_WATCHER_BATCH_SIZE', 4, 1, 8),
+  nightStart: envMinutes('PV_WATCHER_NIGHT_START', 23 * 60),
+  nightEnd: envMinutes('PV_WATCHER_NIGHT_END', 6 * 60 + 30),
+  rampMins: envNum('PV_WATCHER_RAMP_MINUTES', 30, 0, 120),
+  closingSurge: String(process.env.PV_WATCHER_CLOSING_SURGE || 'false').toLowerCase() === 'true',
+  deepCooldownMs: envNum('PV_WATCHER_DEEP_COOLDOWN_MS', 10 * MIN, 5 * MIN, 6 * HOUR),
+  reloginCooldownMs: envNum('PV_WATCHER_RELOGIN_COOLDOWN_MS', 25 * MIN, 5 * MIN, DAY),
+  loginGapMs: envNum('PV_WATCHER_MIN_LOGIN_GAP_MS', 5000, 5000, 60000),
+  loginsPerTick: envNum('PV_WATCHER_MAX_RELOGINS_PER_TICK', 2, 1, 2),
+  loginsPerHour: envNum('PV_WATCHER_MAX_RELOGINS_PER_HOUR', 15, 0, 15),
+  fetchTimeoutMs: envNum('PV_WATCHER_FETCH_TIMEOUT_MS', 30000, 10000, 60000),
+  sweepMs: envNum('PV_WATCHER_RECONCILE_MS', 5 * MIN, MIN, HOUR),
+  lookbackMs: envNum('PV_WATCHER_BOOT_LOOKBACK_HOURS', 24, 1, 24 * 31) * HOUR,
+  maxPagesPerSweep: envNum('PV_WATCHER_SWEEP_MAX_PAGES', 40, 1, 1000),
+  maxReconcile: envNum('PV_WATCHER_MAX_RECONCILE', 2, 0, 20),
+};
+const PV_EPS = 0.05;
+const BLOCK_PAUSE_MS = 15 * MIN;
+const ALERT_MAX_AGE_MS = 15 * MIN;
+const MAX_PENDING_RECONCILE = 5000;
+
+const EXCLUDED = String(process.env.PV_WATCHER_EXCLUDED_OWNERS || '8917422')
+  .split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
+if (EXCLUDED.length === 0) EXCLUDED.push(0);
+
+/* ───────────── bounded LRU + TTL ───────────── */
+class TtlLru {
+  constructor(max, ttlMs) { this.max = max; this.ttlMs = ttlMs; this.map = new Map(); }
+  get(key) {
+    const e = this.map.get(key);
+    if (!e) return undefined;
+    if (e.exp <= Date.now()) { this.map.delete(key); return undefined; }
+    this.map.delete(key);
+    this.map.set(key, e);
+    return e.value;
   }
+  has(key) { return this.get(key) !== undefined; }
+  set(key, value) {
+    this.map.delete(key);
+    this.map.set(key, { value, exp: Date.now() + this.ttlMs });
+    while (this.map.size > this.max) this.map.delete(this.map.keys().next().value);
+  }
+  delete(key) { this.map.delete(key); }
+  get size() { return this.map.size; }
 }
 
-function getLifelineCore() {
-  try {
-    return require('./lifelineCore');
-  } catch {
-    return null;
-  }
+const deepCrawlAt = new TtlLru(5000, CFG.deepCooldownMs);
+const reloginAt = new TtlLru(5000, CFG.reloginCooldownMs);
+const blocked = new TtlLru(20000, 7 * DAY);
+const reconcileAt = new TtlLru(5000, 10 * MIN);
+const uplineBumpAt = new TtlLru(5000, 10 * MIN);
+const inflight = new Set();
+const pendingReconcile = new Set();
+
+let loginTimes = [];
+let lastLoginAt = 0;
+let timers = [];
+let debounceTimer = null;
+let started = false;
+let stopped = false;
+let tickRunning = false;
+let sweepRunning = false;
+let localFailures = 0;
+let localOpenUntil = 0;
+let blockedUntil = 0;
+let syncChain = Promise.resolve();
+let bootBackfill = true;
+let watermark = Date.now() - CFG.lookbackMs;
+let sweepState = null;
+let onPurchaseDelta = null;
+
+const stats = {
+  ticks: 0, usersChecked: 0, logins: 0, skippedDormant: 0,
+  fastUpsertedRows: 0, sweeps: 0, portalErrors: 0, lastError: null,
+};
+
+/* ───────────── small helpers ───────────── */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jitter = (ms) => Math.floor(Math.random() * ms);
+const round2 = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v) * 100) / 100 : 0);
+
+function warn(tag, err) {
+  stats.lastError = `${tag}: ${err && err.message ? err.message : err}`;
+  console.warn(`[PV-WATCHER ${tag}]`, err && err.message ? err.message : err);
+}
+
+function getSequelize() {
+  const models = optional('../models');
+  return models && models.sequelize ? models.sequelize : null;
+}
+
+// Throws on failure, so a DB error is never mistaken for "no rows".
+async function q(sql, replacements) {
+  const seq = getSequelize();
+  if (!seq) throw new Error('DB unavailable');
+  const [rows] = await seq.query(sql, { replacements });
+  return rows;
 }
 
 function getDecryptSecret() {
-  try {
-    const adminCtrl = require('../controllers/adminLifelinesController');
-    if (adminCtrl && typeof adminCtrl.decryptSecret === 'function') return adminCtrl.decryptSecret;
-  } catch {}
-  try {
-    const cryptoSvc = require('./credentialCrypto');
-    if (cryptoSvc && typeof cryptoSvc.decryptSecret === 'function') return cryptoSvc.decryptSecret;
-  } catch {}
+  for (const p of ['../controllers/adminLifelinesController', './credentialCrypto']) {
+    const m = optional(p);
+    if (m && typeof m.decryptSecret === 'function') return m.decryptSecret;
+  }
   return null;
 }
 
-function round2(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+function addPending(ownerId) {
+  pendingReconcile.delete(ownerId);
+  pendingReconcile.add(ownerId);
+  while (pendingReconcile.size > MAX_PENDING_RECONCILE) {
+    pendingReconcile.delete(pendingReconcile.values().next().value);
+  }
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+/* ───────────── IST time ───────────── */
+const istFormat = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function getIstParts(date = new Date()) {
+  const parts = istFormat.formatToParts(date);
+  const pick = (type) => {
+    const n = Number(parts.find((p) => p.type === type)?.value);
+    if (!Number.isFinite(n)) throw new Error(`IST ${type} parse failed`);
+    return n;
+  };
+  const year = pick('year');
+  const month = pick('month');
+  const day = pick('day');
+  const hour = pick('hour') % 24;
+  const minute = pick('minute');
+  return {
+    year, month, day, hour, minute,
+    minsOfDay: hour * 60 + minute,
+    lastDay: new Date(Date.UTC(year, month, 0)).getUTCDate(),
+    monthKey: `${year}${String(month).padStart(2, '0')}`,
+  };
 }
+
+function inRange(t, start, end) {
+  if (start === end) return false;
+  return start < end ? t >= start && t < end : t >= start || t < end;
+}
+
+function getMode(ist = getIstParts()) {
+  if (CFG.closingSurge && ist.day === ist.lastDay && ist.minsOfDay >= 23 * 60 + 50) return 'closing';
+  if (inRange(ist.minsOfDay, CFG.nightStart, CFG.nightEnd)) return 'night';
+  if (CFG.rampMins > 0 && inRange(ist.minsOfDay, CFG.nightEnd, (CFG.nightEnd + CFG.rampMins) % 1440)) return 'ramp';
+  return 'day';
+}
+
+/* ───────────── portal safety ───────────── */
+const governor = () => optional('./portalGovernor');
+const ENGINE = { engine: 'pv-watcher', priority: 'background' };
+const governorOpts = () => ({ ...ENGINE, allowClosing: getMode() === 'closing' });
+
+function portalAllowed() {
+  if (getMode() === 'night') return false;
+  if (Date.now() < blockedUntil || Date.now() < localOpenUntil) return false;
+  const g = governor();
+  if (g && typeof g.canRunBackground === 'function') {
+    const r = g.canRunBackground(governorOpts());
+    if (r === false || r?.allowed === false || r?.ok === false) return false;
+  }
+  return true;
+}
+
+function errorStatus(err) {
+  return Number(err?.status || err?.statusCode || err?.response?.status) || 0;
+}
+const isBlockStatus = (s) => s === 403 || s === 429;
+const isPaused = (err) => String(err?.message).startsWith('PORTAL_PAUSED');
+const isSessionExpired = (err) => !isBlockStatus(errorStatus(err))
+  && (errorStatus(err) === 401 || String(err?.message) === 'SESSION_EXPIRED');
 
 function isCredentialError(err) {
-  if (!err) return false;
-  if (err.name === 'RcmAuthError' || err.status === 401) return true;
-  const msg = String(err.message || '');
-  return /password|credential|invalid|incorrect|unauthori|wrong/i.test(msg);
+  const msg = String(err?.message || '');
+  if (isBlockStatus(errorStatus(err))) return false;
+  return errorStatus(err) === 401 || err?.name === 'RcmAuthError'
+    || /(invalid|incorrect|wrong)\s+(user(name|\s?id)?|password|credential|login)/i.test(msg);
 }
 
-function withTimeout(promise, ms, fallback) {
-  let timer = null;
-  const timeoutPromise = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(fallback), ms);
+function notePortalFailure(err) {
+  if (isPaused(err)) return; // our own shield refused the call; the portal did not fail
+  stats.portalErrors += 1;
+  localFailures += 1;
+  if (isBlockStatus(errorStatus(err)) || String(err?.message) === 'PORTAL_BLOCKED') {
+    blockedUntil = Date.now() + BLOCK_PAUSE_MS;
+    warn('PORTAL BLOCK (403/429), pausing 15m', err);
+  }
+  if (!governor() && localFailures >= 3) localOpenUntil = Date.now() + 3 * MIN;
+}
+
+// ONLY for session.login(). PV fetches are already governed inside rcmGroupScraper.safeGet();
+// wrapping them again would take two governor slots per request and deadlock.
+async function governedLogin(fn) {
+  const g = governor();
+  try {
+    const out = g?.executePortalCall ? await g.executePortalCall(fn, governorOpts()) : await fn();
+    localFailures = 0;
+    return out;
+  } catch (err) {
+    if (!isCredentialError(err)) notePortalFailure(err);
+    throw err;
+  }
+}
+
+// The timeout aborts the signal. A call that ignores it stays "inflight", so the same user is not hit again.
+function withDeadline(key, ms, start) {
+  const controller = new AbortController();
+  let timer;
+  inflight.add(key);
+  const work = Promise.resolve()
+    .then(() => start(controller.signal))
+    .finally(() => inflight.delete(key));
+  work.catch(() => {});
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(Object.assign(new Error('Portal call timeout'), { code: 'TIMEOUT' }));
+    }, ms);
   });
-  return Promise.race([
-    Promise.resolve(promise)
-      .catch((err) => {
-        const msg = String(err?.message || '');
-        if (msg === 'SESSION_EXPIRED' || err?.status === 401 || err?.status === 403 || err?.name === 'RcmAuthError') {
-          return { ok: false, sessionExpired: true, error: msg };
-        }
-        return { ...fallback, error: msg };
-      })
-      .finally(() => {
-        if (timer) clearTimeout(timer);
-      }),
-    timeoutPromise
-  ]);
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
-function getIstParts() {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).formatToParts(new Date());
-  const pick = (t, d) => Number(parts.find((p) => p.type === t)?.value) || d;
-  const year = pick('year', new Date().getFullYear());
-  const month = pick('month', new Date().getMonth() + 1);
-  const day = pick('day', new Date().getDate());
-  const hour = pick('hour', 12);
-  const minute = pick('minute', 0);
-  const monthKey = `${year}${String(month).padStart(2, '0')}`;
-  return { year, month, day, hour, minute, monthKey };
+async function fetchPv(session, buyerId, ist) {
+  try {
+    const snap = await withDeadline(`pv:${buyerId}`, CFG.fetchTimeoutMs, (signal) =>
+      rcmGroupScraper.fetchPvOnlyFull(session, buyerId, ist.month, ist.year, { signal }));
+    const status = errorStatus(snap);
+    if (!isBlockStatus(status) && (snap?.sessionExpired || status === 401)) return { sessionExpired: true };
+    if (!snap?.ok || !Number.isFinite(Number(snap.groupPv))) {
+      throw Object.assign(new Error(snap?.error || 'PV fetch failed'), { status });
+    }
+    localFailures = 0;
+    return snap;
+  } catch (err) {
+    if (isSessionExpired(err)) return { sessionExpired: true };
+    notePortalFailure(err);
+    return { ok: false, error: err.message };
+  }
 }
 
-function computeNextCheckIntervalMs(lastActiveAt, ist) {
-  const ageMs = Math.max(0, Date.now() - (new Date(lastActiveAt).getTime() || 0));
-  const isSurgeDay = ist.day <= 3 || ist.day >= 28;
-  const minsOfDay = ist.hour * 60 + ist.minute;
+/* ───────────── login ───────────── */
+const meta = (buyerId, data) => rcmSessionService.updateWatcherSessionMeta(buyerId, data);
+const pushOut = (buyerId, ms, extra = {}) =>
+  meta(buyerId, { ...extra, nextCheckAt: new Date(Date.now() + ms + jitter(30000)) });
 
-  // Night Quiet Window: 00:30 - 06:30 IST
-  if (minsOfDay >= 30 && minsOfDay <= 390) {
-    return (ageMs > 7 * 24 * 60 * 60 * 1000 ? 360 : 90) * 60 * 1000;
-  }
-
-  // Tier 1: Active now (< 30 min)
-  if (ageMs <= 30 * 60 * 1000) {
-    return (isSurgeDay ? 2.5 : 4) * 60 * 1000;
-  }
-  // Tier 2: Daily active (< 48h)
-  if (ageMs <= 48 * 60 * 60 * 1000) {
-    return (isSurgeDay ? 8 : 25) * 60 * 1000;
-  }
-  // Tier 3: Weekly active (2-7 days)
-  if (ageMs <= 7 * 24 * 60 * 60 * 1000) {
-    return (isSurgeDay ? 60 : 180) * 60 * 1000;
-  }
-  // Tier 4: Dormant (> 7 days) - slow check so live updates stay fresh without load
-  return (isSurgeDay ? 180 : 360) * 60 * 1000;
+function loginsLastHour() {
+  loginTimes = loginTimes.filter((t) => Date.now() - t < HOUR);
+  return loginTimes.length;
 }
 
-/**
- * Silent auto-relogin using encrypted rcm_lifeline_credentials ONLY.
- * Returns { session, reason } where reason is 'ok'|'deferred'|'cooldown'|'blocked'|'no_cred'|'bad_cred'|'portal_err'.
- */
-async function tryAutoRelogin(buyerId, tickState) {
-  if (blockedReloginIds.has(buyerId)) {
-    return { session: null, reason: 'blocked' };
+async function tryAutoRelogin(buyerId, tick, tier) {
+  if (tier === 4) return { session: null, reason: 'dormant' };
+
+  const rows = await q(
+    `SELECT password_enc, updated_at FROM rcm_lifeline_credentials
+      WHERE buyer_id = :buyerId AND password_enc IS NOT NULL AND password_enc <> ''
+      ORDER BY updated_at DESC LIMIT 1`,
+    { buyerId: String(buyerId) }
+  );
+  const cred = rows[0];
+  if (!cred) {
+    await pushOut(buyerId, DAY, { needsRelogin: 1 });
+    return { session: null, reason: 'no_cred' };
+  }
+  const credUpdatedAt = String(cred.updated_at);
+  const block = blocked.get(buyerId);
+  if (block) {
+    if (block.credUpdatedAt === credUpdatedAt) {
+      await pushOut(buyerId, DAY);
+      return { session: null, reason: 'blocked' };
+    }
+    blocked.delete(buyerId);
+    reloginAt.delete(buyerId);
   }
 
-  const nowMs = Date.now();
-  const prevAttempt = lastReloginAttemptMap.get(buyerId) || 0;
-  if (nowMs - prevAttempt < RELOGIN_COOLDOWN_MS) {
-    return { session: null, reason: 'cooldown' };
-  }
-
-  if (tickState.relogins >= MAX_RELOGINS_PER_TICK) {
+  const mode = getMode();
+  const perTick = mode === 'ramp' ? 1 : CFG.loginsPerTick;
+  const lowPriorityFull = tier === 3 && (tick.logins > 0 || loginsLastHour() >= Math.floor(CFG.loginsPerHour / 2));
+  if (reloginAt.has(buyerId)) return { session: null, reason: 'cooldown' };
+  if (tick.logins >= perTick || loginsLastHour() >= CFG.loginsPerHour || lowPriorityFull) {
     return { session: null, reason: 'deferred' };
   }
 
-  const seq = getSequelize();
-  const decryptSecret = getDecryptSecret();
-  if (!seq || !decryptSecret) return { session: null, reason: 'portal_err' };
-
-  const [credRows] = await seq.query(
-    `SELECT password_enc
-       FROM rcm_lifeline_credentials
-      WHERE CAST(buyer_id AS UNSIGNED) = :buyerId
-        AND password_enc IS NOT NULL
-        AND password_enc <> ''
-      ORDER BY updated_at DESC
-      LIMIT 1`,
-    { replacements: { buyerId } }
-  ).catch(() => [[]]);
-
-  const rawEnc = credRows && credRows[0] ? credRows[0].password_enc : '';
-  if (!rawEnc) {
-    await rcmSessionService.updateWatcherSessionMeta(buyerId, { needsRelogin: 1 });
-    return { session: null, reason: 'no_cred' };
-  }
-
-  const password = decryptSecret(rawEnc);
+  const decrypt = getDecryptSecret();
+  if (!decrypt) return { session: null, reason: 'deferred' };
+  let password = null;
+  try { password = decrypt(cred.password_enc); } catch (err) { warn('DECRYPT', err); }
   if (!password) {
-    blockedReloginIds.add(buyerId);
-    await rcmSessionService.clearSession(buyerId, { skipMeta: true }).catch(() => {});
-    await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-      needsRelogin: 2,
-      ensureRow: true,
-      nextCheckAt: new Date(nowMs + 24 * 60 * 60 * 1000)
-    });
-    console.warn(`[PV-WATCHER] Auto-relogin PAUSED (decrypt failed, needs_relogin=2) buyerId=${buyerId}`);
-    return { session: null, reason: 'bad_cred' };
+    // Could be a server-side key problem, so do not permanently flag the user in the DB.
+    blocked.set(buyerId, { blockedAt: Date.now(), credUpdatedAt });
+    await pushOut(buyerId, DAY);
+    return { session: null, reason: 'blocked' };
   }
 
-  if (tickState.lastLoginAt > 0) {
-    const waitMs = MIN_LOGIN_GAP_MS - (Date.now() - tickState.lastLoginAt);
-    if (waitMs > 0) await sleep(waitMs);
-  }
+  const gap = lastLoginAt + CFG.loginGapMs + jitter(mode === 'ramp' ? 8000 : 2000) - Date.now();
+  if (gap > 0) await sleep(gap);
+  if (halted(tick) || !portalAllowed()) return { session: null, reason: 'deferred' };
 
-  tickState.relogins += 1;
-  tickState.lastLoginAt = Date.now();
-  lastReloginAttemptMap.set(buyerId, tickState.lastLoginAt);
-  if (lastReloginAttemptMap.size > 3000) lastReloginAttemptMap.clear();
+  tick.logins += 1;
+  stats.logins += 1;
+  lastLoginAt = Date.now();
+  loginTimes.push(lastLoginAt);
+  reloginAt.set(buyerId, lastLoginAt);
 
   try {
     const session = rcmSessionService.createRcmSession({
       buyerId: String(buyerId),
       password,
-      options: { timeout: 20000, requestDelayMin: 250, requestDelayMax: 400, maxRetries: 1, retryBackoffMs: 500 }
+      options: { timeout: 20000, requestDelayMin: 250, requestDelayMax: 400, maxRetries: 0 },
     });
-    await session.login();
+    await governedLogin(() => withDeadline(`login:${buyerId}`, 25000, () => session.login()));
     await rcmSessionService.saveSession(String(buyerId), session);
-    blockedReloginIds.delete(buyerId);
-    consecutivePortalErrors = 0;
-    console.log(`[PV-WATCHER] Auto-relogin OK buyerId=${buyerId}`);
     return { session, reason: 'ok' };
   } catch (err) {
+    if (isPaused(err)) {
+      reloginAt.delete(buyerId);
+      return { session: null, reason: 'deferred' };
+    }
     if (isCredentialError(err)) {
-      blockedReloginIds.add(buyerId);
-      await rcmSessionService.clearSession(buyerId, { skipMeta: true }).catch(() => {});
-      await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-        needsRelogin: 2,
-        ensureRow: true,
-        nextCheckAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      });
-      console.warn(`[PV-WATCHER] Auto-relogin PAUSED (bad credentials, needs_relogin=2) buyerId=${buyerId}`);
+      blocked.set(buyerId, { blockedAt: Date.now(), credUpdatedAt });
+      await rcmSessionService.clearSession(buyerId, { skipMeta: true }).catch((e) => warn('CLEAR', e));
+      await pushOut(buyerId, DAY, { needsRelogin: 2, ensureRow: true });
       return { session: null, reason: 'bad_cred' };
     }
-
-    consecutivePortalErrors += 1;
-    if (consecutivePortalErrors >= 3) {
-      circuitOpenUntil = Date.now() + CIRCUIT_PAUSE_MS;
-      console.warn(`[PV-WATCHER] Circuit breaker open for ${CIRCUIT_PAUSE_MS / 1000}s due to relogin/portal errors`);
-    }
-    await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-      needsRelogin: 1,
-      ensureRow: true,
-      nextCheckAt: new Date(Date.now() + 30 * 60 * 1000)
-    });
-    console.warn(`[PV-WATCHER] Auto-relogin portal error buyerId=${buyerId}: ${err.message}`);
+    await pushOut(buyerId, 30 * MIN, { needsRelogin: 1, ensureRow: true });
     return { session: null, reason: 'portal_err' };
   }
 }
 
-/**
- * Bottom-Up Upline Propagation via rcm_tree_members (Zero Extra RCM Portal Calls)
- */
-async function propagateUpdateToUplines(downlineBuyerId, monthKey) {
-  const seq = getSequelize();
-  if (!seq) return;
-  const numId = Number(downlineBuyerId);
-  if (!Number.isFinite(numId) || numId <= 0) return;
+/* ───────────── write-through sync (DB only, no portal calls) ───────────── */
+function locked(fn) {
+  const run = syncChain.then(fn, fn);
+  syncChain = run.catch(() => {});
+  return run;
+}
 
-  try {
-    const [uplineRows] = await seq.query(
-      `SELECT DISTINCT owner_id AS upline_id
-         FROM rcm_tree_members
-        WHERE buyer_id = :downlineId
-          AND owner_id IS NOT NULL
-          AND owner_id <> :downlineId
-        LIMIT 20`,
-      { replacements: { downlineId: numId } }
-    ).catch(() => [[]]);
-
-    if (!Array.isArray(uplineRows) || uplineRows.length === 0) return;
-
-    const now = new Date();
-    for (const row of uplineRows) {
-      const uplineId = Number(row.upline_id);
-      if (!Number.isFinite(uplineId) || uplineId <= 0) continue;
-
-      await seq.query(
-        `UPDATE rcm_active_view AS up
-         INNER JOIN rcm_active_view AS dn
-                 ON dn.owner_id = :downlineId
-                AND dn.month_key = :monthKey
-                AND dn.buyer_id = up.buyer_id
-            SET up.self_pv = GREATEST(up.self_pv, dn.self_pv),
-                up.amt = GREATEST(up.amt, dn.amt),
-                up.purchase_count = GREATEST(up.purchase_count, dn.purchase_count),
-                up.last_added_pv = IF(dn.self_pv > up.self_pv, ROUND(dn.self_pv - up.self_pv, 2), up.last_added_pv),
-                up.updated_at = :now
-          WHERE up.owner_id = :uplineId
-            AND up.month_key = :monthKey
-            AND (dn.self_pv > up.self_pv OR dn.amt > up.amt)`,
-        { replacements: { downlineId: numId, uplineId, monthKey, now } }
-      ).catch(() => {});
-
-      const [legRows] = await seq.query(
-        `SELECT leg FROM rcm_active_view
-          WHERE owner_id = :uplineId AND month_key = :monthKey AND buyer_id = :downlineId AND leg IS NOT NULL AND leg <> ''
-          LIMIT 1`,
-        { replacements: { uplineId, monthKey, downlineId: numId } }
-      ).catch(() => [[]]);
-
-      const uplineLeg = legRows && legRows[0] ? String(legRows[0].leg).trim() : '';
-      if (uplineLeg) {
-        await seq.query(
-          `INSERT IGNORE INTO rcm_active_view
-             (owner_id, month_key, buyer_id, parent_id, leg, depth, name, self_pv, amt, amt_known,
-              member_state, purchase_count, prev_pv, last_added_pv, first_purchase_at, last_purchase_at,
-              reactivated, run_seq, updated_at)
-           SELECT :uplineId, month_key, buyer_id, parent_id, :uplineLeg, depth, name, self_pv, amt, amt_known,
-                  member_state, purchase_count, prev_pv, last_added_pv, first_purchase_at, last_purchase_at,
-                  reactivated, run_seq, :now
-             FROM rcm_active_view
-            WHERE owner_id = :downlineId AND month_key = :monthKey AND self_pv > 0`,
-          { replacements: { uplineId, uplineLeg, downlineId: numId, monthKey, now } }
-        ).catch(() => {});
-      }
-
-      await rcmSessionService.bumpSessionCheckNow(uplineId).catch(() => {});
-    }
-  } catch (err) {
-    console.warn('[PV-WATCHER UPLINE PROP WARN]:', err.message);
+function invalidate(ownerIds, monthKey) {
+  const av = optional('./rcmActiveView');
+  for (const id of ownerIds) {
+    try { av?.invalidateReportCaches?.(id, { force: true }); } catch (e) { warn('CACHE', e); }
+    try { av?.invalidateCountCache?.(`${id}:${monthKey}`); } catch (e) { warn('CACHE', e); }
   }
 }
 
-async function checkSingleUser(row, ist, tickState) {
+// Assignment order matters: every IF() that compares the old self_pv runs before self_pv is overwritten.
+// member_state is deliberately absent from the UPDATE list, so the existing value is preserved.
+const upsertSql = (where) => `
+INSERT INTO rcm_active_view
+  (owner_id, month_key, buyer_id, parent_id, leg, depth, name, self_pv, amt, amt_known,
+   member_state, purchase_count, prev_pv, last_added_pv, first_purchase_at, last_purchase_at,
+   reactivated, run_seq, updated_at)
+SELECT tm.owner_id, n.month_key, n.buyer_id,
+       CASE WHEN n.parent_id REGEXP '^[0-9]{1,18}$' THEN CAST(n.parent_id AS UNSIGNED) ELSE 0 END,
+       tm.leg, tm.depth,
+       LEFT(COALESCE(NULLIF(TRIM(n.name), ''), t.name, ''), 255),
+       n.self_pv, COALESCE(n.self_repurchase_amt, 0), IF(COALESCE(n.self_repurchase_amt, 0) > 0, 1, 0),
+       COALESCE(t.member_state, 'A'), COALESCE(t.purchase_count, 1), 0, n.self_pv,
+       COALESCE(t.first_purchase_at, :now), :now, COALESCE(t.reactivated, 0), COALESCE(t.run_seq, 0), :now
+  FROM rcm_downline_nodes n
+  JOIN rcm_tree_members tm ON tm.buyer_id = n.buyer_id
+  LEFT JOIN (
+    SELECT buyer_id, MAX(NULLIF(TRIM(name), '')) AS name, MAX(member_state) AS member_state,
+           MAX(purchase_count) AS purchase_count, MIN(first_purchase_at) AS first_purchase_at,
+           MAX(reactivated) AS reactivated, MAX(run_seq) AS run_seq
+      FROM rcm_active_view
+     WHERE month_key = :mKey AND buyer_id IN (:buyers)
+     GROUP BY buyer_id
+  ) t ON t.buyer_id = n.buyer_id
+ WHERE n.month_key = :mKey AND (${where})
+ON DUPLICATE KEY UPDATE
+  name = IF(VALUES(name) <> '', VALUES(name), rcm_active_view.name),
+  purchase_count = IF(VALUES(self_pv) > rcm_active_view.self_pv + 0.05,
+                      COALESCE(rcm_active_view.purchase_count, 0) + 1, rcm_active_view.purchase_count),
+  prev_pv = IF(VALUES(self_pv) > rcm_active_view.self_pv + 0.05, rcm_active_view.self_pv, rcm_active_view.prev_pv),
+  last_added_pv = IF(VALUES(self_pv) > rcm_active_view.self_pv + 0.05,
+                     ROUND(VALUES(self_pv) - rcm_active_view.self_pv, 2), rcm_active_view.last_added_pv),
+  last_purchase_at = IF(VALUES(self_pv) > rcm_active_view.self_pv + 0.05,
+                        VALUES(last_purchase_at), rcm_active_view.last_purchase_at),
+  amt = IF(VALUES(amt) > 0, VALUES(amt), rcm_active_view.amt),
+  amt_known = IF(VALUES(amt) > 0, 1, rcm_active_view.amt_known),
+  self_pv = VALUES(self_pv),
+  leg = VALUES(leg),
+  depth = VALUES(depth),
+  updated_at = VALUES(updated_at)`;
+
+function pairPredicate(rows) {
+  const params = {};
+  const where = rows.map((r, i) => {
+    params[`o${i}`] = r.owner_id;
+    params[`b${i}`] = r.buyer_id;
+    return `(tm.owner_id = :o${i} AND tm.buyer_id = :b${i})`;
+  }).join(' OR ');
+  return { where, params };
+}
+
+function emitDelta(payload) {
+  if (!onPurchaseDelta) return;
+  try {
+    Promise.resolve(onPurchaseDelta(payload)).catch((e) => warn('HOOK', e));
+  } catch (e) { warn('HOOK', e); }
+}
+
+// Node table is the source of truth, so PV can also go DOWN (returns / cancellations).
+function syncBuyers(buyerIds, monthKey, { emitAlerts = true } = {}) {
+  return locked(async () => {
+    const touched = new Set();
+    for (let i = 0; i < buyerIds.length; i += 200) {
+      const buyers = buyerIds.slice(i, i + 200);
+      let lastB = 0;
+      let lastO = 0;
+      for (;;) {
+        const diff = await q(
+          `SELECT tm.owner_id, tm.buyer_id, tm.leg, n.self_pv AS new_pv, n.self_repurchase_amt AS amt,
+                  av.self_pv AS prev_pv, av.buyer_id AS existing, (n.last_synced_at >= :freshSince) AS fresh
+             FROM rcm_downline_nodes n
+             JOIN rcm_tree_members tm ON tm.buyer_id = n.buyer_id
+             LEFT JOIN rcm_active_view av
+               ON av.owner_id = tm.owner_id AND av.month_key = :mKey AND av.buyer_id = tm.buyer_id
+            WHERE n.month_key = :mKey AND n.buyer_id IN (:buyers)
+              AND n.self_pv > :eps AND COALESCE(n.status, 1) = 1
+              AND tm.owner_id <> tm.buyer_id AND tm.owner_id NOT IN (:excluded)
+              AND (av.buyer_id IS NULL OR ABS(n.self_pv - COALESCE(av.self_pv, 0)) > :eps
+                   OR (n.self_repurchase_amt > 0 AND ABS(n.self_repurchase_amt - COALESCE(av.amt, 0)) > :eps)
+                   OR (COALESCE(av.name, '') = '' AND TRIM(COALESCE(n.name, '')) <> ''))
+              AND (tm.buyer_id > :lastB OR (tm.buyer_id = :lastB AND tm.owner_id > :lastO))
+            ORDER BY tm.buyer_id, tm.owner_id
+            LIMIT 100`,
+          { mKey: monthKey, buyers, eps: PV_EPS, excluded: EXCLUDED, lastB, lastO,
+            freshSince: new Date(Date.now() - ALERT_MAX_AGE_MS) }
+        );
+        if (!diff.length) break;
+
+        const { where, params } = pairPredicate(diff);
+        await q(upsertSql(where), {
+          mKey: monthKey, buyers: [...new Set(diff.map((r) => r.buyer_id))], now: new Date(), ...params,
+        });
+        stats.fastUpsertedRows += diff.length;
+
+        const owners = new Set();
+        for (const r of diff) {
+          const ownerId = Number(r.owner_id);
+          const prevPv = round2(r.prev_pv);
+          const newPv = round2(r.new_pv);
+          owners.add(ownerId);
+          touched.add(ownerId);
+          // New row or reactivation: let reconcileOwner refresh that owner's counters.
+          if (!r.existing || prevPv <= PV_EPS) addPending(ownerId);
+          if (emitAlerts && Number(r.fresh) === 1 && newPv - prevPv > PV_EPS) {
+            emitDelta({
+              ownerId, buyerId: Number(r.buyer_id), leg: r.leg, prevPv, newPv,
+              addedPv: round2(newPv - prevPv), amt: round2(r.amt), monthKey,
+            });
+          }
+        }
+        invalidate(owners, monthKey);
+        const last = diff[diff.length - 1];
+        lastB = last.buyer_id;
+        lastO = last.owner_id;
+        if (diff.length < 100) break;
+      }
+
+      // Owner's own row. Single-table UPDATE, so assignment order is left to right.
+      const self = await q(
+        `SELECT av.owner_id, n.self_pv AS new_pv FROM rcm_active_view av
+           JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id AND n.month_key = av.month_key
+          WHERE av.month_key = :mKey AND av.owner_id = av.buyer_id AND av.buyer_id IN (:buyers)
+            AND av.owner_id NOT IN (:excluded)
+            AND n.self_pv > :eps AND ABS(n.self_pv - av.self_pv) > :eps`,
+        { mKey: monthKey, buyers, eps: PV_EPS, excluded: EXCLUDED }
+      );
+      for (const r of self) {
+        await q(
+          `UPDATE rcm_active_view
+              SET purchase_count = IF(:pv > self_pv + 0.05, COALESCE(purchase_count, 0) + 1, purchase_count),
+                  self_pv = :pv,
+                  updated_at = :now
+            WHERE month_key = :mKey AND owner_id = :id AND buyer_id = :id`,
+          { mKey: monthKey, id: r.owner_id, pv: r.new_pv, now: new Date() }
+        );
+        touched.add(Number(r.owner_id));
+        invalidate([Number(r.owner_id)], monthKey);
+      }
+    }
+    return touched;
+  });
+}
+
+async function bumpActiveUplines(ownerIds) {
+  const ids = [...ownerIds].filter((id) => !uplineBumpAt.has(id));
+  if (!ids.length) return;
+  const rows = await q(
+    `SELECT buyer_id FROM rcm_shared_sessions
+      WHERE buyer_id IN (:ids) AND last_active_at >= :since
+      ORDER BY last_active_at DESC LIMIT 10`,
+    { ids, since: new Date(Date.now() - DAY) }
+  );
+  for (const r of rows) {
+    const id = Number(r.buyer_id);
+    uplineBumpAt.set(id, true);
+    await rcmSessionService.bumpSessionCheckNow(id).catch((e) => warn('BUMP', e));
+  }
+}
+
+async function propagateUpdateToUplines(downlineBuyerId, monthKey) {
+  const id = Number(downlineBuyerId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  try {
+    const touched = new Set();
+    const add = (set) => set.forEach((o) => touched.add(o));
+    add(await syncBuyers([id], monthKey));
+    // Only ACTIVE downline buyers; inactive (0 PV) members are never paged.
+    let after = 0;
+    for (;;) {
+      const rows = await q(
+        `SELECT DISTINCT tm.buyer_id
+           FROM rcm_tree_members tm
+           JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
+          WHERE tm.owner_id = :id AND tm.buyer_id <> :id AND tm.buyer_id > :after
+            AND n.month_key = :mKey AND n.self_pv > :eps AND COALESCE(n.status, 1) = 1
+          ORDER BY tm.buyer_id LIMIT 500`,
+        { id, after, mKey: monthKey, eps: PV_EPS }
+      );
+      if (!rows.length) break;
+      add(await syncBuyers(rows.map((r) => Number(r.buyer_id)), monthKey));
+      after = rows[rows.length - 1].buyer_id;
+      if (rows.length < 500) break;
+    }
+    touched.delete(id);
+    await bumpActiveUplines(touched);
+  } catch (err) {
+    warn('UPLINE PROP', err);
+  }
+}
+
+/* ───────────── watcher tick ───────────── */
+const halted = (ctx) => stopped && !ctx.manual;
+
+function tierOf(lastActiveAt) {
+  const age = Date.now() - (lastActiveAt ? new Date(lastActiveAt).getTime() || 0 : 0);
+  if (age <= 30 * MIN) return 1;
+  if (age <= DAY) return 2;
+  if (age <= 7 * DAY) return 3;
+  return 4;
+}
+
+function nextInterval(tier, ist) {
+  const surge = ist.day <= 3 || ist.day >= 28;
+  if (tier === 1) return surge ? 2.5 * MIN : 3 * MIN + jitter(2 * MIN);
+  if (tier === 2) return surge ? 10 * MIN : 20 * MIN + jitter(10 * MIN);
+  if (tier === 3) return 2 * HOUR + jitter(2 * HOUR);
+  return 12 * HOUR + jitter(12 * HOUR);
+}
+
+async function checkSingleUser(row, tick) {
+  const canCall = () => !halted(tick) && portalAllowed();
+  if (!canCall()) return;
   const buyerId = Number(row.buyer_id);
-  const nextIntervalMs = computeNextCheckIntervalMs(row.last_active_at, ist);
-  const jitterMs = Math.floor(Math.random() * 25000);
-  const nextCheckAt = new Date(Date.now() + nextIntervalMs + jitterMs);
+  const ist = getIstParts();
+  const tier = tierOf(row.last_active_at);
+  if (tier === 4) {
+    stats.skippedDormant += 1;
+    await pushOut(buyerId, nextInterval(4, ist));
+    return;
+  }
+  if (inflight.has(`pv:${buyerId}`) || inflight.has(`login:${buyerId}`)) return pushOut(buyerId, 5 * MIN);
 
-  const rowNeedsRelogin = Number(row.needs_relogin || 0) === 1;
-  const rowExpired = !row.expires_at || (new Date(row.expires_at).getTime() <= Date.now());
-
-  let session = (!rowNeedsRelogin && !rowExpired)
+  const expired = !row.expires_at || new Date(row.expires_at).getTime() <= Date.now();
+  let session = Number(row.needs_relogin || 0) === 0 && !expired
     ? await rcmSessionService.getSession(buyerId, { fromWatcher: true })
     : null;
-  let didRelogin = false;
+  let fresh = false;
 
-  if (!session) {
-    const rel = await tryAutoRelogin(buyerId, tickState);
-    if (!rel.session) {
-      if (rel.reason === 'deferred') {
-        await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-          nextCheckAt: new Date(Date.now() + 2 * 60 * 1000)
-        });
-      } else if (rel.reason === 'cooldown') {
-        await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-          nextCheckAt: new Date(Date.now() + 10 * 60 * 1000)
-        });
-      }
-      return;
-    }
-    session = rel.session;
-    didRelogin = true;
+  const login = async () => {
+    const r = await tryAutoRelogin(buyerId, tick, tier);
+    if (r.reason === 'deferred') await pushOut(buyerId, tier === 3 ? 30 * MIN : 2 * MIN);
+    if (r.reason === 'cooldown') await pushOut(buyerId, 10 * MIN);
+    fresh = Boolean(r.session);
+    return r.session;
+  };
+
+  if (!session) session = await login();
+  if (!session || !canCall()) return;
+
+  stats.usersChecked += 1;
+  let snap = await fetchPv(session, buyerId, ist);
+  if (snap.sessionExpired) {
+    await rcmSessionService.clearSession(buyerId, { skipMeta: true }).catch((e) => warn('CLEAR', e));
+    if (fresh) return pushOut(buyerId, 30 * MIN, { needsRelogin: 1 });
+    session = await login();
+    if (!session || !canCall()) return;
+    snap = await fetchPv(session, buyerId, ist);
   }
+  if (!snap.ok) return pushOut(buyerId, 5 * MIN);
 
-  let startedAt = Date.now();
-  let pvSnap = typeof rcmGroupScraper.fetchPvOnlyFull === 'function'
-    ? await withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, buyerId, ist.month, ist.year), 5000, { ok: false, timeout: true })
-    : { ok: false };
-  let elapsedMs = Date.now() - startedAt;
+  const livePv = round2(snap.groupPv);
+  const selfPv = round2(snap.selfPv);
+  const states = await q(
+    'SELECT macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :mKey LIMIT 1',
+    { owner: buyerId, mKey: ist.monthKey }
+  );
+  const state = states[0];
+  const prevPv = round2(state ? state.macro_pv : row.last_macro_pv);
+  const changed = Math.abs(livePv - prevPv) > PV_EPS;
+  const hasGap = Boolean(state) && Math.abs(livePv - round2(state.processed_pv)) > PV_EPS;
 
-  // Token kicked out on RCM side (e.g. login on official RCM app): clear and auto-relogin once
-  if (pvSnap && (pvSnap.sessionExpired || pvSnap.status === 401 || pvSnap.status === 403)) {
-    await rcmSessionService.clearSession(buyerId, { skipMeta: true }).catch(() => {});
-    if (didRelogin) {
-      await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-        needsRelogin: 1,
-        nextCheckAt: new Date(Date.now() + 30 * 60 * 1000)
-      });
-      return;
-    }
-    const rel = await tryAutoRelogin(buyerId, tickState);
-    if (!rel.session) return;
-    session = rel.session;
-    startedAt = Date.now();
-    pvSnap = await withTimeout(rcmGroupScraper.fetchPvOnlyFull(session, buyerId, ist.month, ist.year), 5000, { ok: false, timeout: true });
-    elapsedMs = Date.now() - startedAt;
-    if (pvSnap && (pvSnap.sessionExpired || pvSnap.status === 401 || pvSnap.status === 403)) {
-      await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-        needsRelogin: 1,
-        nextCheckAt: new Date(Date.now() + 30 * 60 * 1000)
-      });
-      return;
-    }
-  }
+  let interval = nextInterval(tier, ist);
+  if (hasGap) interval = Math.min(interval, 10 * MIN);
+  await pushOut(buyerId, interval, { lastMacroPv: livePv, needsRelogin: 0 });
+  if (!changed && !hasGap) return;
 
-  if (!pvSnap || !pvSnap.ok) {
-    consecutivePortalErrors += 1;
-    if (consecutivePortalErrors >= 3) {
-      circuitOpenUntil = Date.now() + CIRCUIT_PAUSE_MS;
-      console.warn(`[PV-WATCHER] Circuit breaker open for ${CIRCUIT_PAUSE_MS / 1000}s due to portal errors/timeouts`);
-    }
-    await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-      nextCheckAt: new Date(Date.now() + 5 * 60 * 1000)
-    });
-    return;
-  }
-
-  if (elapsedMs > SLOW_PORTAL_MS) {
-    consecutivePortalErrors += 1;
-    if (consecutivePortalErrors >= 3) {
-      circuitOpenUntil = Date.now() + CIRCUIT_PAUSE_MS;
-      console.warn(`[PV-WATCHER] Circuit breaker open (slow portal: ${elapsedMs}ms)`);
-    }
-  } else {
-    consecutivePortalErrors = 0;
-  }
-
-  const livePv = round2(pvSnap.groupPv || 0);
-  const liveSelfPv = round2(pvSnap.selfPv || 0);
-  const seq = getSequelize();
-
-  let prevMacroPv = round2(row.last_macro_pv || 0);
-  let prevProcessedPv = 0;
-  if (seq) {
-    const [stRows] = await seq.query(
-      'SELECT macro_pv, processed_pv FROM rcm_sync_state WHERE owner_id = :owner AND month_key = :mKey LIMIT 1',
-      { replacements: { owner: buyerId, mKey: ist.monthKey } }
-    ).catch(() => [[]]);
-    if (stRows && stRows[0]) {
-      prevMacroPv = Math.max(prevMacroPv, round2(stRows[0].macro_pv || 0));
-      prevProcessedPv = round2(stRows[0].processed_pv || 0);
-    }
-  }
-
-  const pvChanged = livePv > 0 && Math.abs(livePv - prevMacroPv) > PV_EPS;
-  const hasGap = livePv > 0 && Math.abs(livePv - prevProcessedPv) > PV_EPS;
-
-  // Gap-aware cap: avoid sleeping 3-6h during daytime while processed_pv lags macro_pv
-  const minsOfDay = ist.hour * 60 + ist.minute;
-  const isNightQuiet = minsOfDay >= 30 && minsOfDay <= 390;
-  const effectiveNextCheckAt = (hasGap && !isNightQuiet)
-    ? new Date(Math.min(nextCheckAt.getTime(), Date.now() + 10 * 60 * 1000 + jitterMs))
-    : nextCheckAt;
-
-  await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-    nextCheckAt: effectiveNextCheckAt,
-    lastMacroPv: livePv > 0 ? livePv : prevMacroPv,
-    needsRelogin: 0
+  await q(
+    `UPDATE rcm_sync_state
+        SET macro_pv = :pv,
+            residual_pv = GREATEST(0, ROUND(:pv - processed_pv, 2)),
+            state = IF(ABS(:pv - processed_pv) > 0.05, 'BOUNDED', state),
+            updated_at = :now
+      WHERE owner_id = :owner AND month_key = :mKey`,
+    { pv: livePv, now: new Date(), owner: buyerId, mKey: ist.monthKey }
+  );
+  socketService?.emitToBuyer?.(buyerId, 'LIFELINES_PV_TICK', {
+    buyerId, monthKey: ist.monthKey, totalPv: livePv, selfPv,
+    deltaPv: round2(livePv - prevPv), updatedAt: new Date().toISOString(),
   });
 
-  if (!pvChanged && !hasGap) {
-    return;
-  }
-
-  if (livePv > 0 && seq) {
-    await seq.query(
-      `UPDATE rcm_sync_state
-          SET macro_pv = :macroPv,
-              residual_pv = GREATEST(0, ROUND(:macroPv - processed_pv, 2)),
-              state = IF(ABS(:macroPv - processed_pv) > 0.05, 'BOUNDED', state),
-              updated_at = :now
-        WHERE owner_id = :owner AND month_key = :mKey`,
-      { replacements: { macroPv: livePv, now: new Date(), owner: buyerId, mKey: ist.monthKey } }
-    ).catch(() => {});
-
-    if (socketService && typeof socketService.emitToBuyer === 'function') {
-      socketService.emitToBuyer(buyerId, 'LIFELINES_PV_TICK', {
-        buyerId,
-        monthKey: ist.monthKey,
-        totalPv: livePv,
-        selfPv: liveSelfPv,
-        deltaPv: round2(livePv - prevMacroPv),
-        updatedAt: new Date().toISOString()
-      });
-    }
-  }
-
-  const lastDeepAt = lastDeepCrawlAtMap.get(buyerId) || 0;
-  if (Date.now() - lastDeepAt >= DEEP_CRAWL_COOLDOWN_MS) {
-    const core = getLifelineCore();
-    if (core && typeof core.triggerBackgroundDeltaCrawl === 'function') {
-      const started = core.triggerBackgroundDeltaCrawl(session, buyerId, { totalPv: livePv, selfPv: liveSelfPv });
-      if (started !== false) {
-        lastDeepCrawlAtMap.set(buyerId, Date.now());
-        if (lastDeepCrawlAtMap.size > 3000) lastDeepCrawlAtMap.clear();
+  if (!deepCrawlAt.has(buyerId) && canCall()) {
+    const core = optional('./lifelineCore');
+    if (core?.triggerBackgroundDeltaCrawl) {
+      // Explicit background context, so the crawl obeys the night shield and RPM budget.
+      const crawl = () => core.triggerBackgroundDeltaCrawl(session, buyerId, { totalPv: livePv, selfPv });
+      const g = governor();
+      const ok = await (g?.runWithContext
+        ? g.runWithContext({ ...governorOpts(), engine: 'bg-crawl' }, crawl)
+        : crawl());
+      if (ok !== false) {
+        deepCrawlAt.set(buyerId, true);
+        requestSweep(60000);
       } else {
-        await rcmSessionService.updateWatcherSessionMeta(buyerId, {
-          nextCheckAt: new Date(Date.now() + 2 * 60 * 1000)
-        });
+        await pushOut(buyerId, 2 * MIN);
       }
     }
   }
-
-  if (pvChanged) {
-    await propagateUpdateToUplines(buyerId, ist.monthKey);
-  }
+  if (changed) await propagateUpdateToUplines(buyerId, ist.monthKey);
 }
 
-async function runWatcherTick() {
-  if (tickRunning) return;
-  if (Date.now() < circuitOpenUntil) return;
+async function runWatcherTick({ manual = false } = {}) {
+  if (tickRunning || halted({ manual }) || !portalAllowed()) return;
   tickRunning = true;
-  const tickState = { relogins: 0, lastLoginAt: 0 };
+  stats.ticks += 1;
+  const tick = { logins: 0, manual };
   try {
-    const dueUsers = await rcmSessionService.getDueWatcherSessions(BATCH_SIZE);
-    if (!dueUsers || dueUsers.length === 0) return;
-
-    const ist = getIstParts();
-    for (const row of dueUsers) {
-      if (Date.now() < circuitOpenUntil) break;
+    const size = getMode() === 'ramp' ? Math.max(1, Math.floor(CFG.batch / 2)) : CFG.batch;
+    const due = await rcmSessionService.getDueWatcherSessions(size);
+    for (const row of due || []) {
+      if (halted(tick) || !portalAllowed()) break;
+      const run = () => checkSingleUser(row, tick);
       try {
-        await checkSingleUser(row, ist, tickState);
+        const g = governor();
+        await (g?.runWithContext ? g.runWithContext(governorOpts(), run) : run());
       } catch (err) {
-        console.warn(`[PV-WATCHER USER ${row.buyer_id} WARN]:`, err.message);
+        warn(`USER ${row.buyer_id}`, err);
+        await pushOut(row.buyer_id, 5 * MIN).catch(() => {});
       }
-      await sleep(1300 + Math.floor(Math.random() * 1000));
+      await sleep(1300 + jitter(getMode() === 'ramp' ? 3000 : 1000));
     }
   } catch (err) {
-    console.warn('[PV-WATCHER TICK WARN]:', err.message);
+    warn('TICK', err);
   } finally {
     tickRunning = false;
   }
 }
 
-async function runDbReconcileSweep() {
-  if (reconcileSweepRunning) return;
-  reconcileSweepRunning = true;
-  const sweepStartMs = Date.now();
-  const since = new Date(lastReconcileSweepAt);
+/* ───────────── incremental reconcile sweep ───────────── */
+async function runDbReconcileSweep({ manual = false } = {}) {
+  if (sweepRunning || halted({ manual })) return;
+  sweepRunning = true;
   try {
-    const seq = getSequelize();
-    if (!seq) return;
-    let activeView = null;
-    try { activeView = require('./rcmActiveView'); } catch {}
-    if (!activeView || typeof activeView.reconcileOwner !== 'function') return;
-
-    const ist = getIstParts();
-    const staleSet = new Set();
-
-    // A) Active count drift between rcm_active_view / rcm_sync_state / rcm_downline_nodes
-    const [countDrift] = await seq.query(
-      `SELECT m.owner_id
-         FROM rcm_tree_meta m
-         LEFT JOIN rcm_sync_state st ON st.owner_id = m.owner_id AND st.month_key = :mKey
-         LEFT JOIN (
-           SELECT owner_id,
-                  COUNT(*) AS av_total,
-                  SUM(CASE WHEN buyer_id <> owner_id THEN 1 ELSE 0 END) AS av_buyers
-             FROM rcm_active_view
-            WHERE month_key = :mKey
-            GROUP BY owner_id
-         ) av ON av.owner_id = m.owner_id
-         LEFT JOIN (
-           SELECT tm.owner_id,
-                  COUNT(DISTINCT CASE WHEN n.self_pv > 0 AND n.status = 1 THEN n.buyer_id END) AS node_active
-             FROM rcm_tree_members tm
-             JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
-            GROUP BY tm.owner_id
-         ) dn ON dn.owner_id = m.owner_id
-        WHERE m.owner_id <> 8917422
-          AND (
-            COALESCE(av.av_buyers, 0) <> COALESCE(dn.node_active, 0)
-            OR (st.owner_id IS NOT NULL AND COALESCE(st.buyers, 0) NOT IN (COALESCE(av.av_buyers, 0), COALESCE(av.av_total, 0)))
-          )`,
-      { replacements: { mKey: ist.monthKey } }
-    ).catch(() => [[]]);
-    for (const r of countDrift || []) staleSet.add(Number(r.owner_id));
-
-    // B) Fast active-only membership check (no REGEXP / CAST join, avoids 30s timeout)
-    const [activeNodes] = await seq.query(
-      `SELECT buyer_id, parent_id
-         FROM rcm_downline_nodes
-        WHERE month_key = :mKey
-          AND self_pv > 0.05
-          AND COALESCE(status, 1) = 1
-          AND parent_id IS NOT NULL`,
-      { replacements: { mKey: ist.monthKey } }
-    ).catch(() => [[]]);
-    const [metaRows] = await seq.query(
-      `SELECT owner_id FROM rcm_tree_meta WHERE owner_id <> 8917422`
-    ).catch(() => [[]]);
-    const metaOwnerSet = new Set((metaRows || []).map((r) => Number(r.owner_id)));
-
-    const edges = [];
-    const lookupSet = new Set();
-    for (const r of activeNodes || []) {
-      const bid = Number(r.buyer_id);
-      const pStr = String(r.parent_id || '').trim();
-      if (!Number.isFinite(bid) || bid <= 0 || !/^\d+$/.test(pStr)) continue;
-      const pid = Number(pStr);
-      if (!Number.isFinite(pid) || pid <= 0) continue;
-      edges.push([bid, pid]);
-      lookupSet.add(bid);
-      lookupSet.add(pid);
+    const { monthKey } = getIstParts();
+    if (!sweepState || sweepState.monthKey !== monthKey) {
+      sweepState = { monthKey, since: new Date(watermark), startedAt: Date.now(), after: 0 };
     }
 
-    if (edges.length > 0 && lookupSet.size > 0) {
-      const lookupIds = [...lookupSet];
-      const ownersByBuyer = new Map();
-      for (let i = 0; i < lookupIds.length; i += 500) {
-        const slice = lookupIds.slice(i, i + 500);
-        const [memRows] = await seq.query(
-          `SELECT owner_id, buyer_id
-             FROM rcm_tree_members
-            WHERE owner_id <> 8917422
-              AND buyer_id IN (:ids)`,
-          { replacements: { ids: slice } }
-        ).catch(() => [[]]);
-        for (const mr of memRows || []) {
-          const bid = Number(mr.buyer_id);
-          const oid = Number(mr.owner_id);
-          let s = ownersByBuyer.get(bid);
-          if (!s) { s = new Set(); ownersByBuyer.set(bid, s); }
-          s.add(oid);
-        }
+    for (let page = 0; page < CFG.maxPagesPerSweep && !halted({ manual }); page += 1) {
+      const rows = await q(
+        `SELECT buyer_id FROM rcm_downline_nodes
+          WHERE month_key = :mKey AND last_synced_at >= :since AND buyer_id > :after
+          ORDER BY buyer_id LIMIT 500`,
+        { mKey: monthKey, since: sweepState.since, after: sweepState.after }
+      );
+      if (rows.length) {
+        const ids = rows.map((r) => Number(r.buyer_id));
+        await syncBuyers(ids, monthKey, { emitAlerts: !bootBackfill });
+
+        const dropped = await q(
+          `SELECT DISTINCT av.owner_id FROM rcm_active_view av
+             JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id AND n.month_key = av.month_key
+            WHERE av.month_key = :mKey AND av.buyer_id IN (:ids) AND av.owner_id <> av.buyer_id
+              AND av.owner_id NOT IN (:excluded) AND av.self_pv > :eps
+              AND (n.self_pv IS NULL OR n.self_pv <= :eps OR COALESCE(n.status, 1) <> 1)`,
+          { mKey: monthKey, ids, eps: PV_EPS, excluded: EXCLUDED }
+        );
+        dropped.forEach((r) => addPending(Number(r.owner_id)));
+
+        // Owners with no usable watcher session still get a fresh macro_pv.
+        await q(
+          `UPDATE rcm_sync_state st
+             JOIN rcm_downline_nodes n ON n.buyer_id = st.owner_id AND n.month_key = st.month_key
+             LEFT JOIN rcm_shared_sessions s ON s.buyer_id = st.owner_id
+              SET st.macro_pv = n.total_group_pv,
+                  st.residual_pv = GREATEST(0, ROUND(n.total_group_pv - st.processed_pv, 2)),
+                  st.updated_at = :now
+            WHERE st.month_key = :mKey AND st.owner_id IN (:ids) AND st.owner_id NOT IN (:excluded)
+              AND (s.buyer_id IS NULL OR s.needs_relogin <> 0)
+              AND n.total_group_pv > COALESCE(st.macro_pv, 0) + :eps`,
+          { mKey: monthKey, ids, excluded: EXCLUDED, eps: PV_EPS, now: new Date() }
+        );
+        sweepState.after = ids[ids.length - 1];
       }
-      for (const [bid, pid] of edges) {
-        const childOwners = ownersByBuyer.get(bid);
-        if (metaOwnerSet.has(pid) && pid !== bid && (!childOwners || !childOwners.has(pid))) {
-          staleSet.add(pid);
-        }
-        const parentOwners = ownersByBuyer.get(pid);
-        if (parentOwners) {
-          for (const up of parentOwners) {
-            if (up !== bid && (!childOwners || !childOwners.has(up))) {
-              staleSet.add(up);
-            }
-          }
-        }
+      if (rows.length < 500) {
+        // Wide overlap: tree_members links can land after the node row. Re-reading is idempotent.
+        watermark = sweepState.startedAt - 10 * MIN;
+        sweepState = null;
+        bootBackfill = false;
+        break;
       }
     }
 
-    // C) Fast in-place SQL sync for active PV drift (includes owner self-rows, skips heavy reconcileOwner)
-    const [pvUpdOwners] = await seq.query(
-      `SELECT DISTINCT av.owner_id
-         FROM rcm_active_view av
-         JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id
-        WHERE av.month_key = :mKey
-          AND n.month_key = :mKey
-          AND av.owner_id <> 8917422
-          AND COALESCE(n.self_pv, 0) > 0.05
-          AND ABS(COALESCE(n.self_pv, 0) - COALESCE(av.self_pv, 0)) > 0.05`,
-      { replacements: { mKey: ist.monthKey } }
-    ).catch(() => [[]]);
-    if (pvUpdOwners && pvUpdOwners.length > 0) {
-      await seq.query(
-        `UPDATE rcm_active_view av
-           JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id
-            SET av.prev_pv = IF(n.self_pv > av.self_pv, av.self_pv, av.prev_pv),
-                av.last_added_pv = IF(n.self_pv > av.self_pv, ROUND(n.self_pv - av.self_pv, 2), av.last_added_pv),
-                av.self_pv = n.self_pv,
-                av.amt = IF(COALESCE(n.self_repurchase_amt, 0) > 0, n.self_repurchase_amt, av.amt),
-                av.updated_at = :now
-          WHERE av.month_key = :mKey
-            AND n.month_key = :mKey
-            AND av.owner_id <> 8917422
-            AND COALESCE(n.self_pv, 0) > 0.05
-            AND ABS(COALESCE(n.self_pv, 0) - COALESCE(av.self_pv, 0)) > 0.05`,
-        { replacements: { mKey: ist.monthKey, now: new Date() } }
-      ).catch(() => {});
-      for (const r of pvUpdOwners) {
-        const oid = Number(r.owner_id);
-        if (typeof activeView.invalidateReportCaches === 'function') {
-          try { activeView.invalidateReportCaches(oid, { force: true }); } catch {}
-        }
-        if (typeof activeView.invalidateCountCache === 'function') {
-          try { activeView.invalidateCountCache(`${oid}:${ist.monthKey}`); } catch {}
-        }
-      }
-      console.log(`[DB-RECONCILE SWEEP] pvSyncOwners=[${pvUpdOwners.map((r) => r.owner_id).join(',')}]`);
-    }
-
-    // Only enqueue reconcileOwner for downline rows that dropped to zero
-    const [zeroDrift] = await seq.query(
-      `SELECT DISTINCT av.owner_id
-         FROM rcm_active_view av
-         JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id
-        WHERE av.month_key = :mKey
-          AND n.month_key = :mKey
-          AND av.owner_id <> 8917422
-          AND av.buyer_id <> av.owner_id
-          AND COALESCE(n.self_pv, 0) <= 0.05`,
-      { replacements: { mKey: ist.monthKey } }
-    ).catch(() => [[]]);
-    for (const r of zeroDrift || []) staleSet.add(Number(r.owner_id));
-
-    // Sync stale macro_pv upward for owners without active watcher sessions (e.g. needs_relogin=2 / null)
-    await seq.query(
-      `UPDATE rcm_sync_state st
-         JOIN rcm_downline_nodes r ON r.buyer_id = st.owner_id
-         LEFT JOIN rcm_shared_sessions s ON s.buyer_id = st.owner_id
-          SET st.macro_pv = r.total_group_pv,
-              st.residual_pv = GREATEST(0, ROUND(r.total_group_pv - st.processed_pv, 2)),
-              st.updated_at = :now
-        WHERE st.month_key = :mKey
-          AND st.owner_id <> 8917422
-          AND (s.buyer_id IS NULL OR s.needs_relogin <> 0)
-          AND r.total_group_pv > COALESCE(st.macro_pv, 0) + 0.05`,
-      { replacements: { mKey: ist.monthKey, now: new Date() } }
-    ).catch(() => {});
-
-    const nowMs = Date.now();
-    const candidates = [...staleSet]
-      .filter((id) => Number.isFinite(id) && id > 0 && id !== 8917422)
-      .filter((id) => nowMs - (lastReconcileAtMap.get(id) || 0) >= RECONCILE_OWNER_COOLDOWN_MS)
-      .slice(0, MAX_RECONCILE_PER_SWEEP);
-
-    const reconciled = [];
-    for (const oid of candidates) {
+    const av = optional('./rcmActiveView');
+    let done = 0;
+    for (const ownerId of pendingReconcile) {
+      if (done >= CFG.maxReconcile || halted({ manual }) || !av?.reconcileOwner) break;
+      if (reconcileAt.has(ownerId)) continue;
+      reconcileAt.set(ownerId, true);
+      done += 1;
       try {
-        await activeView.reconcileOwner({ ownerId: oid, monthKey: ist.monthKey, dryRun: false, force: true });
-        lastReconcileAtMap.set(oid, Date.now());
-        if (lastReconcileAtMap.size > 3000) lastReconcileAtMap.clear();
-        reconciled.push(oid);
+        await locked(() => av.reconcileOwner({ ownerId, monthKey, dryRun: false, force: true }));
+        pendingReconcile.delete(ownerId);
+        invalidate([ownerId], monthKey);
       } catch (err) {
-        console.warn(`[DB-RECONCILE SWEEP] owner=${oid} warn: ${err.message}`);
+        warn(`RECONCILE ${ownerId}`, err);
       }
-      await sleep(250);
     }
-
-    lastReconcileSweepAt = sweepStartMs - 60 * 1000;
-    if (reconciled.length > 0) {
-      console.log(`[DB-RECONCILE SWEEP] reconciled=${reconciled.length} owners=[${reconciled.join(',')}] ms=${Date.now() - sweepStartMs}`);
-    }
+    stats.sweeps += 1;
   } catch (err) {
-    console.warn('[DB-RECONCILE SWEEP WARN]:', err.message);
+    warn('SWEEP', err); // watermark is not advanced, so the same window is retried
   } finally {
-    reconcileSweepRunning = false;
+    sweepRunning = false;
   }
 }
 
-function initPvWatcher() {
-  if (watcherTimer) return;
+/* ───────────── lifecycle ───────────── */
+function requestSweep(delayMs = 5000) {
+  if (!started || debounceTimer) return;
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    runDbReconcileSweep();
+  }, delayMs);
+  debounceTimer.unref?.();
+}
+
+function initPvWatcher(options = {}) {
+  if (typeof options.onPurchaseDelta === 'function') onPurchaseDelta = options.onPurchaseDelta;
+  if (started) return;
   if (String(process.env.ENABLE_PV_WATCHER || 'false').toLowerCase() !== 'true') {
     console.log('[PV-WATCHER] Disabled via ENABLE_PV_WATCHER=false');
     return;
   }
   const role = String(process.env.SERVER_ROLE || 'all').toLowerCase();
   if (role === 'api') {
-    console.log('[PV-WATCHER] Skipped on SERVER_ROLE=api (handled by worker device)');
+    console.log('[PV-WATCHER] Skipped on SERVER_ROLE=api');
     return;
   }
-
-  rcmSessionService.ensureSessionTable().catch(() => {});
-  watcherTimer = setInterval(() => {
-    runWatcherTick().catch(() => {});
-  }, TICK_INTERVAL_MS);
-  if (typeof watcherTimer.unref === 'function') watcherTimer.unref();
-  // Start DB-only fan-out reconcile sweep 3 min after boot (avoids colliding with initial GRAPH BUILD)
-  reconcileBootTimer = setTimeout(() => {
-    runDbReconcileSweep().catch(() => {});
-  }, 180000);
-  if (typeof reconcileBootTimer.unref === 'function') reconcileBootTimer.unref();
-  reconcileSweepTimer = setInterval(() => {
-    runDbReconcileSweep().catch(() => {});
-  }, RECONCILE_SWEEP_MS);
-  if (typeof reconcileSweepTimer.unref === 'function') reconcileSweepTimer.unref();
-  gapHunterService.initGapHunter({
-    onDataChanged: () => {
-      if (gapReconcileDebounceTimer) return;
-      gapReconcileDebounceTimer = setTimeout(() => {
-        gapReconcileDebounceTimer = null;
-        runDbReconcileSweep().catch(() => {});
-      }, 5000);
-      if (typeof gapReconcileDebounceTimer.unref === 'function') gapReconcileDebounceTimer.unref();
-    }
-  });
-  console.log(`[PV-WATCHER] Started (role=${role}, tick=${TICK_INTERVAL_MS / 1000}s, batch=${BATCH_SIZE}, maxRelogins=${MAX_RELOGINS_PER_TICK}, reconcileSweep=${RECONCILE_SWEEP_MS / 1000}s)`);
+  started = true;
+  stopped = false;
+  bootBackfill = true;
+  rcmSessionService.ensureSessionTable().catch((e) => warn('TABLE', e));
+  timers = [
+    setInterval(() => runWatcherTick(), CFG.tickMs),
+    setTimeout(() => runDbReconcileSweep(), 3 * MIN),
+    setInterval(() => runDbReconcileSweep(), CFG.sweepMs),
+  ];
+  timers.forEach((t) => t.unref?.());
+  gapHunterService.initGapHunter({ onDataChanged: () => requestSweep() });
+  console.log(`[PV-WATCHER] Started role=${role} tick=${CFG.tickMs / 1000}s batch=${CFG.batch} logins/hour=${CFG.loginsPerHour}`);
 }
 
 function stopPvWatcher() {
-  if (watcherTimer) {
-    clearInterval(watcherTimer);
-    watcherTimer = null;
-  }
-  if (reconcileBootTimer) {
-    clearTimeout(reconcileBootTimer);
-    reconcileBootTimer = null;
-  }
-  if (reconcileSweepTimer) {
-    clearInterval(reconcileSweepTimer);
-    reconcileSweepTimer = null;
-  }
-  if (gapReconcileDebounceTimer) {
-    clearTimeout(gapReconcileDebounceTimer);
-    gapReconcileDebounceTimer = null;
-  }
+  stopped = true;
+  started = false;
+  timers.forEach((t) => clearTimeout(t));
+  timers = [];
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = null;
   gapHunterService.stopGapHunter();
+}
+
+function getWatcherDiagnostics() {
+  const ist = getIstParts();
+  const mode = getMode(ist);
+  return {
+    started, tickRunning, sweepRunning, mode, ist,
+    nightShield: mode === 'night',
+    ...stats,
+    reloginsLastHour: loginsLastHour(),
+    blockedUsers: blocked.size,
+    pendingReconcile: pendingReconcile.size,
+    watermark: new Date(watermark).toISOString(),
+    portalPausedUntil: Math.max(blockedUntil, localOpenUntil) || null,
+    governor: governor()?.getStatus?.() ?? 'fallback',
+  };
 }
 
 module.exports = {
@@ -799,5 +862,6 @@ module.exports = {
   stopPvWatcher,
   propagateUpdateToUplines,
   runWatcherTick,
-  runDbReconcileSweep
+  runDbReconcileSweep,
+  getWatcherDiagnostics,
 };

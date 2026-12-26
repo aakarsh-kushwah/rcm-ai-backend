@@ -1,3 +1,4 @@
+/* rcm-step4-smart-report-cron */
 'use strict';
 
 const models = require('../models');
@@ -480,6 +481,33 @@ function cleanMonth(val) {
   return /^\d{6}$/.test(s) ? s : '';
 }
 
+
+async function runSmartReportSyncAllRoots(reason = 'daily-smart-report') {
+  const smartSvc = require('./smartReportService');
+  const rcmSession = require('./rcmSessionService');
+  const [roots] = await sequelize.query(
+    'SELECT DISTINCT owner_id AS root_id FROM rcm_tree_members WHERE owner_id IS NOT NULL LIMIT 100'
+  ).catch(() => [[]]);
+
+  let synced = 0;
+  let skipped = 0;
+  for (const row of (roots || [])) {
+    const rootId = Number(row.root_id);
+    if (!rootId) continue;
+    try {
+      const sess = await rcmSession.getSession(rootId).catch(() => null);
+      if (!sess || !sess.client) { skipped += 1; continue; }
+      await smartSvc.syncSmartReportForRoot(rootId, sess);
+      synced += 1;
+      await new Promise((r) => setTimeout(r, 1500));
+    } catch (e) {
+      logger.warn({ rootId, reason, err: e.message }, '[CLOSING-CRON] Smart Report sync skipped for root');
+    }
+  }
+  logger.info({ reason, synced, skipped }, '✅ [CLOSING-CRON] Smart Report auto-sync finished');
+  return { synced, skipped };
+}
+
 let schedulerTimer = null;
 const triggeredSlots = new Set();
 
@@ -495,6 +523,29 @@ function initClosingCronJobs() {
     if (triggeredSlots.size > 200) {
       triggeredSlots.clear();
     }
+
+    // Daily 03:30 IST: Smart Report profile + past-6-month sync
+    if (ist.hour === 3 && ist.minute === 30) {
+      const slotKey = `${dateStamp}-03:30-smart`;
+      if (!triggeredSlots.has(slotKey)) {
+        triggeredSlots.add(slotKey);
+        runSmartReportSyncAllRoots('daily-03:30-ist').catch((err) => {
+          logger.error({ err: err.message }, '❌ [CLOSING-CRON] Daily Smart Report sync failed');
+        });
+      }
+    }
+
+    // 1st of every month at 06:15 IST: Post-closing Smart Report reconciliation lock
+    if (ist.day === 1 && ist.hour === 6 && ist.minute === 15) {
+      const slotKey = `${dateStamp}-06:15-smart-reconcile`;
+      if (!triggeredSlots.has(slotKey)) {
+        triggeredSlots.add(slotKey);
+        runSmartReportSyncAllRoots('month-start-06:15-ist-reconcile').catch((err) => {
+          logger.error({ err: err.message }, '❌ [CLOSING-CRON] 1st-of-month Smart Report reconcile failed');
+        });
+      }
+    }
+
 
     // Last day of every month at 23:59 IST (and 23:58 IST pre-lock)
     if (isLastDayOfMonthIst(now) && ist.hour === 23 && (ist.minute === 58 || ist.minute === 59)) {
@@ -542,6 +593,7 @@ module.exports = {
   initClosingCronJobs,
   stopClosingCronJobs,
   runMonthEndClosingJob,
+  runSmartReportSyncAllRoots,
   syncSingleRootSnapshot,
   getCurrentMonthKey,
   getPreviousMonthKey

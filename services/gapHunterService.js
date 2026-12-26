@@ -1,4 +1,6 @@
 'use strict';
+/* rcm-patch-v3 */
+/* rcm-patch-v1 */
 
 /**
  * Resumable Frontier Gap-Hunter + Missing-Amount Micro Retry + Per-Leg Audit.
@@ -16,14 +18,16 @@ const PORTAL_PAUSE_BACKOFF_MS = 3 * 60 * 1000;
 const EPS = 0.05;
 const GAP_THRESHOLD = 1.0;
 const MAX_UINT32 = 4294967295;
-const SUPER_ROOT_ID = 8917422;
+const portalGovernor = require('./portalGovernor');
+const SUPER_ROOT_ID = String(process.env.GAP_HUNTER_EXCLUDED_OWNERS || '8917422')
+  .split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);
+if (!SUPER_ROOT_ID.length) SUPER_ROOT_ID.push(0);
 
 let timer = null;
 let bootTimer = null;
 let running = false;
 let pausedUntil = 0;
 let onDataChangedCb = null;
-let nightTickSkip = 0;
 
 // Cooldown maps: id -> { until: ms, fails: number }
 const frontierCooldown = new Map();
@@ -134,7 +138,7 @@ async function loadOwnerCoverage(seq) {
        FROM rcm_shared_sessions s
        LEFT JOIN rcm_tree_meta m ON m.owner_id = s.buyer_id
       WHERE s.needs_relogin = 0
-        AND s.buyer_id <> :superRoot
+        AND s.buyer_id NOT IN (:superRoot)
         AND s.expires_at > NOW()`,
     { replacements: { superRoot: SUPER_ROOT_ID } }
   ).catch(() => [[]]);
@@ -156,7 +160,7 @@ async function getCandidateOwnerIds(seq, buyerId, activeOwnerSizes, deadSessions
     `SELECT owner_id
        FROM rcm_tree_members
       WHERE buyer_id = :bid
-        AND owner_id <> :superRoot`,
+        AND owner_id NOT IN (:superRoot)`,
     { replacements: { bid: buyerId, superRoot: SUPER_ROOT_ID } }
   ).catch(() => [[]]);
 
@@ -186,7 +190,7 @@ async function syncAmtToActiveView(seq, activeView, buyerId, mKey, amt, now) {
   const [owners] = await seq.query(
     `SELECT DISTINCT owner_id
        FROM rcm_active_view
-      WHERE buyer_id = :bid AND month_key = :mKey AND owner_id <> :superRoot`,
+      WHERE buyer_id = :bid AND month_key = :mKey AND owner_id NOT IN (:superRoot)`,
     { replacements: { bid: buyerId, mKey, superRoot: SUPER_ROOT_ID } }
   ).catch(() => [[]]);
 
@@ -198,7 +202,7 @@ async function syncAmtToActiveView(seq, activeView, buyerId, mKey, amt, now) {
             updated_at = :now
       WHERE buyer_id = :bid
         AND month_key = :mKey
-        AND owner_id <> :superRoot`,
+        AND owner_id NOT IN (:superRoot)`,
     { replacements: { amt: round2(amt), now, bid: buyerId, mKey, superRoot: SUPER_ROOT_ID } }
   ).catch(() => {});
   invalidateOwners(activeView, owners.map((r) => r.owner_id), mKey);
@@ -208,7 +212,7 @@ async function syncPvToActiveView(seq, activeView, buyerId, mKey, selfPv, now) {
   const [owners] = await seq.query(
     `SELECT DISTINCT owner_id
        FROM rcm_active_view
-      WHERE buyer_id = :bid AND month_key = :mKey AND owner_id <> :superRoot
+      WHERE buyer_id = :bid AND month_key = :mKey AND owner_id NOT IN (:superRoot)
         AND ABS(COALESCE(self_pv, 0) - :spv) > :eps`,
     { replacements: { bid: buyerId, mKey, superRoot: SUPER_ROOT_ID, spv: round2(selfPv), eps: EPS } }
   ).catch(() => [[]]);
@@ -222,7 +226,7 @@ async function syncPvToActiveView(seq, activeView, buyerId, mKey, selfPv, now) {
             updated_at = :now
       WHERE buyer_id = :bid
         AND month_key = :mKey
-        AND owner_id <> :superRoot
+        AND owner_id NOT IN (:superRoot)
         AND ABS(COALESCE(self_pv, 0) - :spv) > :eps`,
     { replacements: { spv: round2(selfPv), now, bid: buyerId, mKey, eps: EPS } }
   ).catch(() => {});
@@ -235,7 +239,8 @@ async function verifyDropWithReread(scraper, session, buyerId, ist, candidatePv,
   }
   await sleep(350 + jitter(250));
   const check = await scraper.fetchPvOnlyFull(session, buyerId, ist.month, ist.year);
-  if (check && (check.sessionExpired || check.status === 401 || check.status === 403)) {
+  if (check?.status === 403) throw new Error('PORTAL_BLOCKED');
+  if (check && (check.sessionExpired || check.status === 401)) {
     throw new Error('SESSION_EXPIRED');
   }
   if (!check || !check.ok) {
@@ -255,7 +260,7 @@ async function backfillKnownAmountsZeroHits(seq, activeView, mKey) {
        JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id
       WHERE av.month_key = :mKey
         AND n.month_key = :mKey
-        AND av.owner_id <> :superRoot
+        AND av.owner_id NOT IN (:superRoot)
         AND av.amt_known = 0
         AND av.self_pv > :eps
         AND COALESCE(n.self_repurchase_amt, 0) > :eps`,
@@ -271,7 +276,7 @@ async function backfillKnownAmountsZeroHits(seq, activeView, mKey) {
             av.updated_at = :now
       WHERE av.month_key = :mKey
         AND n.month_key = :mKey
-        AND av.owner_id <> :superRoot
+        AND av.owner_id NOT IN (:superRoot)
         AND av.amt_known = 0
         AND av.self_pv > :eps
         AND COALESCE(n.self_repurchase_amt, 0) > :eps`,
@@ -280,6 +285,29 @@ async function backfillKnownAmountsZeroHits(seq, activeView, mKey) {
 
   invalidateOwners(activeView, owners.map((r) => r.owner_id), mKey);
   return num(res && res.affectedRows);
+}
+
+function orderFrontiers(list) {
+  const byId = new Map(list.map((f) => [f.buyerId, f]));
+  const net = new Map(list.map((f) => [f.buyerId, f.gapPv]));
+  const folded = new Set();
+  for (const f of list) {
+    const p = f.gapPv < 0 ? byId.get(f.parentId) : null;
+    if (p && p.gapPv > 0) {
+      net.set(p.buyerId, net.get(p.buyerId) + f.gapPv);
+      folded.add(f.buyerId); // drilling the parent refreshes this child
+    }
+  }
+  const left = list.filter((f) => !folded.has(f.buyerId));
+  const real = left.filter((f) => net.get(f.buyerId) > GAP_THRESHOLD)
+    .sort((a, b) => net.get(b.buyerId) - net.get(a.buyerId));
+  const repair = left.filter((f) => net.get(f.buyerId) <= GAP_THRESHOLD)
+    .sort((a, b) => Math.abs(b.gapPv) - Math.abs(a.gapPv));
+  list.length = 0;
+  for (let i = 0, j = 0; i < real.length || j < repair.length;) {
+    for (let k = 0; k < 3 && i < real.length; k += 1) list.push(real[i++]);
+    if (j < repair.length) list.push(repair[j++]);
+  }
 }
 
 async function scanFrontiersAndLegs(seq, mKey) {
@@ -312,6 +340,7 @@ async function scanFrontiersAndLegs(seq, mKey) {
     const gap = round2(gpv - spv - csum);
     if (Math.abs(gap) > GAP_THRESHOLD) {
       frontiers.push({
+        parentId: Number(r.parent_id) || 0,
         buyerId: Number(r.buyer_id),
         selfPv: round2(spv),
         groupPv: round2(gpv),
@@ -320,7 +349,7 @@ async function scanFrontiersAndLegs(seq, mKey) {
       });
     }
   }
-  frontiers.sort((a, b) => Math.abs(b.gapPv) - Math.abs(a.gapPv));
+  orderFrontiers(frontiers);
 
   // Per-leg invariant audit (summed head portal_pv per leg vs downline rcm_active_view sum)
   const [legRows] = await seq.query(
@@ -334,7 +363,7 @@ async function scanFrontiersAndLegs(seq, mKey) {
                 ROUND(SUM(COALESCE(n.total_group_pv, 0)), 2) AS portal_pv
            FROM rcm_tree_members tm
            JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
-          WHERE tm.owner_id <> :superRoot
+          WHERE tm.owner_id NOT IN (:superRoot)
             AND tm.depth = 1
           GROUP BY tm.owner_id, COALESCE(tm.leg, 'NONE')
          HAVING portal_pv > :thr
@@ -387,7 +416,8 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
 
   // 1) Refresh parent live macro + self PV
   const pvSnap = await scraper.fetchPvOnlyFull(session, pid, ist.month, ist.year);
-  if (pvSnap && (pvSnap.sessionExpired || pvSnap.status === 401 || pvSnap.status === 403)) {
+  if (pvSnap?.status === 403) throw new Error('PORTAL_BLOCKED');
+  if (pvSnap && (pvSnap.sessionExpired || pvSnap.status === 401)) {
     throw new Error('SESSION_EXPIRED');
   }
 
@@ -528,7 +558,13 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
     const prevGroup = prevSameMonth ? num(prev.total_group_pv) : 0;
     const prevAmt = prevSameMonth ? num(prev.self_repurchase_amt) : 0;
     const prevStatus = prev ? Number(prev.status) : 1;
-    const kStatus = k.terminated ? 0 : 1;
+    const hasExplicitStatus = Boolean(k.statusKnown || k.terminated === true);
+    const resolveSafeStatus = (selfPvVal) => {
+      if (selfPvVal > EPS) return 1;
+      if (hasExplicitStatus) return k.terminated ? 0 : 1;
+      return prev ? prevStatus : 1;
+    };
+    const kStatus = resolveSafeStatus(isLeaf ? kGroupPv : prevSelf);
     const kName = k.name ? String(k.name).slice(0, 100) : null;
 
     if (kGroupPv <= EPS) {
@@ -536,7 +572,8 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
         zeroVerifyBudget -= 1;
         await sleep(350 + jitter(200));
         const zCheck = await scraper.fetchPvOnlyFull(session, kNum, ist.month, ist.year);
-        if (zCheck && (zCheck.sessionExpired || zCheck.status === 401 || zCheck.status === 403)) {
+        if (zCheck?.status === 403) throw new Error('PORTAL_BLOCKED');
+        if (zCheck && (zCheck.sessionExpired || zCheck.status === 401)) {
           throw new Error('SESSION_EXPIRED');
         }
         if (zCheck && zCheck.ok && num(zCheck.groupPv) <= EPS && num(zCheck.selfPv) <= EPS) {
@@ -545,7 +582,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
                 SET self_pv = 0, current_pv = 0, total_group_pv = 0, pv = 0,
                     status = :st, month_key = :mKey, last_synced_at = :now
               WHERE buyer_id = :bid`,
-            { replacements: { st: kStatus, mKey, now, bid: kNum } }
+            { replacements: { st: resolveSafeStatus(0), mKey, now, bid: kNum } }
           ).catch(() => {});
           localUpd += 1;
           changedMembership = true;
@@ -572,7 +609,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
            current_pv = IF(VALUES(current_pv) > 0, VALUES(current_pv), current_pv),
            pv = IF(VALUES(pv) > 0, VALUES(pv), pv),
            name = COALESCE(VALUES(name), name),
-           status = VALUES(status),
+           status = IF(VALUES(self_pv) > 0.05, 1, IF(:hasSt = 1, VALUES(status), status)),
            month_key = VALUES(month_key),
            last_synced_at = VALUES(last_synced_at)`,
         {
@@ -587,6 +624,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
             spv: insSelf,
             ipv: Math.min(16777215, Math.max(0, Math.round(insSelf))),
             st: kStatus,
+            hasSt: hasExplicitStatus ? 1 : 0,
             mKey,
             now
           }
@@ -602,10 +640,12 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
         const info = await scraper.fetchDistributorInfo(session, kNum);
         if (info && info.ok && num(info.amt) > 0) {
           const amt = round2(info.amt);
+          const authNewSt = insSelf > EPS ? 1 : (typeof info.terminated === 'boolean' ? (info.terminated ? 0 : 1) : null);
           await seq.query(
             `UPDATE rcm_downline_nodes
                 SET repurchase_amt = :amt,
                     self_repurchase_amt = :amt,
+                    status = COALESCE(:authSt, status),
                     kyc_status = COALESCE(:kyc, kyc_status),
                     name = COALESCE(:nm, name),
                     last_synced_at = :now
@@ -613,6 +653,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
             {
               replacements: {
                 amt,
+                authSt: authNewSt,
                 kyc: info.kycStatus ? String(info.kycStatus).slice(0, 50) : null,
                 nm: info.name ? String(info.name).slice(0, 100) : null,
                 now,
@@ -642,13 +683,14 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
       nextSelf = round2(num(k.selfPv));
     }
 
+    const nextStatus = resolveSafeStatus(nextSelf);
     const parentChanged = String(prev.parent_id || '').trim() !== pidStr;
     const needsDbWrite =
       !prevSameMonth ||
       parentChanged ||
       Math.abs(kGroupPv - prevGroup) > EPS ||
       Math.abs(nextSelf - prevSelf) > EPS ||
-      prevStatus !== kStatus;
+      prevStatus !== nextStatus;
 
     if (needsDbWrite) {
       await seq.query(
@@ -670,7 +712,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
             spv: nextSelf,
             ipv: Math.min(16777215, Math.max(0, Math.round(nextSelf))),
             nm: kName,
-            st: kStatus,
+            st: nextStatus,
             mKey,
             now,
             bid: kNum
@@ -683,7 +725,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
       if (Math.abs(nextSelf - prevSelf) > EPS) {
         await syncPvToActiveView(seq, activeView, kNum, mKey, nextSelf, now);
       }
-      if (parentChanged || (prevSelf <= EPS && nextSelf > EPS) || (prevSelf > EPS && nextSelf <= EPS) || prevStatus !== kStatus) {
+      if (parentChanged || (prevSelf <= EPS && nextSelf > EPS) || (prevSelf > EPS && nextSelf <= EPS) || prevStatus !== nextStatus) {
         changedMembership = true;
       }
     }
@@ -694,10 +736,12 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
       const info = await scraper.fetchDistributorInfo(session, kNum);
       if (info && info.ok && num(info.amt) > 0) {
         const amt = round2(info.amt);
+        const authLeafSt = nextSelf > EPS ? 1 : (typeof info.terminated === 'boolean' ? (info.terminated ? 0 : 1) : null);
         await seq.query(
           `UPDATE rcm_downline_nodes
               SET repurchase_amt = :amt,
                   self_repurchase_amt = :amt,
+                  status = COALESCE(:authSt, status),
                   kyc_status = COALESCE(:kyc, kyc_status),
                   name = COALESCE(:nm, name),
                   last_synced_at = :now
@@ -705,6 +749,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
           {
             replacements: {
               amt,
+              authSt: authLeafSt,
               kyc: info.kycStatus ? String(info.kycStatus).slice(0, 50) : null,
               nm: info.name ? String(info.name).slice(0, 100) : null,
               now,
@@ -760,7 +805,7 @@ async function processUnknownAmounts(seq, scraper, activeView, activeOwnerSizes,
     `SELECT buyer_id, MAX(self_pv) AS max_pv
        FROM rcm_active_view
       WHERE month_key = :mKey
-        AND owner_id <> :superRoot
+        AND owner_id NOT IN (:superRoot)
         AND amt_known = 0
         AND self_pv > :eps
       GROUP BY buyer_id
@@ -824,7 +869,7 @@ async function processUnknownAmounts(seq, scraper, activeView, activeOwnerSizes,
         handled = true;
         break;
       } catch (err) {
-        if (err.message === 'PORTAL_PAUSED') {
+        if ((err.message === 'PORTAL_PAUSED' || err.message === 'PORTAL_BLOCKED')) {
           pausedUntil = Date.now() + PORTAL_PAUSE_BACKOFF_MS;
           console.warn('[GAP-HUNTER] Paused (PORTAL_PAUSED during amt retry)');
           return;
@@ -846,17 +891,16 @@ async function processUnknownAmounts(seq, scraper, activeView, activeOwnerSizes,
 }
 
 async function runGapHunterTick() {
+  const ctx = { engine: 'gap-hunter', priority: 'background' };
+  if (!portalGovernor.canRunBackground(ctx).allowed) return;
+  return portalGovernor.runWithContext(ctx, runGapHunterBody);
+}
+
+async function runGapHunterBody() {
   if (running) return;
   if (Date.now() < pausedUntil) return;
 
   const ist = getIstParts();
-  const minsOfDay = ist.hour * 60 + ist.minute;
-  // Night quiet window (00:30 - 06:30 IST): run only every 5th tick
-  if (minsOfDay >= 30 && minsOfDay <= 390) {
-    nightTickSkip += 1;
-    if (nightTickSkip % 5 !== 0) return;
-  }
-
   running = true;
   const t0 = Date.now();
   const stats = { frontiers: 0, processed: 0, newChildren: 0, updChildren: 0, provZero: 0, amtBackfill: 0, amtFixed: 0, errs: 0, legDrifts: 0 };
@@ -893,6 +937,8 @@ async function runGapHunterTick() {
     // 3) Process highest-gap frontier nodes
     for (const f of picked) {
       if (Date.now() < pausedUntil) break;
+      if (!portalGovernor.claimNode(f.buyerId, 'gap-hunter')) continue;
+      try {
       const owners = await getCandidateOwnerIds(seq, f.buyerId, activeOwnerSizes, deadSessions);
       let done = false;
       for (const oid of owners) {
@@ -906,7 +952,7 @@ async function runGapHunterTick() {
           done = true;
           break;
         } catch (err) {
-          if (err.message === 'PORTAL_PAUSED') {
+          if ((err.message === 'PORTAL_PAUSED' || err.message === 'PORTAL_BLOCKED')) {
             pausedUntil = Date.now() + PORTAL_PAUSE_BACKOFF_MS;
             console.warn('[GAP-HUNTER] Paused (PORTAL_PAUSED during frontier scan)');
             done = true;
@@ -926,6 +972,9 @@ async function runGapHunterTick() {
         }
       }
       if (!done) markCooldown(frontierCooldown, f.buyerId, false);
+      } finally {
+        portalGovernor.releaseNode(f.buyerId, 'gap-hunter');
+      }
       if (Date.now() >= pausedUntil) await sleep(650 + jitter(250));
     }
 
