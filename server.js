@@ -125,7 +125,7 @@ app.use(
 app.use(metricsMiddleware(isInfraPath));
 
 // 3. Security headers (+ optional compression)
-app.use(helmet({ crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" } }));
+app.use(helmet({ crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" }, crossOriginResourcePolicy: { policy: "cross-origin" } }));
 if (ENABLE_APP_COMPRESSION) app.use(compression());
 
 // 4. CORS (MUST be before rate limiter so even 429/5xx responses carry CORS headers)

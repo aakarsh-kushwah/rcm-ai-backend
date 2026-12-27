@@ -409,7 +409,7 @@ exports.getLifelinesOverview = async (req, res) => {
         : safeNumber(stRow.inactive_members, 0);
       const totalTeamCnt = Math.max(baseTotalTeam, activeCnt + inactiveCnt + terminatedCnt);
       const resolvedName = idInfo.name || rootRow.name || `Leader #${rootId}`;
-      const resolvedPhoto = idInfo.custom_photo_url || idInfo.profile_photo_url || idInfo.photo_url || null;
+      const resolvedPhoto = pickPhoto(idInfo);
       const resolvedHighestPin = idInfo.highest_pin || idInfo.max_pin || idInfo.curr_pin || 'ASSOCIATE BUYER';
       const resolvedCurrPin = idInfo.curr_pin || resolvedHighestPin;
       const crawlSt = typeof getCrawlStatusSafe === 'function' ? getCrawlStatusSafe(rootId) : null;

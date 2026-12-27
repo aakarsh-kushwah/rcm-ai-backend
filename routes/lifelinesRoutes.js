@@ -122,6 +122,8 @@ router.param('buyerId', (req, res, next, idVal) => {
 // 4. PUBLIC TIER (Portal Sync & Auth Initialization)
 // ---------------------------------------------------------------------------
 router.post('/sync', routeTimeout(45000), safe('syncLifelines'));
+const { serveAvatar } = require('../services/rcmAvatarService');
+router.get('/avatar/:buyerId', serveAvatar);
 
 // ---------------------------------------------------------------------------
 // 4B. ADMIN TIER (Admin JWT + Role Check — MUST stay above buyer authMiddleware)

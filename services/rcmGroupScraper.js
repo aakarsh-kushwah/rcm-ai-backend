@@ -28,6 +28,7 @@ try {
 }
 
 const { DownlineNode, MemberMonthlySnapshot, RcmIdentity, RcmMonthlyTurnoverHistory, sequelize } = models;
+const { mirrorAvatarToCloudinary, sanitizePhotoUrl } = require('./rcmAvatarService');
 
 let invalidateTreeCache = null;
 
@@ -920,6 +921,7 @@ function parseDownlineItem(item, index) {
 
   const selfPv = parseNum(item.self_pv ?? item.current_pv ?? 0);
   const repurchaseAmt = parseNum(item.amt ?? item.repurchase_amt ?? 0);
+  const statusKnown = hasExplicitStatus(item);
   const status = normalizeNumericStatus(item);
   const sponsor = extractSponsorInfo(item);
 
@@ -927,12 +929,13 @@ function parseDownlineItem(item, index) {
     id: String(rawId),
     name: sanitizeName(item.title || item.name || item.dist_name),
     status,
+    statusKnown,
     selfPv,
     repurchaseAmt,
     leg: item.leg || legLabel(index),
     kycStatus: item.kyc_status || 'A',
     joinDate: parseJoinDate(firstDefined(item.join_date, item.doj, item.joining_date)),
-    photoUrl: firstDefined(item.user_image, item.photo_url, item.image),
+    photoUrl: sanitizePhotoUrl(firstDefined(item.user_image, item.photo_url, item.image)),
     ...sponsor
   };
 }
@@ -1084,6 +1087,26 @@ async function safeUpsert(model, payload, label, { rethrow = false } = {}) {
       }
     } catch (_) {}
   }
+  if (
+    model === DownlineNode &&
+    payload?.buyer_id &&
+    (payload.status === undefined || payload.status === null) &&
+    Number(payload.self_pv ?? payload.current_pv ?? 0) <= MONEY_EPS &&
+    sequelize
+  ) {
+    try {
+      const [exSt] = await sequelize.query(
+        'SELECT status, kyc_status FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1',
+        { replacements: { id: String(payload.buyer_id) } }
+      );
+      if (exSt && exSt[0]) {
+        payload = { ...payload, status: Number(exSt[0].status) };
+        if (payload.kyc_status === undefined && exSt[0].kyc_status) {
+          payload.kyc_status = exSt[0].kyc_status;
+        }
+      }
+    } catch (_) {}
+  }
   try {
     await dbRetry(() => model.upsert(payload), 3, 250);
     if (
@@ -1222,12 +1245,14 @@ async function persistParsedNode(parsed, parentId, level, rootId, monthKey, disc
 
   if (preserveLivePv && DownlineNode && typeof DownlineNode.update === 'function') {
     const structuralUpdate = {
-      status: parsed.status,
-      terminated: parsed.status === 0 ? 1 : 0,
       level: level || 0,
       kyc_status: parsed.kycStatus || 'A',
       last_synced_at: new Date()
     };
+    if (parsed.statusKnown !== false || parsed.status === 0 || round2(parsed.selfPv || 0) > MONEY_EPS) {
+      structuralUpdate.status = parsed.status;
+      structuralUpdate.terminated = parsed.status === 0 ? 1 : 0;
+    }
     if (!isPlaceholderAssociateName(parsed.name)) {
       structuralUpdate.name = String(parsed.name).trim();
     }
@@ -1455,7 +1480,8 @@ async function fetchUserProfile(session, distNo, month, year) {
     const uData = userDataRes?.data?.data || {};
     const pinData = uData.pin_data || {};
 
-    const photoUrl = pData.user_image || pinData.user_image || uData.photo_url || null;
+    const rawPhotoUrl = sanitizePhotoUrl(uData.user_image || pData.user_image || pinData.user_image || uData.photo_url || null);
+    const photoUrl = rawPhotoUrl ? ((await mirrorAvatarToCloudinary(distNo, rawPhotoUrl).catch(() => null)) || rawPhotoUrl) : null;
     const currPin = pData.curr_pin || pinData.pin_description || pinData.pin || uData.curr_pin || 'ASSOCIATE BUYER';
     const maxPin = pData.max_pin || pinData.max_pin || currPin;
     const kycStatus = pData.kyc_status || personal.kyc_status || uData.kyc_status || 'A';
@@ -2248,6 +2274,14 @@ async function runSkeletonSync({
       month_key: monthKey,
       last_synced_at: new Date()
     };
+    if (
+      (payload.status === undefined || payload.status === null) &&
+      existingPrev &&
+      Number(existingPrev.status) === 0 &&
+      round2(payload.self_pv ?? payload.current_pv ?? 0) <= MONEY_EPS
+    ) {
+      payload.status = 0;
+    }
     if (fields.parent_id) {
       payload.parent_id = String(fields.parent_id);
       payload.parent_dist_no = String(fields.parent_id);
@@ -3805,7 +3839,8 @@ async function fetchChildrenOnDemand(rootId, parentId) {
           name: pk.name || `Associate #${pk.id}`,
           groupPv: pk.groupPv || 0,
           selfPv: pk.selfPv || 0,
-          status: pk.terminated ? 0 : 1
+          status: pk.terminated === true ? 0 : 1,
+          statusKnown: typeof pk.terminated === 'boolean'
         });
       }
     }
@@ -3845,7 +3880,7 @@ async function fetchChildrenOnDemand(rootId, parentId) {
           pFull.ok ? pFull.groupPv : (pvById.get(String(kid.id))?.groupPv || liveSelf)
         );
         const liveAmt = dInfo.ok ? round2(dInfo.amt || 0) : 0;
-        const liveStatus = liveSelf > MONEY_EPS ? 1 : (dInfo.ok ? (dInfo.terminated ? 0 : 1) : 1);
+        const liveStatus = liveSelf > MONEY_EPS ? 1 : (dInfo.ok ? (dInfo.terminated ? 0 : 1) : (existingNode && Number(existingNode.status) === 0 ? 0 : 1));
         await safeUpsert(DownlineNode, {
           buyer_id: String(kid.id),
           dist_no: String(kid.id),

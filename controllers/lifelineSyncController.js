@@ -1,3 +1,4 @@
+const { resolveAvatarUrl } = require('../services/rcmAvatarService');
 const { getSmartCache: _lcRedisGet, setSmartCache: _lcRedisSet } = require('../config/redis');
 'use strict';
 
@@ -342,6 +343,17 @@ exports.syncLifelines = async (req, res) => {
       _stRow = _pair[1];
     } catch {}
     const _macroSelfPv = safeNumber(firstDefined(macroInfo.selfPv, macroInfo.self_pv, 0), 0);
+    let _resolvedPhoto = macroInfo?.photo_url || macroInfo?.photoUrl || macroInfo?.identity?.photo_url || '';
+    if (!_resolvedPhoto) {
+      _resolvedPhoto = (await Promise.race([
+        resolveAvatarUrl(buyerId).catch(() => ''),
+        new Promise((resolve) => setTimeout(() => resolve(''), 3000))
+      ])) || '';
+    }
+    const _identityOut = {
+      ...(macroInfo?.identity || { buyer_id: buyerId }),
+      ...(_resolvedPhoto ? { photo_url: _resolvedPhoto, photoUrl: _resolvedPhoto } : {})
+    };
 
     sendSafe(res, 200, {
       success: true,
@@ -351,13 +363,13 @@ exports.syncLifelines = async (req, res) => {
       token,
       lifelinesToken: token,
       buyerId,
-      identity: macroInfo?.identity || { buyer_id: buyerId },
+      identity: _identityOut,
       macroData: {
         buyer_id: buyerId,
         name: macroInfo.associateName || macroInfo.identity?.name || '',
         curr_pin: macroInfo.currPin || macroInfo.identity?.curr_pin || '',
         max_pin: macroInfo.maxPin || macroInfo.identity?.highest_pin || '',
-        photo_url: macroInfo.photoUrl || macroInfo.identity?.photo_url || '',
+        photo_url: _resolvedPhoto,
         kyc_status: macroInfo.kycStatus || macroInfo.identity?.kyc_status || '',
         join_date: macroInfo.joinDate || macroInfo.identity?.join_date || '',
         total_pv: firstDefined(macroInfo.totalPv, macroInfo.total_pv, 0),

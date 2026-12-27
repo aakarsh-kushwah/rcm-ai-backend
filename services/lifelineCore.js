@@ -1,3 +1,4 @@
+const { pickBestPhoto } = require('./rcmAvatarService');
 'use strict';
 /* rcm-patch-v2 */
 const sanitizeMonthKeyParam = (v) => {
@@ -824,8 +825,7 @@ async function loadRecentJoiningIdentities(cutoffDate, endDate = null) {
   }
 }
 
-const pickPhoto = (identity = {}) =>
-  identity.custom_photo_url || identity.profile_photo_url || identity.photo_url || null;
+const pickPhoto = (identity = {}) => pickBestPhoto(identity);
 const pickMobile = (identity = {}) => identity.mobile_no || identity.mobile || '';
 const pickPin = (identity = {}) =>
   identity.max_pin || identity.highest_pin || identity.curr_pin || identity.pin || null;
@@ -2625,7 +2625,7 @@ async function buildSubtreeOverview({
       total_members: leg.members,
       active_members: legActivePurchasers,
       active_purchasers: legActivePurchasers,
-      inactive_members: leg.inactive,
+      inactive_members: useLiveLegActive ? Math.max(0, leg.members - leg.terminated - legActivePurchasers) : leg.inactive,
       terminated_members: leg.terminated,
       status: head.status,
       has_children: (effectiveTree.childrenMap.get(String(head.buyer_id)) || []).length > 0

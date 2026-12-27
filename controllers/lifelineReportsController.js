@@ -656,6 +656,10 @@ function filterParts(ctx, scope, bucket, filters) {
       where.push(`${pv} <= :maxPv`);
       scope.params.maxPv = filters.maxPv;
     }
+    if (filters.maxPvExcl !== null && filters.maxPvExcl !== undefined) {
+      where.push(`${pv} < :maxPvExcl`);
+      scope.params.maxPvExcl = filters.maxPvExcl;
+    }
     if (filters.targetPv !== null) {
       where.push(`${pv} = :targetPv`);
       scope.params.targetPv = filters.targetPv;
@@ -670,7 +674,7 @@ function filterParts(ctx, scope, bucket, filters) {
 function hasRowFilters(filters, bucket) {
   if (filters.pureConsumers) return true;
   if (bucket !== 'active') return false;
-  return filters.minPv !== null || filters.maxPv !== null || filters.targetPv !== null;
+  return filters.minPv !== null || filters.maxPv !== null || (filters.maxPvExcl !== null && filters.maxPvExcl !== undefined) || filters.targetPv !== null;
 }
 
 async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, cursor, wantFilteredCount }) {
@@ -701,26 +705,35 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
           where.push('av.self_pv >= :minPv');
           params.minPv = filters.minPv;
         }
+        const legOnlyWhere = [...where].join(' AND ');
+        const legOnlyParams = { ...params };
         if (filters.maxPv !== null) {
           where.push('av.self_pv <= :maxPv');
           params.maxPv = filters.maxPv;
+        }
+        if (filters.maxPvExcl !== null && filters.maxPvExcl !== undefined) {
+          where.push('av.self_pv < :maxPvExcl');
+          params.maxPvExcl = filters.maxPvExcl;
         }
         if (filters.targetPv !== null) {
           where.push('av.self_pv = :targetPv');
           params.targetPv = filters.targetPv;
         }
+        const isAsc = filters.sortDir === 'asc';
         const baseWhere = where.join(' AND ');
         const pageWhere = [...where];
         if (cursor) {
           pageWhere.push(
-            '(av.self_pv < CAST(:cPv AS DECIMAL(14,4)) OR (av.self_pv = CAST(:cPv AS DECIMAL(14,4)) AND av.buyer_id > :cId))'
+            isAsc
+              ? '(av.self_pv > CAST(:cPv AS DECIMAL(14,4)) OR (av.self_pv = CAST(:cPv AS DECIMAL(14,4)) AND av.buyer_id > :cId))'
+              : '(av.self_pv < CAST(:cPv AS DECIMAL(14,4)) OR (av.self_pv = CAST(:cPv AS DECIMAL(14,4)) AND av.buyer_id > :cId))'
           );
           params.cPv = String(cursor.pv);
           params.cId = Number(cursor.id);
         }
         const lim = Math.max(1, Math.min(25001, Math.floor(limit)));
         const off = cursor ? 0 : Math.max(0, Math.floor(offset || 0));
-        const [rows, cntRows] = await Promise.all([
+        const [rows, cntRows, clubRows] = await Promise.all([
           qs(
             sq,
             `SELECT av.buyer_id AS buyer_id,
@@ -733,7 +746,7 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
                     COALESCE(av.amt, 0) AS sel_amt
                FROM rcm_active_view av
               WHERE ${pageWhere.join(' AND ')}
-              ORDER BY av.self_pv DESC, av.buyer_id ASC
+              ORDER BY av.self_pv ${isAsc ? 'ASC' : 'DESC'}, av.buyer_id ASC
               LIMIT ${lim} OFFSET ${off}`,
             params
           ),
@@ -741,13 +754,48 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
             ? Promise.resolve(null)
             : qs(
                 sq,
-                `SELECT COUNT(*) AS c FROM rcm_active_view av WHERE ${baseWhere}`,
+                `SELECT COUNT(*) AS c,
+                        COALESCE(SUM(av.self_pv), 0) AS sum_pv,
+                        COALESCE(SUM(av.amt), 0) AS sum_amt
+                   FROM rcm_active_view av
+                  WHERE ${baseWhere}`,
                 params
+              ),
+          cursor
+            ? Promise.resolve(null)
+            : qs(
+                sq,
+                `SELECT COUNT(*) AS c_all,
+                        SUM(CASE WHEN av.self_pv >= 100   AND av.self_pv < 1500  THEN 1 ELSE 0 END) AS c_100,
+                        SUM(CASE WHEN av.self_pv >= 1500  AND av.self_pv < 2500  THEN 1 ELSE 0 END) AS c_1500,
+                        SUM(CASE WHEN av.self_pv >= 2500  AND av.self_pv < 5000  THEN 1 ELSE 0 END) AS c_2500,
+                        SUM(CASE WHEN av.self_pv >= 5000  AND av.self_pv < 10000 THEN 1 ELSE 0 END) AS c_5000,
+                        SUM(CASE WHEN av.self_pv >= 10000 AND av.self_pv < 25000 THEN 1 ELSE 0 END) AS c_10000,
+                        SUM(CASE WHEN av.self_pv >= 25000 AND av.self_pv < 50000 THEN 1 ELSE 0 END) AS c_25000,
+                        SUM(CASE WHEN av.self_pv >= 50000                        THEN 1 ELSE 0 END) AS c_50000
+                   FROM rcm_active_view av
+                  WHERE ${legOnlyWhere}`,
+                legOnlyParams
               )
         ]);
+        const cRow = clubRows && clubRows[0] ? clubRows[0] : null;
         return {
           rows,
           filteredCount: cntRows ? safeNumber(cntRows[0]?.c, 0) : null,
+          filteredPv: cntRows ? round2(safeNumber(cntRows[0]?.sum_pv, 0)) : null,
+          filteredAmt: cntRows ? round2(safeNumber(cntRows[0]?.sum_amt, 0)) : null,
+          clubCounts: cRow
+            ? {
+                all: safeNumber(cRow.c_all, 0),
+                c_100: safeNumber(cRow.c_100, 0),
+                c_1500: safeNumber(cRow.c_1500, 0),
+                c_2500: safeNumber(cRow.c_2500, 0),
+                c_5000: safeNumber(cRow.c_5000, 0),
+                c_10000: safeNumber(cRow.c_10000, 0),
+                c_25000: safeNumber(cRow.c_25000, 0),
+                c_50000: safeNumber(cRow.c_50000, 0)
+              }
+            : null,
           exactCount: Boolean(cntRows)
         };
       },
@@ -761,11 +809,14 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
       const baseWhere = where.join(' AND ');
       const idCol = ctx.kind === 'tm' ? 'tm.buyer_id' : 'n.buyer_id';
 
+      const isAsc = filters.sortDir === 'asc';
       const pageWhere = [...where];
       if (cursor) {
         if (bucket === 'active') {
           pageWhere.push(
-            `(${scope.pv} < CAST(:cPv AS DECIMAL(14,4)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,4)) AND n.buyer_id > :cId))`
+            isAsc
+              ? `(${scope.pv} > CAST(:cPv AS DECIMAL(14,4)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,4)) AND n.buyer_id > :cId))`
+              : `(${scope.pv} < CAST(:cPv AS DECIMAL(14,4)) OR (${scope.pv} = CAST(:cPv AS DECIMAL(14,4)) AND n.buyer_id > :cId))`
           );
           scope.params.cPv = String(cursor.pv);
         } else {
@@ -774,7 +825,7 @@ async function fetchBucketRows(ctx, { bucket, leg, filters, limit, offset, curso
         scope.params.cId = Number(cursor.id);
       }
 
-      const order = bucket === 'active' ? `${scope.pv} DESC, n.buyer_id ASC` : `${idCol} ASC`;
+      const order = bucket === 'active' ? `${scope.pv} ${isAsc ? 'ASC' : 'DESC'}, n.buyer_id ASC` : `${idCol} ASC`;
       const lim = Math.max(1, Math.min(25001, Math.floor(limit)));
       const off = cursor ? 0 : Math.max(0, Math.floor(offset || 0));
 
@@ -842,16 +893,22 @@ const resolveRowLeg = (ctx, row) => {
 // ---------------------------------------------------------------------------
 // GET /assistant-query  (canonical buckets + keyset pagination)
 // ---------------------------------------------------------------------------
-function parseFilters(parsed) {
+function parseFilters(parsed, reqQuery = {}) {
   const num = (v) => {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(v);
     return Number.isFinite(n) ? n : null;
   };
+  const qMin = num(reqQuery.minPv);
+  const qMax = num(reqQuery.maxPv);
+  const qMaxExcl = num(reqQuery.maxPvExcl);
+  const sortRaw = String(reqQuery.sortDir || reqQuery.sort || '').trim().toLowerCase();
   return {
-    minPv: num(parsed.minPv),
-    maxPv: num(parsed.maxPv),
+    minPv: qMin !== null ? qMin : num(parsed.minPv),
+    maxPv: qMax !== null ? qMax : num(parsed.maxPv),
+    maxPvExcl: qMaxExcl !== null ? qMaxExcl : null,
     targetPv: num(parsed.targetPv),
+    sortDir: sortRaw === 'asc' ? 'asc' : 'desc',
     pureConsumers: Boolean(parsed.pureConsumers)
   };
 }
@@ -974,7 +1031,7 @@ async function buildAssistantPayload(p) {
     };
   }
 
-  const { rows: rawRows, filteredCount, exactCount } = bucketRes;
+  const { rows: rawRows, filteredCount, filteredPv = null, filteredAmt = null, clubCounts = null, exactCount } = bucketRes;
   const hasMore = rawRows.length > limit;
   const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
 
@@ -1095,6 +1152,8 @@ async function buildAssistantPayload(p) {
     nextCursor,
     count: totalCount,
     totalCount,
+    filteredTotals: filteredPv !== null ? { pv: filteredPv, amt: filteredAmt, count: totalCount } : undefined,
+    clubCounts: clubCounts || undefined,
     bucketCounts: legSource
       ? {
           active: legSource.active,
@@ -1121,7 +1180,7 @@ exports.getAssistantQuery = async (req, res) => {
     const limit = Math.min(Math.max(Math.floor(safeNumber(req.query.limit, 50)), 1), 500);
     const monthCount = Math.min(Math.max(Math.floor(safeNumber(req.query.months, 3)), 1), 12);
     const parsed = parseQuery(queryString) || {};
-    const filters = parseFilters(parsed);
+    const filters = parseFilters(parsed, req.query || {});
 
     const legRaw = req.query.leg || parsed.leg || '';
     const leg = normLeg(legRaw);
@@ -1138,8 +1197,8 @@ exports.getAssistantQuery = async (req, res) => {
     const force = isForceRefreshReq(req);
 
     const baseKey = [
-      'aq3', rootId, requestedMonthKey || 'cur', bucket, leg || 'ALL', limit, monthCount,
-      filters.minPv, filters.maxPv, filters.targetPv, filters.pureConsumers ? 1 : 0
+      'aq4', rootId, requestedMonthKey || 'cur', bucket, leg || 'ALL', limit, monthCount,
+      filters.minPv, filters.maxPv, filters.maxPvExcl, filters.targetPv, filters.sortDir, filters.pureConsumers ? 1 : 0
     ].join('|');
     const cacheKey = `${baseKey}|${cursorIn || `p${page}`}`;
 
