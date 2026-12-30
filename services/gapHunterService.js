@@ -318,8 +318,15 @@ async function scanFrontiersAndLegs(seq, mKey) {
             total_group_pv,
             COALESCE(status, 1) AS status
        FROM rcm_downline_nodes
-      WHERE month_key = :mKey
-        AND (total_group_pv > :eps OR self_pv > :eps)`,
+      WHERE month_key = :mKey AND total_group_pv > :eps
+     UNION
+     SELECT CAST(buyer_id AS CHAR) AS buyer_id,
+            CAST(parent_id AS CHAR) AS parent_id,
+            self_pv,
+            total_group_pv,
+            COALESCE(status, 1) AS status
+       FROM rcm_downline_nodes
+      WHERE month_key = :mKey AND self_pv > :eps`,
     { replacements: { mKey, eps: EPS } }
   ).catch(() => [[]]);
 
@@ -332,7 +339,6 @@ async function scanFrontiersAndLegs(seq, mKey) {
 
   const frontiers = [];
   for (const r of nodes || []) {
-    if (Number(r.status) !== 1) continue;
     const gpv = num(r.total_group_pv);
     if (gpv <= GAP_THRESHOLD) continue;
     const spv = num(r.self_pv);
@@ -388,6 +394,48 @@ async function scanFrontiersAndLegs(seq, mKey) {
     }
   }
 
+  // Enqueue depth-1 leg heads for any owner whose portal macro_pv drifted from DB head sums
+  const existingFids = new Set(frontiers.map((f) => f.buyerId));
+  const [driftHeads] = await seq.query(
+    `SELECT tm.buyer_id,
+            tm.owner_id,
+            ROUND(COALESCE(n.self_pv, 0), 2) AS self_pv,
+            ROUND(COALESCE(n.total_group_pv, 0), 2) AS group_pv,
+            ROUND(st.macro_pv - COALESCE(own.self_pv, 0) - COALESCE(hs.sum_gpv, 0), 2) AS owner_gap
+       FROM rcm_sync_state st
+       JOIN rcm_tree_members tm ON tm.owner_id = st.owner_id AND tm.depth = 1
+       JOIN rcm_downline_nodes n ON n.buyer_id = tm.buyer_id
+       LEFT JOIN rcm_downline_nodes own ON own.buyer_id = st.owner_id AND own.month_key = :mKey
+       LEFT JOIN (
+         SELECT tm2.owner_id, SUM(COALESCE(n2.total_group_pv, 0)) AS sum_gpv
+           FROM rcm_tree_members tm2
+           JOIN rcm_downline_nodes n2 ON n2.buyer_id = tm2.buyer_id AND n2.month_key = :mKey
+          WHERE tm2.depth = 1
+          GROUP BY tm2.owner_id
+       ) hs ON hs.owner_id = st.owner_id
+      WHERE st.month_key = :mKey
+        AND st.owner_id NOT IN (:superRoot)
+        AND ABS(st.macro_pv - COALESCE(own.self_pv, 0) - COALESCE(hs.sum_gpv, 0)) > :thr`,
+    { replacements: { mKey, superRoot: SUPER_ROOT_ID, thr: GAP_THRESHOLD } }
+  ).catch(() => [[]]);
+
+  let addedDrift = 0;
+  for (const dh of driftHeads || []) {
+    const bid = Number(dh.buyer_id);
+    if (!validUint32(bid) || existingFids.has(bid)) continue;
+    existingFids.add(bid);
+    frontiers.push({
+      parentId: Number(dh.owner_id) || 0,
+      buyerId: bid,
+      selfPv: round2(num(dh.self_pv)),
+      groupPv: round2(num(dh.group_pv)),
+      childSum: 0,
+      gapPv: round2(num(dh.owner_gap))
+    });
+    addedDrift += 1;
+  }
+  if (addedDrift > 0) orderFrontiers(frontiers);
+
   return { frontiers, legDrifts };
 }
 
@@ -410,7 +458,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
   const prevSelfP = prevP && prevP.month_key === mKey ? num(prevP.self_pv) : 0;
   const prevAmtP = prevP && prevP.month_key === mKey ? num(prevP.self_repurchase_amt) : 0;
   const isPRoot = Boolean(prevP && Number(prevP.root_buyer_id) === pid);
-  const inheritLeg = (!isPRoot && prevP && prevP.leg_type) ? String(prevP.leg_type).slice(0, 10) : null;
+  const inheritLeg = null; // owner-relative legs are owned by rcmActiveView + syncOverviewFast
   const inheritRoot = prevP && validUint32(prevP.root_buyer_id) ? Number(prevP.root_buyer_id) : null;
   const parentLevel = prevP ? num(prevP.level) : 1;
 
@@ -568,6 +616,53 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
     const kName = k.name ? String(k.name).slice(0, 100) : null;
 
     if (kGroupPv <= EPS) {
+      if (!prev) {
+        await seq.query(
+          `INSERT INTO rcm_downline_nodes
+             (buyer_id, parent_id, root_buyer_id, leg_type, level, name,
+              total_group_pv, self_pv, current_pv, pv, repurchase_amt, self_repurchase_amt,
+              status, month_key, is_baseline, discovered_at, last_synced_at)
+           VALUES
+             (:bid, :pidStr, :rootId, NULL, :lvl, :nm,
+              0, 0, 0, 0, 0, 0,
+              :st, :mKey, 0, :now, :now)
+           ON DUPLICATE KEY UPDATE
+             parent_id = VALUES(parent_id),
+             name = COALESCE(NULLIF(VALUES(name), ''), name),
+             status = IF(:hasSt = 1, VALUES(status), status),
+             month_key = VALUES(month_key),
+             last_synced_at = VALUES(last_synced_at)`,
+          {
+            replacements: {
+              bid: kNum,
+              pidStr,
+              rootId: inheritRoot,
+              lvl: parentLevel + 1,
+              nm: kName || `Associate #${kNum}`,
+              st: resolveSafeStatus(0),
+              hasSt: hasExplicitStatus ? 1 : 0,
+              mKey,
+              now
+            }
+          }
+        ).catch(() => {});
+        localNew += 1;
+        stats.newChildren += 1;
+        changedMembership = true;
+        continue;
+      }
+      if (String(prev.parent_id || '').trim() !== pidStr) {
+        await seq.query(
+          `UPDATE rcm_downline_nodes
+              SET parent_id = :pidStr,
+                  name = COALESCE(NULLIF(:nm, ''), name),
+                  last_synced_at = :now
+            WHERE buyer_id = :bid`,
+          { replacements: { pidStr, nm: kName, now, bid: kNum } }
+        ).catch(() => {});
+        localUpd += 1;
+        changedMembership = true;
+      }
       if (prev && prevSameMonth && (prevSelf > EPS || prevGroup > EPS) && zeroVerifyBudget > 0) {
         zeroVerifyBudget -= 1;
         await sleep(350 + jitter(200));

@@ -549,19 +549,38 @@ async function replaceOwnerView({ ownerId, monthKey, rows, deleteStale }) {
  *   4. For a 2-kid owner with one leg known (A or B), infer the sibling.
  *   Unresolved kids stay null (-> OTHER bucket) instead of fake C/D/E or buyer_id flips.
  */
-function assignOwnerLegs(directIds, legRaw, legRoot, ownerNum, viewHints = new Map(), branchHints = new Map()) {
+function assignOwnerLegs(directIds, legRaw, legRoot, ownerNum, viewHints = new Map(), branchHints = new Map(), metaHints = new Map()) {
   const ids = [...new Set(directIds)];
   const byId = new Map();
   if (ids.length === 0) return { byId, source: 'none' };
 
-  let ownerHits = 0;
+  const rawOwnerLegs = new Map();
   for (const id of ids) {
     if (Number(legRoot.get(id)) === ownerNum) {
       const l = normalizeLegCode(legRaw.get(id));
-      if (l && /^[A-Z0-9]{1,8}$/.test(l)) {
-        byId.set(id, l);
-        ownerHits += 1;
-      }
+      if (l && /^[A-Z0-9]{1,8}$/.test(l)) rawOwnerLegs.set(id, l);
+    }
+  }
+  const ownerCollapsed =
+    ids.length >= 2 &&
+    rawOwnerLegs.size === ids.length &&
+    new Set(rawOwnerLegs.values()).size === 1;
+
+  let ownerHits = 0;
+  if (!ownerCollapsed) {
+    for (const [id, l] of rawOwnerLegs) {
+      byId.set(id, l);
+      ownerHits += 1;
+    }
+  }
+
+  let metaHits = 0;
+  for (const id of ids) {
+    if (byId.has(id)) continue;
+    const ml = normalizeLegCode(metaHints.get(id));
+    if (ml && /^[A-Z0-9]{1,8}$/.test(ml)) {
+      byId.set(id, ml);
+      metaHits += 1;
     }
   }
 
@@ -604,25 +623,34 @@ function assignOwnerLegs(directIds, legRaw, legRoot, ownerNum, viewHints = new M
       byId.set(otherId, knownLeg === 'A' ? 'B' : 'A');
       return {
         byId,
-        source: ownerHits > 0 ? 'owner+pair' : (viewHits > 0 ? 'view+pair' : 'branch+pair')
+        source: metaHits > 0 ? 'meta+pair' : (ownerHits > 0 ? 'owner+pair' : (viewHits > 0 ? 'view+pair' : 'branch+pair'))
       };
+    }
+  }
+
+  if (byId.size === 0 && ownerCollapsed) {
+    for (const [id, l] of rawOwnerLegs) {
+      byId.set(id, l);
+      ownerHits += 1;
     }
   }
 
   let source = 'unresolved';
   if (byId.size === ids.length) {
-    if (branchHits > 0) source = ownerHits > 0 ? 'owner+br' : 'branch';
+    if (metaHits > 0) source = ownerHits > 0 ? 'owner+meta' : 'meta-heads';
+    else if (branchHits > 0) source = ownerHits > 0 ? 'owner+br' : 'branch';
     else if (viewHits > 0) source = ownerHits > 0 ? 'owner+view' : 'view';
     else source = 'owner-stored';
   } else if (byId.size > 0) {
-    if (branchHits > 0) source = 'part-branch';
+    if (metaHits > 0) source = 'part-meta';
+    else if (branchHits > 0) source = 'part-branch';
     else if (viewHits > 0) source = 'part-view';
     else source = 'part-owner';
   }
   return { byId, source };
 }
 
-function buildMembershipFromEdges(ownerNum, edges, viewHints = new Map(), ownerViewLegs = []) {
+function buildMembershipFromEdges(ownerNum, edges, viewHints = new Map(), ownerViewLegs = [], metaHints = new Map()) {
   const ownerStr = String(ownerNum);
   const children = new Map();
   const legRaw = new Map();
@@ -661,14 +689,22 @@ function buildMembershipFromEdges(ownerNum, edges, viewHints = new Map(), ownerV
       }
       list.push({ m: String(r.month_key || ''), l });
     }
+    const directOwnerLegs = direct
+      .filter((id) => Number(legRoot.get(id)) === ownerNum)
+      .map((id) => normalizeLegCode(legRaw.get(id)))
+      .filter((l) => l && /^[A-Z0-9]{1,8}$/.test(l));
+    const ownerCollapsed =
+      direct.length >= 2 &&
+      directOwnerLegs.length === direct.length &&
+      new Set(directOwnerLegs).size === 1;
     for (const head of direct) {
-      if (Number(legRoot.get(head)) === ownerNum && normalizeLegCode(legRaw.get(head))) continue;
+      if (!ownerCollapsed && Number(legRoot.get(head)) === ownerNum && normalizeLegCode(legRaw.get(head))) continue;
       if (viewHints.has(head)) continue;
       const seen = new Set([head]);
       const queue = [head];
       const byMonth = new Map();
-      while (queue.length > 0) {
-        const cur = queue.shift();
+      for (let qi = 0; qi < queue.length; qi += 1) {
+        const cur = queue[qi];
         const entries = legsByBuyer.get(cur);
         if (entries) {
           for (const e of entries) {
@@ -713,7 +749,7 @@ function buildMembershipFromEdges(ownerNum, edges, viewHints = new Map(), ownerV
     }
   }
 
-  const legInfo = assignOwnerLegs(direct, legRaw, legRoot, ownerNum, viewHints, branchHints);
+  const legInfo = assignOwnerLegs(direct, legRaw, legRoot, ownerNum, viewHints, branchHints, metaHints);
 
   const members = new Map(); // buyer_id -> { leg, depth }
   let frontier = [];
@@ -741,14 +777,40 @@ function buildMembershipFromEdges(ownerNum, edges, viewHints = new Map(), ownerV
   return { members, legInfo, directIds: direct, maxDepth: depth - 1 };
 }
 
-async function loadEdges() {
-  const rows = await select(
-    `SELECT buyer_id, parent_id, leg_type, root_buyer_id FROM rcm_downline_nodes WHERE parent_id IS NOT NULL LIMIT ${MAX_EDGE_ROWS + 1}`
-  );
-  if (rows.length > MAX_EDGE_ROWS) {
-    throw new Error(`TREE_TOO_LARGE_FOR_INMEMORY_REBUILD (> ${MAX_EDGE_ROWS} nodes): move to lft/rgt membership.`);
-  }
-  return rows;
+async function loadOwnerEdges(ownerNum) {
+  const owner = Number(ownerNum);
+  const ownerStr = String(owner);
+  const maxDepth = Math.max(2500, Number(process.env.RCM_CTE_MAX_DEPTH) || 25000);
+  const maxIter = Math.max(maxDepth * 4, Number(process.env.RCM_CTE_MAX_ITER) || 100000);
+
+  return sequelize.transaction(async (transaction) => {
+    await sequelize
+      .query(`SET SESSION max_recursive_iterations = ${Math.floor(maxIter)}`, { transaction })
+      .catch(() => {});
+    const [rows] = await sequelize.query(
+      `WITH RECURSIVE tree AS (
+         SELECT buyer_id, parent_id, leg_type, root_buyer_id, 1 AS depth
+           FROM rcm_downline_nodes
+          WHERE parent_id = :ownerStr AND buyer_id <> :owner
+         UNION ALL
+         SELECT n.buyer_id, n.parent_id, n.leg_type, n.root_buyer_id, t.depth + 1
+           FROM rcm_downline_nodes n
+           INNER JOIN tree t ON n.parent_id = CAST(t.buyer_id AS CHAR)
+          WHERE t.depth < :maxDepth AND n.buyer_id <> :owner
+       ) CYCLE buyer_id RESTRICT
+       SELECT buyer_id, parent_id, leg_type, root_buyer_id
+         FROM tree
+        LIMIT ${MAX_EDGE_ROWS + 1}`,
+      {
+        replacements: { owner, ownerStr, maxDepth },
+        transaction
+      }
+    );
+    if (rows.length > MAX_EDGE_ROWS) {
+      throw new Error(`OWNER_TREE_TOO_LARGE (> ${MAX_EDGE_ROWS} nodes for owner ${owner}).`);
+    }
+    return rows;
+  });
 }
 
 const bump = (obj, key) => {
@@ -780,8 +842,8 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
     }
   }
 
-  // ---- 1. membership from parent_id edges ----------------------------------------------------
-  const edges = await loadEdges();
+  // ---- 1. membership from parent_id edges (owner-scoped CTE, 20L-safe) -----------------------
+  const edges = await loadOwnerEdges(owner);
   const ownerStr = String(owner);
   const directCandidates = [
     ...new Set(
@@ -805,7 +867,24 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
     const bid = Number(r.buyer_id);
     if (bid > 0 && directSet.has(bid) && !viewHints.has(bid)) viewHints.set(bid, r.leg);
   }
-  const built = buildMembershipFromEdges(owner, edges, viewHints, ownerViewLegs);
+  let prevHeads = {};
+  const metaHints = new Map();
+  try {
+    const prevMeta = await select('SELECT leg_heads FROM rcm_tree_meta WHERE owner_id = :owner LIMIT 1', { owner });
+    const rawPrev = prevMeta[0] && prevMeta[0].leg_heads;
+    if (rawPrev) {
+      const parsed = typeof rawPrev === 'string' ? JSON.parse(rawPrev) : rawPrev;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        prevHeads = parsed;
+        for (const [legKey, headId] of Object.entries(parsed)) {
+          const l = normalizeLegCode(legKey);
+          const hid = Number(headId);
+          if (l && hid > 0) metaHints.set(hid, l);
+        }
+      }
+    }
+  } catch {}
+  const built = buildMembershipFromEdges(owner, edges, viewHints, ownerViewLegs, metaHints);
   const newMembers = built.members;
 
   const existingRows = await select(
@@ -835,18 +914,37 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
     mDelete = [];
   }
 
-  // ---- node facts (small: only active + terminated nodes) -----------------------------------
+  // ---- node facts (owner-scoped PK chunks; zero global scan + month rollover guard) ----------
   const nodeCols = await getColumnsMap('rcm_downline_nodes');
   const hasName = nodeCols.has('name');
   const hasAmt = nodeCols.has('self_repurchase_amt');
-  const activeNodeRows = await select(
-    `SELECT buyer_id, parent_id, self_pv, status
-            ${hasName ? ', name' : ''} ${hasAmt ? ', self_repurchase_amt' : ''}
-       FROM rcm_downline_nodes WHERE self_pv > 0`
-  );
-  const activeMap = new Map(activeNodeRows.map((r) => [Number(r.buyer_id), r]));
-  const termRows = await select('SELECT buyer_id FROM rcm_downline_nodes WHERE status = 0');
-  const termSet = new Set(termRows.map((r) => Number(r.buyer_id)));
+  const hasMonthKey = nodeCols.has('month_key');
+  const activeMap = new Map();
+  const termSet = new Set();
+  const memberIds = [...newMembers.keys()];
+  const NODE_CHUNK = 4000;
+  for (let i = 0; i < memberIds.length; i += NODE_CHUNK) {
+    const chunk = memberIds.slice(i, i + NODE_CHUNK);
+    const activePart = await select(
+      `SELECT buyer_id, parent_id, self_pv, status
+              ${hasName ? ', name' : ''} ${hasAmt ? ', self_repurchase_amt' : ''}
+         FROM rcm_downline_nodes
+        WHERE buyer_id IN (:chunk)
+          ${hasMonthKey ? 'AND month_key = :mKey' : ''}
+          AND self_pv > 0`,
+      { chunk, mKey }
+    );
+    for (const r of activePart) activeMap.set(Number(r.buyer_id), r);
+
+    const termPart = await select(
+      `SELECT buyer_id
+         FROM rcm_downline_nodes
+        WHERE buyer_id IN (:chunk)
+          AND status = 0`,
+      { chunk }
+    );
+    for (const r of termPart) termSet.add(Number(r.buyer_id));
+  }
 
   // ---- canonical counts (JS, identical predicate to the SQL version) -------------------------
   const byLeg = {};
@@ -983,7 +1081,7 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
     await sequelize.query(
       `INSERT INTO rcm_tree_members (owner_id, buyer_id, leg, depth, run_seq, updated_at)
        VALUES :rows
-       ON DUPLICATE KEY UPDATE leg = VALUES(leg), depth = VALUES(depth), run_seq = VALUES(run_seq), updated_at = VALUES(updated_at)`,
+       ON DUPLICATE KEY UPDATE leg = COALESCE(VALUES(leg), leg), depth = VALUES(depth), run_seq = VALUES(run_seq), updated_at = VALUES(updated_at)`,
       { replacements: { rows: part } }
     );
   }
@@ -1027,6 +1125,39 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
 
   // ---- meta + caches -------------------------------------------------------------------------
   const nowD = new Date();
+  // prevHeads already loaded before buildMembershipFromEdges
+
+  const incomingHeads = {};
+  for (const [id, l] of built.legInfo.byId.entries()) {
+    if (!l) continue;
+    // Avoid duplicate-letter collision silently replacing an already-known head
+    if (incomingHeads[l] === undefined || Number(prevHeads[l]) === Number(id)) {
+      incomingHeads[l] = id;
+    }
+  }
+
+  const mergedHeads = { ...prevHeads };
+  for (const [k, v] of Object.entries(incomingHeads)) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      mergedHeads[k] = v;
+    }
+  }
+  if (Object.keys(incomingHeads).length === 1 && incomingHeads.A && mergedHeads.B && !incomingHeads.B) {
+    console.warn(`[RCM-META] owner=${owner} preserved existing leg B head (${mergedHeads.B}) during partial sync`);
+  }
+  report.membership.legHeads = mergedHeads;
+
+  const headsJson = (() => {
+    const full = JSON.stringify(mergedHeads);
+    if (full.length <= 255) return full;
+    const compact = {};
+    for (const k of ['A', 'B', 'C', 'D']) {
+      if (mergedHeads[k] !== undefined) compact[k] = mergedHeads[k];
+    }
+    const cJson = JSON.stringify(compact);
+    return cJson.length <= 255 ? cJson : '{}';
+  })();
+
   await sequelize.query(
     `INSERT INTO rcm_tree_meta
        (owner_id, member_count, leg_source, leg_heads, membership_at, reconciled_at, reconciled_ms, view_month,
@@ -1043,10 +1174,7 @@ async function reconcileOwnerInternal({ owner, mKey, force, dryRun, minIntervalM
         owner,
         cnt: newMembers.size,
         src: built.legInfo.source,
-        heads: (() => {
-          const j = JSON.stringify(report.membership.legHeads);
-          return j.length <= 255 ? j : '{}';
-        })(),
+        heads: headsJson,
         now: nowD,
         nowMs: nowD.getTime(),
         mKey,
