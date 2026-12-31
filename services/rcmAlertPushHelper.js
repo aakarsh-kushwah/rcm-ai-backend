@@ -14,15 +14,36 @@ const profileCache = new Map();
 const burstTracker = new Map();
 
 // Club / PV tag formatter (1500 PV bina kisi club name ke)
+const CLUB_PUSH_TIERS = [50000, 25000, 10000, 5000, 2500, 1500];
+
+function getCrossedClubTier(prevPv, newPv) {
+  const prev = Math.max(0, Number(prevPv || 0));
+  const curr = Math.max(0, Number(newPv || 0));
+  if (curr < 1500) return null;
+  for (const tier of CLUB_PUSH_TIERS) {
+    if (curr >= tier && prev < tier) return tier;
+  }
+  return null;
+}
+
+const CLUB_ICON_MAP = {
+  50000: 'https://www.teamdekho.in/crown-club.webp',
+  25000: 'https://www.teamdekho.in/star-diamond-club.webp',
+  10000: 'https://www.teamdekho.in/super-diamond-club.webp',
+  5000:  'https://www.teamdekho.in/diamond-club.webp',
+  2500:  'https://www.teamdekho.in/maskable-192.png',
+  1500:  'https://www.teamdekho.in/maskable-192.png',
+};
+
 function getPvClubTag(pv) {
   const n = Number(pv || 0);
-  if (n >= 50000) return { label: 'Crown Club', minTier: 50000, priority: 'HIGH' };
-  if (n >= 25000) return { label: 'Star Diamond Club', minTier: 25000, priority: 'HIGH' };
-  if (n >= 10000) return { label: 'Super Diamond Club', minTier: 10000, priority: 'HIGH' };
-  if (n >= 5000)  return { label: 'Diamond Club', minTier: 5000, priority: 'HIGH' };
-  if (n >= 2500)  return { label: 'Pre-Diamond Club', minTier: 2500, priority: 'MEDIUM' };
-  if (n >= 1500)  return { label: '1500 PV', minTier: 1500, priority: 'MEDIUM' };
-  if (n >= 500)   return { label: '500+ PV', minTier: 500, priority: 'NORMAL' };
+  if (n >= 50000) return { label: 'Crown Club', minTier: 50000, priority: 'HIGH', icon: CLUB_ICON_MAP[50000] };
+  if (n >= 25000) return { label: 'Star Diamond Club', minTier: 25000, priority: 'HIGH', icon: CLUB_ICON_MAP[25000] };
+  if (n >= 10000) return { label: 'Super Diamond Club', minTier: 10000, priority: 'HIGH', icon: CLUB_ICON_MAP[10000] };
+  if (n >= 5000)  return { label: 'Diamond Club', minTier: 5000, priority: 'HIGH', icon: CLUB_ICON_MAP[5000] };
+  if (n >= 2500)  return { label: 'Pre-Diamond Club', minTier: 2500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[2500] };
+  if (n >= 1500)  return { label: '1500+ PV Club', minTier: 1500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[1500] };
+  if (n >= 500)   return { label: '500+ PV', minTier: 500, priority: 'NORMAL', icon: 'https://www.teamdekho.in/maskable-192.png' };
   return null;
 }
 
@@ -73,19 +94,20 @@ function buildShortPushMessage({ buyerName, buyerId, pv, alertType }) {
   const name = String(buyerName || 'Associate').trim();
   const id = String(buyerId || '').trim();
   const pvNum = Math.round(Number(pv || 0));
+  const pvFormatted = pvNum.toLocaleString('en-IN');
 
   if (alertType === 'NEW_JOINING') {
     return {
       title: 'New Joining',
-      body: id ? `${name} (ID: ${id})` : name,
+      body: id ? (name + ' - AB ID: ' + id) : name,
     };
   }
 
   const tag = getPvClubTag(pvNum);
-  const label = tag ? tag.label : `${pvNum} PV`;
-  const title = alertType === 'REPEAT_BILL' ? `Repeat Purchase${SEP}${label}` : label;
-  const body = id ? `${name} (ID: ${id})${SEP}${pvNum} PV` : `${name}${SEP}${pvNum} PV`;
-  return { title, body };
+  const title = tag ? tag.label : (pvFormatted + ' PV');
+  const line1 = id ? (name + ' - AB ID: ' + id) : name;
+  const line2 = pvFormatted + ' PV Done';
+  return { title, body: line1 + '\n' + line2 };
 }
 
 function allowBurstForOwner(ownerKey) {
@@ -111,7 +133,7 @@ async function resolveOwnerPushProfile(ownerId) {
 
   try {
     let [users] = await sequelize.query(
-      'SELECT id, fcm_token FROM users WHERE rcm_buyer_id = :id OR rcm_id = :id LIMIT 1',
+      'SELECT id, fcm_token FROM users WHERE rcm_buyer_id = :id OR rcm_id = :id ORDER BY (rcm_buyer_id = :id) DESC, updated_at DESC LIMIT 1',
       { replacements: { id: key }, type: sequelize.QueryTypes.SELECT }
     ).then((rows) => [rows]).catch(() => [[]]);
 
@@ -166,6 +188,7 @@ async function sendAlertPushIfEligible({
   buyerName = '',
   buyerId = '',
   pv = 0,
+  prevPv = 0,
   alertType = 'NEW_BILL',
 }) {
   try {
@@ -178,8 +201,12 @@ async function sendAlertPushIfEligible({
     if (!shouldSendForLeg({ leg, focusLeg, pv })) {
       return { skipped: true, reason: 'NON_FOCUS_LEG' };
     }
-    if (alertType !== 'NEW_JOINING' && Number(pv || 0) < 500) {
-      return { skipped: true, reason: 'BELOW_MIN_PV' };
+    if (alertType === 'NEW_JOINING' || alertType === 'REACTIVATED') {
+      return { skipped: true, reason: 'IN_APP_ONLY_EVENT' };
+    }
+    const crossedTier = getCrossedClubTier(prevPv, pv);
+    if (!crossedTier) {
+      return { skipped: true, reason: 'NO_CLUB_CROSSING' };
     }
 
     const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, alertType });
@@ -224,8 +251,12 @@ async function dispatchAlertPushForRow(saved) {
   if (!shouldSendForLeg({ leg: saved.leg, focusLeg: profile.focusLeg, pv: saved.pv })) {
     return { skipped: true, reason: 'NON_FOCUS_LEG' };
   }
-  if (saved.alert_type !== 'NEW_JOINING' && Number(saved.pv || 0) < 500) {
-    return { skipped: true, reason: 'BELOW_MIN_PV' };
+  if (saved.alert_type === 'NEW_JOINING' || saved.alert_type === 'REACTIVATED') {
+    return { skipped: true, reason: 'IN_APP_ONLY_EVENT' };
+  }
+  const crossedTier = getCrossedClubTier(saved.prev_pv, saved.pv);
+  if (!crossedTier) {
+    return { skipped: true, reason: 'NO_CLUB_CROSSING' };
   }
   if (!allowBurstForOwner(ownerKey)) {
     return { skipped: true, reason: 'BURST_THROTTLED' };
@@ -240,6 +271,7 @@ async function dispatchAlertPushForRow(saved) {
     buyerName: saved.buyer_name,
     buyerId: saved.buyer_id,
     pv: saved.pv,
+    prevPv: saved.prev_pv,
     alertType: saved.alert_type,
   });
 }
