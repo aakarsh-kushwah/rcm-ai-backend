@@ -59,28 +59,15 @@ const isDeadTokenError = (error) => {
 };
 
 /** Branded notification: logo, badge, banner, action buttons, deep link. */
-const buildRichMessage = ({ title, body, imageUrl, actionUrl, dataPayload, tokens }) => {
+const buildRichMessage = ({ title, body, imageUrl, actionUrl, icon, badge, dataPayload, data, tokens }) => {
+    const mergedData = { ...(data || {}), ...(dataPayload || {}) };
+    if (icon && !mergedData.icon) mergedData.icon = icon;
+    if (badge && !mergedData.badge) mergedData.badge = badge;
+
     const finalTitle = title || DEFAULT_TITLE;
     const finalBody = body || "";
-    const finalImage = sanitizeImageUrl(imageUrl);
-    const finalActionPath = actionUrl || DEFAULT_ACTION_PATH;
-
-    const notification = { title: finalTitle, body: finalBody };
-    if (finalImage) notification.imageUrl = finalImage;
-
-    const webNotification = {
-        title: finalTitle,
-        body: finalBody,
-        icon: (dataPayload && dataPayload.icon) || "https://www.teamdekho.in/icons/maskable-192.png",
-        badge: (dataPayload && dataPayload.badge) || "https://www.teamdekho.in/icons/maskable-192.png",
-        vibrate: [200, 100, 200],
-        requireInteraction: true,
-        actions: [
-            { action: "open_url", title: "🚀 Open App" },
-            { action: "dismiss", title: "Dismiss" },
-        ],
-    };
-    if (finalImage) webNotification.image = finalImage;
+    const finalImage = sanitizeImageUrl(imageUrl || mergedData.image || mergedData.imageUrl);
+    const finalActionPath = actionUrl || mergedData.url || mergedData.route || DEFAULT_ACTION_PATH;
 
     return {
         webpush: {
@@ -88,7 +75,7 @@ const buildRichMessage = ({ title, body, imageUrl, actionUrl, dataPayload, token
             fcmOptions: { link: toAbsoluteUrl(finalActionPath) },
         },
         data: {
-            ...stringifyData(dataPayload),
+            ...stringifyData(mergedData),
             title: String(finalTitle),
             body: String(finalBody),
             image: String(finalImage || ""),

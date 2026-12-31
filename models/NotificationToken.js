@@ -62,7 +62,19 @@ module.exports = (sequelize, DataTypes) => {
         },
 
         lastNotifiedAt: { type: DataTypes.DATE, allowNull: true },
-        lastUsedAt: { type: DataTypes.DATE, defaultValue: DataTypes.NOW }
+        lastUsedAt: { type: DataTypes.DATE, defaultValue: DataTypes.NOW },
+
+        activeBuyerId: {
+            type: DataTypes.STRING(20),
+            allowNull: true,
+            comment: 'Verified RCM Lifeline Buyer ID currently logged in on this device'
+        },
+
+        lifelineVerifiedAt: {
+            type: DataTypes.DATE,
+            allowNull: true,
+            comment: 'Timestamp when backend verified RCM login/JWT for activeBuyerId'
+        }
 
     }, {
         tableName: 'NotificationTokens',
@@ -82,6 +94,10 @@ module.exports = (sequelize, DataTypes) => {
             {
                 name: 'idx_cleanup_candidates',
                 fields: ['updatedAt'] 
+            },
+            {
+                name: 'idx_active_buyer_status',
+                fields: ['activeBuyerId', 'status']
             }
         ]
     });

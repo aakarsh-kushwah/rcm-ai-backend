@@ -137,6 +137,7 @@ router.use(authMiddleware);
 
 // --- Session, Live Check & Real-Time Sync Status ---
 router.post('/logout', safe('logoutLifelines'));
+router.post('/bind-push-token', safe('bindPushToken'));
 router.post('/credentials/save', saveLifelineCredential);
 router.get('/live-check/:buyerId', routeTimeout(22000), safe('liveCheckLifelines'));
 router.get('/live-check', routeTimeout(22000), safe('liveCheckLifelines'));

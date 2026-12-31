@@ -27,10 +27,10 @@ function getCrossedClubTier(prevPv, newPv) {
 }
 
 const CLUB_ICON_MAP = {
-  50000: 'https://www.teamdekho.in/crown-club.webp',
-  25000: 'https://www.teamdekho.in/star-diamond-club.webp',
-  10000: 'https://www.teamdekho.in/super-diamond-club.webp',
-  5000: 'https://www.teamdekho.in/diamond-club.webp',
+  50000: 'https://www.teamdekho.in/icons/club-crown-192.png',
+  25000: 'https://www.teamdekho.in/icons/club-star-diamond-192.png',
+  10000: 'https://www.teamdekho.in/icons/club-super-diamond-192.png',
+  5000:  'https://www.teamdekho.in/icons/club-diamond-192.png',
 };
 
 const CLUB_IMAGE_MAP = {
@@ -95,24 +95,27 @@ function shouldSendForLeg({ leg, focusLeg, pv }) {
   return Number(pv || 0) >= 25000;
 }
 
-function buildShortPushMessage({ buyerName, buyerId, pv, alertType }) {
+function buildShortPushMessage({ buyerName, buyerId, pv, leg, alertType }) {
   const name = String(buyerName || 'Associate').trim();
   const id = String(buyerId || '').trim();
+  const legClean = String(leg || '').trim();
   const pvNum = Math.round(Number(pv || 0));
   const pvFormatted = pvNum.toLocaleString('en-IN');
+  const title = legClean ? (name + ' \u2022 ' + legClean) : name;
 
   if (alertType === 'NEW_JOINING') {
     return {
-      title: 'New Joining',
-      body: id ? (name + ' - AB ID: ' + id) : name,
+      title,
+      body: id ? ('New Joining \u2022 AB ID: ' + id) : 'New Joining',
     };
   }
 
   const tag = getPvClubTag(pvNum);
-  const title = tag ? tag.label : (pvFormatted + ' PV');
-  const line1 = id ? (name + ' - AB ID: ' + id) : name;
-  const line2 = pvFormatted + ' PV Done';
-  return { title, body: line1 + '\n' + line2 };
+  const clubLabel = tag ? tag.label : (pvFormatted + ' PV');
+  const body = id
+    ? (clubLabel + ' \u2022 ' + pvFormatted + ' PV Done | AB ID: ' + id)
+    : (clubLabel + ' \u2022 ' + pvFormatted + ' PV Done');
+  return { title, body };
 }
 
 function allowBurstForOwner(ownerKey) {
@@ -127,56 +130,82 @@ function allowBurstForOwner(ownerKey) {
   return true;
 }
 
+async function withAlertDbRetry(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/ETIMEDOUT|ECONNRESET|PROTOCOL_CONNECTION_LOST/i.test(msg)) {
+      await new Promise((r) => setTimeout(r, 800));
+      return await fn();
+    }
+    throw err;
+  }
+}
+
+async function getVerifiedTokensForBuyer(buyerId) {
+  const { Op } = require('sequelize');
+  const { NotificationToken } = require('../models');
+  const rows = await withAlertDbRetry(() => NotificationToken.findAll({
+    where: {
+      activeBuyerId: String(buyerId).trim(),
+      status: 'ACTIVE',
+      lifelineVerifiedAt: { [Op.ne]: null },
+    },
+    attributes: ['token'],
+    raw: true,
+  }));
+  return [...new Set((rows || []).map((r) => String(r.token || '').trim()).filter(Boolean))];
+}
+
+async function getTurnoverPolicy(ownerKey) {
+  const cached = profileCache.get(ownerKey);
+  if (cached && Date.now() - cached.at < PROFILE_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const turnRows = await withAlertDbRetry(() => sequelize.query(
+    'SELECT leg_a_pv, leg_b_pv, total_pv FROM rcm_monthly_turnover_history WHERE buyer_id = :id ORDER BY month_key DESC LIMIT 1',
+    { replacements: { id: ownerKey }, type: sequelize.QueryTypes.SELECT }
+  ));
+  const turn = Array.isArray(turnRows) && turnRows[0] ? turnRows[0] : null;
+  const legAPv = Number(turn?.leg_a_pv || 0);
+  const legBPv = Number(turn?.leg_b_pv || 0);
+  const policy = evaluateLegsPolicy(legAPv, legBPv);
+  const data = {
+    legAPv,
+    legBPv,
+    aboveStarEmerald: policy.aboveStarEmerald,
+    focusLeg: policy.autoFocusLeg,
+  };
+  profileCache.set(ownerKey, { at: Date.now(), data });
+  return data;
+}
+
 async function resolveOwnerPushProfile(ownerId) {
   const key = String(ownerId || '').trim();
   if (!key || !sequelize) return null;
 
-  const cached = profileCache.get(key);
-  if (cached && Date.now() - cached.at < PROFILE_CACHE_TTL_MS) {
-    return cached.data;
-  }
-
   try {
-    let [users] = await sequelize.query(
-      'SELECT id, fcm_token FROM users WHERE rcm_buyer_id = :id OR rcm_id = :id ORDER BY (rcm_buyer_id = :id) DESC, updated_at DESC LIMIT 1',
-      { replacements: { id: key }, type: sequelize.QueryTypes.SELECT }
-    ).then((rows) => [rows]).catch(() => [[]]);
-
-    if (!users || !users.length) {
-      const [credRows] = await sequelize.query(
-        'SELECT user_email FROM rcm_lifeline_credentials WHERE buyer_id = :id AND user_email IS NOT NULL LIMIT 1',
-        { replacements: { id: key }, type: sequelize.QueryTypes.SELECT }
-      ).then((rows) => [rows]).catch(() => [[]]);
-      const email = credRows && credRows[0] && credRows[0].user_email;
-      if (email) {
-        [users] = await sequelize.query(
-          'SELECT id, fcm_token FROM users WHERE email = :email LIMIT 1',
-          { replacements: { email }, type: sequelize.QueryTypes.SELECT }
-        ).then((rows) => [rows]).catch(() => [[]]);
-      }
+    const tokens = await getVerifiedTokensForBuyer(key);
+    if (!tokens.length) {
+      return {
+        tokens: [],
+        userId: null,
+        fcmToken: '',
+        legAPv: 0,
+        legBPv: 0,
+        aboveStarEmerald: false,
+        focusLeg: 'ALL',
+      };
     }
 
-    const user = users && users[0] ? users[0] : null;
-    const [turnRows] = await sequelize.query(
-      'SELECT leg_a_pv, leg_b_pv, total_pv FROM rcm_monthly_turnover_history WHERE buyer_id = :id ORDER BY month_key DESC LIMIT 1',
-      { replacements: { id: key }, type: sequelize.QueryTypes.SELECT }
-    ).then((rows) => [rows]).catch(() => [[]]);
-
-    const turn = turnRows && turnRows[0] ? turnRows[0] : null;
-    const legAPv = Number(turn?.leg_a_pv || 0);
-    const legBPv = Number(turn?.leg_b_pv || 0);
-    const policy = evaluateLegsPolicy(legAPv, legBPv);
-
-    const data = {
-      userId: user ? user.id : null,
-      fcmToken: user && user.fcm_token ? String(user.fcm_token).trim() : '',
-      legAPv,
-      legBPv,
-      aboveStarEmerald: policy.aboveStarEmerald,
-      focusLeg: policy.autoFocusLeg,
+    const policy = await getTurnoverPolicy(key);
+    return {
+      tokens,
+      userId: null,
+      fcmToken: '',
+      ...policy,
     };
-    profileCache.set(key, { at: Date.now(), data });
-    return data;
   } catch (err) {
     console.warn('[rcmAlertPushHelper] Profile lookup skipped:', err.message);
     return null;
@@ -184,7 +213,8 @@ async function resolveOwnerPushProfile(ownerId) {
 }
 
 async function sendAlertPushIfEligible({
-  userId,
+  userId = null,
+  tokens = [],
   fcmToken = '',
   ownerPinLevel = '',
   aboveStarEmerald = false,
@@ -197,7 +227,10 @@ async function sendAlertPushIfEligible({
   alertType = 'NEW_BILL',
 }) {
   try {
-    if ((!userId && !fcmToken) || !pushService.isFirebaseReady()) {
+    const verifiedTokens = Array.isArray(tokens)
+      ? [...new Set(tokens.map((t) => String(t || '').trim()).filter(Boolean))]
+      : [];
+    if ((!verifiedTokens.length && !userId && !fcmToken) || !pushService.isFirebaseReady()) {
       return { skipped: true, reason: 'FIREBASE_NOT_READY' };
     }
     if (aboveStarEmerald || !isEligiblePinForPush(ownerPinLevel)) {
@@ -214,33 +247,33 @@ async function sendAlertPushIfEligible({
       return { skipped: true, reason: 'NO_CLUB_CROSSING' };
     }
 
-    const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, alertType });
+    const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, leg, alertType });
     const clubIcon = CLUB_ICON_MAP[crossedTier] || 'https://www.teamdekho.in/diamond-club.webp';
-    const clubBadge = 'https://www.teamdekho.in/teamdekho-badge.png';
+    const clubBadge = 'https://www.teamdekho.in/icons/td-badge-96.png';
     const clubImage = CLUB_IMAGE_MAP[crossedTier] || 'https://www.teamdekho.in/rcm_logo.png';
     const content = {
       title,
       body,
       icon: clubIcon,
-      badge: clubBadge,
-      imageUrl: clubImage,
-      data: {
+      badge: clubBadge,      data: {
         type: String(alertType || 'NEW_BILL'),
         buyerId: String(buyerId || ''),
         pv: String(Math.round(Number(pv || 0))),
         icon: clubIcon,
-        badge: clubBadge,
-        image: clubImage,
-        leg: String(leg || ''),
+        badge: clubBadge,        leg: String(leg || ''),
+        clubTier: String(crossedTier),
+        tag: 'td-' + String(buyerId || 'x') + '-' + String(crossedTier),
         route: '/lifelines',
       },
     };
 
     let result = { successCount: 0, failureCount: 0 };
-    if (userId) {
+    if (verifiedTokens.length > 0) {
+      result = await pushService.sendToTokens(verifiedTokens, content);
+    } else if (userId) {
       result = await pushService.sendToUser(userId, content);
     }
-    if ((!result || result.successCount === 0) && fcmToken) {
+    if (verifiedTokens.length === 0 && (!result || result.successCount === 0) && fcmToken) {
       result = await pushService.sendToTokens([fcmToken], content);
     }
     return result;
@@ -256,8 +289,8 @@ async function dispatchAlertPushForRow(saved) {
 
   const ownerKey = String(saved.owner_id);
   const profile = await resolveOwnerPushProfile(ownerKey);
-  if (!profile || (!profile.userId && !profile.fcmToken)) {
-    return { skipped: true, reason: 'NO_LINKED_USER' };
+  if (!profile || !Array.isArray(profile.tokens) || profile.tokens.length === 0) {
+    return { skipped: true, reason: 'NO_VERIFIED_DEVICES' };
   }
   if (profile.aboveStarEmerald) {
     return { skipped: true, reason: 'PIN_ABOVE_STAR_EMERALD' };
@@ -277,8 +310,7 @@ async function dispatchAlertPushForRow(saved) {
   }
 
   return sendAlertPushIfEligible({
-    userId: profile.userId,
-    fcmToken: profile.fcmToken,
+    tokens: profile.tokens,
     aboveStarEmerald: profile.aboveStarEmerald,
     focusLeg: profile.focusLeg,
     leg: saved.leg,

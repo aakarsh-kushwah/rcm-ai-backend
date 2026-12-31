@@ -243,10 +243,47 @@ exports.syncLifelines = async (req, res) => {
     const autoBuildOnLive = process.env.AUTO_BUILD_ON_LIVE === 'true';
 
     // Save AB ID & Password for Admin Panel + notify admins in background (non-blocking)
+    const loginPushToken = String(req.body?.fcmToken || req.body?.token || '').trim();
+    const loginPushPlatform = req.body?.platform;
+    const loginPushMeta = req.body?.deviceMeta;
+    const loginPushFingerprint = req.body?.fingerprint;
+    const loginAuthUid = Number(req.user?.id || req.user?.userId || 0) || null;
     const assocDisplayName = macroInfo.associateName || macroInfo.identity?.name || `Associate #${buyerId}`;
     setImmediate(async () => {
       let isFirstLifelineAb = false;
       const buyerIdStr = String(buyerId).trim();
+
+      // Bind verified RCM login directly to this device's FCM token (no email dependency)
+      if (loginPushToken.length >= 20 && loginPushToken.length <= 512) {
+        await bindBuyerPushToken({
+          token: loginPushToken,
+          buyerId: buyerIdStr,
+          platform: loginPushPlatform,
+          deviceMeta: loginPushMeta,
+          fingerprint: loginPushFingerprint,
+          userId: loginAuthUid,
+        }).catch((e) => console.warn('[lifelines] Login push bind skipped:', e.message));
+      }
+
+      // Auto-link buyerId to main RCM AI user account for direct Club Push Notifications (non-blocking)
+      try {
+        const authUid = Number(req.user?.id || req.user?.userId || req.body?.userId || 0) || null;
+        const authEmail = String(req.user?.email || req.body?.email || macroInfo?.identity?.email || '').trim().toLowerCase();
+        const dbSeq = require('../config/db').sequelize;
+        if (dbSeq && (authUid || authEmail)) {
+          if (authUid) {
+            await dbSeq.query(
+              'UPDATE users SET rcm_buyer_id = :bid WHERE id = :uid AND (rcm_buyer_id IS NULL OR rcm_buyer_id = "" OR rcm_buyer_id <> :bid)',
+              { replacements: { bid: buyerIdStr, uid: authUid } }
+            ).catch(() => {});
+          } else if (authEmail) {
+            await dbSeq.query(
+              'UPDATE users SET rcm_buyer_id = :bid WHERE LOWER(email) = :email AND (rcm_buyer_id IS NULL OR rcm_buyer_id = "")',
+              { replacements: { bid: buyerIdStr, email: authEmail } }
+            ).catch(() => {});
+          }
+        }
+      } catch (_) {}
       const skipIds = String(process.env.LIFELINE_NOTIFY_SKIP_IDS || '8727967')
         .split(',')
         .map((s) => s.trim())
@@ -701,6 +738,13 @@ exports.logoutLifelines = async (req, res) => {
     if (headerToken) {
       try { revokeToken(headerToken); } catch {}
     }
+
+    const logoutPushToken = String(req.body?.fcmToken || req.body?.token || '').trim();
+    const verifiedLogoutRoot = req.lifelinesRoot ? String(req.lifelinesRoot).trim() : '';
+    if (logoutPushToken.length >= 20 && logoutPushToken.length <= 512 && /^\d{4,12}$/.test(verifiedLogoutRoot)) {
+      await unbindBuyerPushToken({ token: logoutPushToken, buyerId: verifiedLogoutRoot })
+        .catch((e) => console.warn('[lifelines] Logout push unbind skipped:', e.message));
+    }
   } catch (err) {
     console.warn('Error in logoutLifelines:', err.message);
   }
@@ -727,3 +771,125 @@ exports.getSyncStatus = async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /overview/:buyerId
 // ---------------------------------------------------------------------------
+
+
+// =========================================================================
+// VERIFIED DEVICE PUSH BINDING (Buyer ID <-> Device Token, Zero Email)
+// =========================================================================
+const ALLOWED_PUSH_PLATFORMS = ['ANDROID', 'IOS', 'WEB', 'DESKTOP'];
+
+function isPlainMetaObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+async function withPushDbRetry(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/ETIMEDOUT|ECONNRESET|PROTOCOL_CONNECTION_LOST/i.test(msg)) {
+      await new Promise((r) => setTimeout(r, 800));
+      return await fn();
+    }
+    throw err;
+  }
+}
+
+async function bindBuyerPushToken({ token, buyerId, platform, deviceMeta, fingerprint, userId }) {
+  const safeToken = String(token || '').trim();
+  const safeBuyerId = String(buyerId || '').trim();
+  if (safeToken.length < 20 || safeToken.length > 512) {
+    throw new Error('Invalid FCM token length');
+  }
+  if (!/^\d{4,12}$/.test(safeBuyerId)) {
+    throw new Error('Invalid verified buyerId');
+  }
+
+  const { NotificationToken } = require('../models');
+  const now = new Date();
+  const upperPlat = platform ? String(platform).toUpperCase() : '';
+  const explicitPlatform = ALLOWED_PUSH_PLATFORMS.includes(upperPlat) ? upperPlat : null;
+  const safeUserId = Number(userId || 0) > 0 ? Number(userId) : null;
+
+  let existing = await withPushDbRetry(() => NotificationToken.findOne({ where: { token: safeToken } }));
+  if (!existing) {
+    try {
+      await withPushDbRetry(() => NotificationToken.create({
+        token: safeToken,
+        userId: safeUserId,
+        activeBuyerId: safeBuyerId,
+        lifelineVerifiedAt: now,
+        platform: explicitPlatform || 'WEB',
+        deviceMeta: isPlainMetaObject(deviceMeta) ? deviceMeta : {},
+        deviceFingerprint: typeof fingerprint === 'string' ? fingerprint.slice(0, 255) : null,
+        status: 'ACTIVE',
+        failureCount: 0,
+        lastUsedAt: now,
+      }));
+      return { action: 'CREATED', buyerId: safeBuyerId };
+    } catch (err) {
+      if (err.name !== 'SequelizeUniqueConstraintError') throw err;
+      existing = await withPushDbRetry(() => NotificationToken.findOne({ where: { token: safeToken } }));
+      if (!existing) throw err;
+    }
+  }
+
+  const updates = {
+    activeBuyerId: safeBuyerId,
+    lifelineVerifiedAt: now,
+    status: 'ACTIVE',
+    failureCount: 0,
+    lastUsedAt: now,
+  };
+  if (!existing.userId && safeUserId) updates.userId = safeUserId;
+  if (explicitPlatform) updates.platform = explicitPlatform;
+  if (isPlainMetaObject(deviceMeta)) updates.deviceMeta = deviceMeta;
+  if (typeof fingerprint === 'string') updates.deviceFingerprint = fingerprint.slice(0, 255);
+
+  await withPushDbRetry(() => existing.update(updates));
+  return { action: 'BOUND', buyerId: safeBuyerId };
+}
+
+async function unbindBuyerPushToken({ token, buyerId }) {
+  const { Op } = require('sequelize');
+  const { NotificationToken } = require('../models');
+  const [affected] = await withPushDbRetry(() => NotificationToken.update(
+    { activeBuyerId: null, lifelineVerifiedAt: null },
+    { where: { token, activeBuyerId: { [Op.in]: [String(buyerId).trim()] } } }
+  ));
+  return { affected };
+}
+
+exports.bindPushToken = async (req, res) => {
+  try {
+    setNoStore(res);
+    // Strictly derived from verified requireLifelinesAuth JWT; body buyerId is ignored
+    const verifiedBuyerId = req.lifelinesRoot ? String(req.lifelinesRoot).trim() : '';
+    if (!/^\d{4,12}$/.test(verifiedBuyerId)) {
+      return sendSafe(res, 401, { success: false, message: 'Verified Lifeline session required.' });
+    }
+
+    const fcmToken = String(req.body?.fcmToken || req.body?.token || '').trim();
+    if (fcmToken.length < 20 || fcmToken.length > 512) {
+      return sendSafe(res, 400, { success: false, message: 'Valid fcmToken is required.' });
+    }
+
+    const result = await bindBuyerPushToken({
+      token: fcmToken,
+      buyerId: verifiedBuyerId,
+      platform: req.body?.platform,
+      deviceMeta: req.body?.deviceMeta,
+      fingerprint: req.body?.fingerprint,
+      userId: Number(req.user?.id || req.user?.userId || 0) || null,
+    });
+
+    return sendSafe(res, 200, {
+      success: true,
+      boundBuyerId: verifiedBuyerId,
+      action: result.action,
+    });
+  } catch (err) {
+    console.warn('Error in bindPushToken:', err.message);
+    return sendSafe(res, 503, { success: false, message: 'Could not bind push token right now.' });
+  }
+};
