@@ -215,9 +215,9 @@ async function sendAlertPushIfEligible({
     }
 
     const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, alertType });
-    const clubIcon = (clubInfo && clubInfo.icon) || 'https://www.teamdekho.in/diamond-club.webp';
+    const clubIcon = CLUB_ICON_MAP[crossedTier] || 'https://www.teamdekho.in/diamond-club.webp';
     const clubBadge = 'https://www.teamdekho.in/teamdekho-badge.png';
-    const clubImage = (clubInfo && CLUB_IMAGE_MAP[clubInfo.minTier]) || 'https://www.teamdekho.in/rcm_logo.png';
+    const clubImage = CLUB_IMAGE_MAP[crossedTier] || 'https://www.teamdekho.in/rcm_logo.png';
     const content = {
       title,
       body,
