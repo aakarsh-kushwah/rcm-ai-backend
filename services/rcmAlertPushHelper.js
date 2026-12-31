@@ -33,6 +33,13 @@ const CLUB_ICON_MAP = {
   5000: 'https://www.teamdekho.in/diamond-club.webp',
 };
 
+const CLUB_IMAGE_MAP = {
+  50000: 'https://www.teamdekho.in/rcm_logo.png',
+  25000: 'https://www.teamdekho.in/rcm_logo.png',
+  10000: 'https://www.teamdekho.in/rcm_logo.png',
+  5000:  'https://www.teamdekho.in/rcm_logo.png',
+};
+
 function getPvClubTag(pv) {
   const n = Number(pv || 0);
   if (n >= 50000) return { label: 'Crown Club', minTier: 50000, priority: 'HIGH', icon: CLUB_ICON_MAP[50000] };
@@ -208,13 +215,22 @@ async function sendAlertPushIfEligible({
     }
 
     const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, alertType });
+    const clubIcon = (clubInfo && clubInfo.icon) || 'https://www.teamdekho.in/diamond-club.webp';
+    const clubBadge = 'https://www.teamdekho.in/teamdekho-badge.png';
+    const clubImage = (clubInfo && CLUB_IMAGE_MAP[clubInfo.minTier]) || 'https://www.teamdekho.in/rcm_logo.png';
     const content = {
       title,
       body,
+      icon: clubIcon,
+      badge: clubBadge,
+      imageUrl: clubImage,
       data: {
         type: String(alertType || 'NEW_BILL'),
         buyerId: String(buyerId || ''),
         pv: String(Math.round(Number(pv || 0))),
+        icon: clubIcon,
+        badge: clubBadge,
+        image: clubImage,
         leg: String(leg || ''),
         route: '/lifelines',
       },
