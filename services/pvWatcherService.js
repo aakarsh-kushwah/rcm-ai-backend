@@ -427,8 +427,8 @@ ON DUPLICATE KEY UPDATE
   amt = IF(VALUES(amt) > 0, VALUES(amt), rcm_active_view.amt),
   amt_known = IF(VALUES(amt) > 0, 1, rcm_active_view.amt_known),
   self_pv = VALUES(self_pv),
-  leg = VALUES(leg),
-  depth = VALUES(depth),
+  leg = IF(rcm_active_view.buyer_id = rcm_active_view.owner_id, 'SELF', COALESCE(VALUES(leg), rcm_active_view.leg)),
+  depth = IF(VALUES(depth) > 0, VALUES(depth), rcm_active_view.depth),
   updated_at = VALUES(updated_at)`;
 
 function pairPredicate(rows) {
@@ -441,11 +441,57 @@ function pairPredicate(rows) {
   return { where, params };
 }
 
+let _defaultAlertSvc = null;
+function getDefaultPurchaseAlertHandler() {
+  if (_defaultAlertSvc === null) {
+    try {
+      _defaultAlertSvc = require('./rcmAlertService');
+    } catch (e) {
+      _defaultAlertSvc = false;
+      warn('HOOK', e);
+    }
+  }
+  return _defaultAlertSvc && typeof _defaultAlertSvc.processMemberAlertDelta === 'function'
+    ? (p) => _defaultAlertSvc.processMemberAlertDelta({
+        ownerId: p.ownerId,
+        buyerId: p.buyerId,
+        leg: p.leg || '',
+        newPv: p.newPv,
+        prevPv: p.prevPv,
+        newAmt: p.amt,
+        monthKey: p.monthKey,
+      })
+    : null;
+}
+
+const ALERT_CONCURRENCY = 4;
+const ALERT_QUEUE_MAX = 5000;
+const alertQueue = [];
+let alertActive = 0;
+
+function drainAlertQueue() {
+  while (alertActive < ALERT_CONCURRENCY && alertQueue.length > 0) {
+    const job = alertQueue.shift();
+    alertActive += 1;
+    Promise.resolve()
+      .then(job)
+      .catch((e) => warn('HOOK', e))
+      .finally(() => {
+        alertActive -= 1;
+        drainAlertQueue();
+      });
+  }
+}
+
 function emitDelta(payload) {
-  if (!onPurchaseDelta) return;
-  try {
-    Promise.resolve(onPurchaseDelta(payload)).catch((e) => warn('HOOK', e));
-  } catch (e) { warn('HOOK', e); }
+  const handler = onPurchaseDelta || getDefaultPurchaseAlertHandler();
+  if (!handler) return;
+  if (alertQueue.length >= ALERT_QUEUE_MAX) {
+    warn('HOOK', new Error('alertQueue full, dropping oldest delta'));
+    alertQueue.shift();
+  }
+  alertQueue.push(() => handler(payload));
+  drainAlertQueue();
 }
 
 // Node table is the source of truth, so PV can also go DOWN (returns / cancellations).
@@ -509,21 +555,29 @@ function syncBuyers(buyerIds, monthKey, { emitAlerts = true } = {}) {
 
       // Owner's own row. Single-table UPDATE, so assignment order is left to right.
       const self = await q(
-        `SELECT av.owner_id, n.self_pv AS new_pv FROM rcm_active_view av
+        `SELECT av.owner_id, n.self_pv AS new_pv, COALESCE(n.self_repurchase_amt, 0) AS new_amt
+           FROM rcm_active_view av
            JOIN rcm_downline_nodes n ON n.buyer_id = av.buyer_id AND n.month_key = av.month_key
           WHERE av.month_key = :mKey AND av.owner_id = av.buyer_id AND av.buyer_id IN (:buyers)
             AND av.owner_id NOT IN (:excluded)
-            AND n.self_pv > :eps AND ABS(n.self_pv - av.self_pv) > :eps`,
+            AND n.self_pv > :eps
+            AND (ABS(n.self_pv - av.self_pv) > :eps
+                 OR (COALESCE(n.self_repurchase_amt, 0) > 0 AND ABS(n.self_repurchase_amt - COALESCE(av.amt, 0)) > :eps))`,
         { mKey: monthKey, buyers, eps: PV_EPS, excluded: EXCLUDED }
       );
       for (const r of self) {
         await q(
           `UPDATE rcm_active_view
               SET purchase_count = IF(:pv > self_pv + 0.05, COALESCE(purchase_count, 0) + 1, purchase_count),
+                  prev_pv = IF(:pv > self_pv + 0.05, self_pv, prev_pv),
+                  last_added_pv = IF(:pv > self_pv + 0.05, ROUND(:pv - self_pv, 2), last_added_pv),
+                  last_purchase_at = IF(:pv > self_pv + 0.05, :now, last_purchase_at),
+                  amt = IF(:amt > 0, :amt, amt),
+                  amt_known = IF(:amt > 0, 1, amt_known),
                   self_pv = :pv,
                   updated_at = :now
             WHERE month_key = :mKey AND owner_id = :id AND buyer_id = :id`,
-          { mKey: monthKey, id: r.owner_id, pv: r.new_pv, now: new Date() }
+          { mKey: monthKey, id: r.owner_id, pv: r.new_pv, amt: r.new_amt, now: new Date() }
         );
         touched.add(Number(r.owner_id));
         invalidate([Number(r.owner_id)], monthKey);

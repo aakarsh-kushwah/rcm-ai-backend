@@ -188,6 +188,7 @@ async function processMemberAlertDelta({
   newAmt = 0,
   prevPv = null,
   isNewJoining = false,
+  isReactivated = false,
   isPvDrop = false,
   silentMode = false,
   sponsorId = null,
@@ -277,6 +278,29 @@ async function processMemberAlertDelta({
       if (joinAlert) created.push(joinAlert);
     }
 
+    if (isReactivated && !silentMode) {
+      const reactAlert = await insertAlertRow({
+        owner_id: owner,
+        month_key: mKey,
+        alert_key: mKey + '|' + member + '|REACTIVATED',
+        alert_type: 'REACTIVATED',
+        buyer_id: member,
+        buyer_name: resolvedName || ('Associate #' + member),
+        leg: legFormatted,
+        level: resolvedLevel,
+        pv: cleanNewPv,
+        prev_pv: cleanPrevPv || 0,
+        added_pv: cleanNewPv > (cleanPrevPv || 0) ? round2(cleanNewPv - (cleanPrevPv || 0)) : 0,
+        amt: cleanNewAmt,
+        sponsor_id: resolvedSponsorId,
+        sponsor_name: resolvedSponsorName || null,
+        parent_id: resolvedParentId,
+        parent_name: resolvedParentName || null,
+        district: resolvedDistrict
+      });
+      if (reactAlert) created.push(reactAlert);
+    }
+
     if (!isPvDrop && !silentMode && cleanNewPv > 0.05 && cleanPrevPv !== null) {
       if (cleanPrevPv <= 0.05) {
         const newBill = await insertAlertRow({
@@ -337,9 +361,9 @@ async function getAlertsForOwner(ownerId, { type = 'ALL', limit = 120 } = {}) {
   if (!ok) return { alerts: [], unreadCount: 0 };
 
   const owner = Number(ownerId);
-  const cleanLimit = Math.min(Math.max(Number(limit) || 120, 1), 250);
+  const cleanLimit = Math.min(Math.max(Number(limit) || 120, 1), 500);
   const cleanType = String(type || 'ALL').trim().toUpperCase();
-  const hasTypeFilter = ['NEW_BILL', 'REPEAT_BILL', 'NEW_JOINING'].includes(cleanType);
+  const hasTypeFilter = ['NEW_BILL', 'REPEAT_BILL', 'NEW_JOINING', 'REACTIVATED'].includes(cleanType);
 
   const sql = 'SELECT * FROM rcm_group_alerts WHERE owner_id = :owner ' +
     (hasTypeFilter ? 'AND alert_type = :type ' : '') +
