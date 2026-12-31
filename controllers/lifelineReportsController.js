@@ -1762,7 +1762,7 @@ exports.getGroupAlerts = async (req, res) => {
     if (!rootId) return undefined;
 
     const type = String(req.query.type || 'ALL').trim().toUpperCase();
-    const limit = Math.min(Math.max(safeNumber(req.query.limit, 120), 1), 250);
+    const limit = Math.min(Math.max(safeNumber(req.query.limit, 120), 1), 500);
     const force = isForceRefreshReq(req);
 
     const result = await coalesce(
