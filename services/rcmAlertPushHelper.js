@@ -31,8 +31,8 @@ const CLUB_ICON_MAP = {
   25000: 'https://www.teamdekho.in/star-diamond-club.webp',
   10000: 'https://www.teamdekho.in/super-diamond-club.webp',
   5000:  'https://www.teamdekho.in/diamond-club.webp',
-  2500:  'https://www.teamdekho.in/maskable-192.png',
-  1500:  'https://www.teamdekho.in/maskable-192.png',
+  2500:  'https://www.teamdekho.in/icons/maskable-192.png',
+  1500:  'https://www.teamdekho.in/icons/maskable-192.png',
 };
 
 function getPvClubTag(pv) {
@@ -43,7 +43,7 @@ function getPvClubTag(pv) {
   if (n >= 5000)  return { label: 'Diamond Club', minTier: 5000, priority: 'HIGH', icon: CLUB_ICON_MAP[5000] };
   if (n >= 2500)  return { label: 'Pre-Diamond Club', minTier: 2500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[2500] };
   if (n >= 1500)  return { label: '1500+ PV Club', minTier: 1500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[1500] };
-  if (n >= 500)   return { label: '500+ PV', minTier: 500, priority: 'NORMAL', icon: 'https://www.teamdekho.in/maskable-192.png' };
+  if (n >= 500)   return { label: '500+ PV', minTier: 500, priority: 'NORMAL', icon: 'https://www.teamdekho.in/icons/maskable-192.png' };
   return null;
 }
 

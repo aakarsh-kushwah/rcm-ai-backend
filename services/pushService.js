@@ -71,8 +71,8 @@ const buildRichMessage = ({ title, body, imageUrl, actionUrl, dataPayload, token
     const webNotification = {
         title: finalTitle,
         body: finalBody,
-        icon: (dataPayload && dataPayload.icon) || "https://www.teamdekho.in/maskable-192.png",
-        badge: (dataPayload && dataPayload.badge) || "https://www.teamdekho.in/favicon-32.png",
+        icon: (dataPayload && dataPayload.icon) || "https://www.teamdekho.in/icons/maskable-192.png",
+        badge: (dataPayload && dataPayload.badge) || "https://www.teamdekho.in/icons/maskable-192.png",
         vibrate: [200, 100, 200],
         requireInteraction: true,
         actions: [
