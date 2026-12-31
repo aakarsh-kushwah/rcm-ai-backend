@@ -30,9 +30,7 @@ const CLUB_ICON_MAP = {
   50000: 'https://www.teamdekho.in/crown-club.webp',
   25000: 'https://www.teamdekho.in/star-diamond-club.webp',
   10000: 'https://www.teamdekho.in/super-diamond-club.webp',
-  5000:  'https://www.teamdekho.in/diamond-club.webp',
-  2500:  'https://www.teamdekho.in/icons/maskable-192.png',
-  1500:  'https://www.teamdekho.in/icons/maskable-192.png',
+  5000: 'https://www.teamdekho.in/diamond-club.webp',
 };
 
 function getPvClubTag(pv) {
