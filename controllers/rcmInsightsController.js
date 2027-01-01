@@ -50,38 +50,22 @@ async function rcmGetWithSession(session, path, params = {}) {
 
 exports.getBillingTimer = async (req, res) => {
   try {
+    const ownerId = String(req.lifelinesRoot || '').trim();
+    if (!/^\d{4,12}$/.test(ownerId)) {
+      return res.status(401).json({ success: false, message: 'Verified RCM session required.' });
+    }
+
     const cacheKey = 'billing_timer';
     const hit = getCached(cacheKey);
     if (hit) return res.json({ success: true, cached: true, data: hit });
 
-    const { data: raw } = await axios.get(`${RCM_API_BASE}/api/app/billing-timer`, {
-      timeout: 10000,
-      headers: { Accept: 'application/json' }
-    });
-
-    const d = raw?.data || raw || {};
-    // Ensure current IST month always appears for the active financial year (even if 0 PV)
-    if (year === getCurrentFinancialYear()) {
-      const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
-      const curMonthNo = nowIst.getUTCMonth() + 1;
-      const curYearNum = nowIst.getUTCFullYear();
-      const MONTH_FULL = [
-        '', 'January', 'February', 'March', 'April', 'May', 'June',
-        'July', 'August', 'September', 'October', 'November', 'December'
-      ];
-      const hasCurMonth = months.some((m) => Number(m.monthNo) === curMonthNo);
-      if (!hasCurMonth) {
-        months.push({
-          fyear: year,
-          monthNo: curMonthNo,
-          monthName: `${MONTH_FULL[curMonthNo]} ${curYearNum}`,
-          pv: 0,
-          amount: 0,
-          isCurrentMonth: true
-        });
-      }
+    const session = await rcmSessionService.getSession(ownerId);
+    if (!session) {
+      return res.status(401).json({ success: false, message: 'Active RCM session not found. Please re-login.' });
     }
 
+    const raw = await rcmGetWithSession(session, '/api/billing-timer');
+    const d = raw?.data || raw || {};
     const payload = {
       showTimer: Boolean(d.show_timer),
       billingEnded: Boolean(d.billing_ended),

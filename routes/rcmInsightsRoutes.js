@@ -11,7 +11,7 @@ const requireAuth =
   lifelinesAuthModule?.lifelinesAuth;
 
 // Public/lightweight closing countdown timer
-router.get('/billing-timer', rcmInsightsController.getBillingTimer);
+router.get('/billing-timer', requireAuth, rcmInsightsController.getBillingTimer);
 
 // Authenticated user RCM insights
 router.get('/brand-categories', requireAuth, rcmInsightsController.getBrandCategories);
