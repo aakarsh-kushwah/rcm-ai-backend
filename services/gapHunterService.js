@@ -358,8 +358,13 @@ function orderFrontiers(list) {
     }
   }
   const left = list.filter((f) => !folded.has(f.buyerId));
+  const isSmallerOrWorkingLeg = (f) => {
+    if (f.legType && f.legType !== 'A') return 1;
+    if (f.groupPv > 0 && f.groupPv < 100000) return 1;
+    return 0;
+  };
   const real = left.filter((f) => net.get(f.buyerId) > GAP_THRESHOLD)
-    .sort((a, b) => net.get(b.buyerId) - net.get(a.buyerId));
+    .sort((a, b) => (isSmallerOrWorkingLeg(b) - isSmallerOrWorkingLeg(a)) || (net.get(b.buyerId) - net.get(a.buyerId)));
   const repair = left.filter((f) => net.get(f.buyerId) <= GAP_THRESHOLD)
     .sort((a, b) => Math.abs(b.gapPv) - Math.abs(a.gapPv));
   list.length = 0;
@@ -375,7 +380,8 @@ async function scanFrontiersAndLegs(seq, mKey) {
             CAST(parent_id AS CHAR) AS parent_id,
             self_pv,
             total_group_pv,
-            COALESCE(status, 1) AS status
+            COALESCE(status, 1) AS status,
+            COALESCE(UPPER(TRIM(leg_type)), '') AS leg_type
        FROM rcm_downline_nodes
       WHERE month_key = :mKey AND total_group_pv > :eps
      UNION
@@ -383,7 +389,8 @@ async function scanFrontiersAndLegs(seq, mKey) {
             CAST(parent_id AS CHAR) AS parent_id,
             self_pv,
             total_group_pv,
-            COALESCE(status, 1) AS status
+            COALESCE(status, 1) AS status,
+            COALESCE(UPPER(TRIM(leg_type)), '') AS leg_type
        FROM rcm_downline_nodes
       WHERE month_key = :mKey AND self_pv > :eps`,
     { replacements: { mKey, eps: EPS } }
@@ -410,7 +417,8 @@ async function scanFrontiersAndLegs(seq, mKey) {
         selfPv: round2(spv),
         groupPv: round2(gpv),
         childSum: round2(csum),
-        gapPv: gap
+        gapPv: gap,
+        legType: r.leg_type || ''
       });
     }
   }
@@ -506,7 +514,8 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
 
   const [pRows] = await seq.query(
     `SELECT buyer_id, root_buyer_id, parent_id, leg_type, level, name,
-            self_pv, total_group_pv, self_repurchase_amt, month_key, COALESCE(status, 1) AS status
+            self_pv, total_group_pv, self_repurchase_amt, month_key, COALESCE(status, 1) AS status,
+            COALESCE(UPPER(TRIM(leg_type)), '') AS leg_type
        FROM rcm_downline_nodes
       WHERE buyer_id = :pid
       LIMIT 1`,
@@ -608,7 +617,8 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
   // 3) Load existing DB children of P + any reparented rows matching kids
   const [dbKids] = await seq.query(
     `SELECT buyer_id, parent_id, name, self_pv, total_group_pv, self_repurchase_amt,
-            month_key, COALESCE(status, 1) AS status
+            month_key, COALESCE(status, 1) AS status,
+            COALESCE(UPPER(TRIM(leg_type)), '') AS leg_type
        FROM rcm_downline_nodes
       WHERE parent_id = :pidStr`,
     { replacements: { pidStr } }
@@ -626,8 +636,9 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
     const slice = missingLookup.slice(i, i + 300);
     const [extra] = await seq.query(
       `SELECT buyer_id, parent_id, name, self_pv, total_group_pv, self_repurchase_amt,
-              month_key, COALESCE(status, 1) AS status
-         FROM rcm_downline_nodes
+              month_key, COALESCE(status, 1) AS status,
+            COALESCE(UPPER(TRIM(leg_type)), '') AS leg_type
+       FROM rcm_downline_nodes
         WHERE buyer_id IN (:ids)`,
       { replacements: { ids: slice } }
     ).catch(() => [[]]);
