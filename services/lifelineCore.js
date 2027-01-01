@@ -2762,11 +2762,13 @@ async function buildSubtreeOverview({
       hasLiveMacro && liveMacro.legsById && Object.prototype.hasOwnProperty.call(liveMacro.legsById, String(head.buyer_id))
         ? round2(safeNumber(liveMacro.legsById[String(head.buyer_id)], 0))
         : null;
+    const liveLegForPv = activeLive.exists ? (activeLive.legs || []).find((l) => l.leg === leg.letter) : null;
+    const liveActiveLegPv = liveLegForPv ? round2(safeNumber(liveLegForPv.pv ?? liveLegForPv.self_pv, 0)) : 0;
     const officialPv = isViewingPastMonth
       ? round2(firstPositive(turnoverLegPv, safeNumber(head.total_group_pv), round2(leg.pv)))
       : (liveLegPv !== null
           ? liveLegPv
-          : round2(firstPositive(safeNumber(head.total_group_pv), turnoverLegPv, round2(leg.pv))));
+          : round2(firstPositive(safeNumber(head.total_group_pv), liveActiveLegPv, round2(leg.pv))));
     const liveLeg = activeLive.exists ? (activeLive.legs || []).find((l) => l.leg === leg.letter) : null;
     const legRepurchase = isViewingPastMonth
       ? round2(leg.repurchase)
