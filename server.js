@@ -348,6 +348,8 @@ apiV1.get("/user/cart/user-data", (req, res) => {
 const lifelinesRoutes = require("./routes/lifelinesRoutes");
 app.use("/api/lifelines", lifelinesRoutes);
 app.use("/lifelines", lifelinesRoutes);
+const rcmInsightsRoutes = require("./routes/rcmInsightsRoutes");
+app.use("/api/rcm-insights", rcmInsightsRoutes);
 
 // /api/v1 is canonical; /api kept for backward compatibility
 app.use("/api/v1", apiV1);

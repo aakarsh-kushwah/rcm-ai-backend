@@ -1,0 +1,20 @@
+﻿'use strict';
+
+const express = require('express');
+const router = express.Router();
+const rcmInsightsController = require('../controllers/rcmInsightsController');
+const lifelinesAuthModule = require('../services/lifelinesAuth');
+
+const requireAuth =
+  lifelinesAuthModule?.requireLifelinesAuth ||
+  lifelinesAuthModule?.verifyToken ||
+  lifelinesAuthModule?.lifelinesAuth;
+
+// Public/lightweight closing countdown timer
+router.get('/billing-timer', rcmInsightsController.getBillingTimer);
+
+// Authenticated user RCM insights
+router.get('/brand-categories', requireAuth, rcmInsightsController.getBrandCategories);
+router.get('/purchase-history', requireAuth, rcmInsightsController.getPurchaseHistory);
+
+module.exports = router;
