@@ -5,7 +5,7 @@ function triggerRepeatBuyerFastLane(ownerId, month, year) {
   const k = `${ownerId}_${year}${String(month).padStart(2, '0')}`;
   if (_fastLaneActive.has(k)) return;
   _fastLaneActive.add(k);
-  runRepeatBuyerFastLane(Number(ownerId), Number(month), Number(year), { concurrency: 3, skipExisting: true })
+  runRepeatBuyerFastLane(Number(ownerId), Number(month), Number(year), { concurrency: 1, skipExisting: true })
     .catch((e) => console.warn('[GAP-HUNTER] fast-lane err:', e?.message))
     .finally(() => _fastLaneActive.delete(k));
 }
