@@ -1457,7 +1457,7 @@ async function buildOwnerTreeFromDb(rootId) {
     ids.push(bid);
   }
 
-  const CHUNK = 4000;
+  const CHUNK = 1500;
   if (ids.length > 0) {
     for (let i = 0; i < ids.length; i += CHUNK) {
       const part = ids.slice(i, i + CHUNK);
@@ -1468,9 +1468,7 @@ async function buildOwnerTreeFromDb(rootId) {
       for (const row of rows || []) {
         addNodeToMaps(row, depthById.get(String(row.buyer_id)) ?? 1);
       }
-      if (i > 0 && i % (CHUNK * 3) === 0) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
     }
   } else {
     const directRows = await select(
