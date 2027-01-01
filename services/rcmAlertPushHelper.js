@@ -233,22 +233,14 @@ async function sendAlertPushIfEligible({
     if ((!verifiedTokens.length && !userId && !fcmToken) || !pushService.isFirebaseReady()) {
       return { skipped: true, reason: 'FIREBASE_NOT_READY' };
     }
-    if (aboveStarEmerald || !isEligiblePinForPush(ownerPinLevel)) {
-      return { skipped: true, reason: 'PIN_ABOVE_STAR_EMERALD' };
-    }
-    if (!shouldSendForLeg({ leg, focusLeg, pv })) {
-      return { skipped: true, reason: 'NON_FOCUS_LEG' };
-    }
-    if (alertType === 'NEW_JOINING' || alertType === 'REACTIVATED') {
-      return { skipped: true, reason: 'IN_APP_ONLY_EVENT' };
-    }
+    // All pins enabled for now
+    // All legs enabled for now
+    // Allow joining and reactivated push notifications
     const crossedTier = getCrossedClubTier(prevPv, pv);
-    if (!crossedTier) {
-      return { skipped: true, reason: 'NO_CLUB_CROSSING' };
-    }
+    if (!crossedTier && Number(pv || 0) < 1 && alertType !== 'NEW_JOINING' && alertType !== 'REACTIVATED') { return { skipped: true, reason: 'BELOW_1_PV' }; }
 
     const { title, body } = buildShortPushMessage({ buyerName, buyerId, pv, leg, alertType });
-    const clubIcon = CLUB_ICON_MAP[crossedTier] || 'https://www.teamdekho.in/diamond-club.webp';
+    const clubIcon = (crossedTier && CLUB_ICON_MAP[crossedTier]) || 'https://www.teamdekho.in/rcm_logo.png';
     const clubBadge = 'https://www.teamdekho.in/icons/td-badge-96.png';
     const clubImage = CLUB_IMAGE_MAP[crossedTier] || 'https://www.teamdekho.in/rcm_logo.png';
     const content = {
@@ -261,8 +253,8 @@ async function sendAlertPushIfEligible({
         pv: String(Math.round(Number(pv || 0))),
         icon: clubIcon,
         badge: clubBadge,        leg: String(leg || ''),
-        clubTier: String(crossedTier),
-        tag: 'td-' + String(buyerId || 'x') + '-' + String(crossedTier),
+        clubTier: crossedTier ? String(crossedTier) : 'NONE',
+        tag: 'td-' + String(buyerId || 'x') + '-' + String(crossedTier || 'pv'),
         route: '/lifelines',
       },
     };
@@ -292,19 +284,11 @@ async function dispatchAlertPushForRow(saved) {
   if (!profile || !Array.isArray(profile.tokens) || profile.tokens.length === 0) {
     return { skipped: true, reason: 'NO_VERIFIED_DEVICES' };
   }
-  if (profile.aboveStarEmerald) {
-    return { skipped: true, reason: 'PIN_ABOVE_STAR_EMERALD' };
-  }
-  if (!shouldSendForLeg({ leg: saved.leg, focusLeg: profile.focusLeg, pv: saved.pv })) {
-    return { skipped: true, reason: 'NON_FOCUS_LEG' };
-  }
-  if (saved.alert_type === 'NEW_JOINING' || saved.alert_type === 'REACTIVATED') {
-    return { skipped: true, reason: 'IN_APP_ONLY_EVENT' };
-  }
+  // All pins enabled for now
+  // All legs enabled for now
+  // Allow joining and reactivated push notifications
   const crossedTier = getCrossedClubTier(saved.prev_pv, saved.pv);
-  if (!crossedTier) {
-    return { skipped: true, reason: 'NO_CLUB_CROSSING' };
-  }
+  if (!crossedTier && Number(saved.pv || 0) < 1 && saved.alert_type !== 'NEW_JOINING' && saved.alert_type !== 'REACTIVATED') { return { skipped: true, reason: 'BELOW_1_PV' }; }
   if (!allowBurstForOwner(ownerKey)) {
     return { skipped: true, reason: 'BURST_THROTTLED' };
   }
