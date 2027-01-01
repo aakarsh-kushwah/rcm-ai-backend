@@ -1,4 +1,63 @@
+
+const { runRepeatBuyerFastLane } = require('./repeatBuyerFastLane');
+const _fastLaneActive = new Set();
+function triggerRepeatBuyerFastLane(ownerId, month, year) {
+  const k = `${ownerId}_${year}${String(month).padStart(2, '0')}`;
+  if (_fastLaneActive.has(k)) return;
+  _fastLaneActive.add(k);
+  runRepeatBuyerFastLane(Number(ownerId), Number(month), Number(year), { concurrency: 3, skipExisting: true })
+    .catch((e) => console.warn('[GAP-HUNTER] fast-lane err:', e?.message))
+    .finally(() => _fastLaneActive.delete(k));
+}
+
 'use strict';
+
+let _gapAlertSvc = null;
+function getGapAlertService() {
+  if (_gapAlertSvc !== null) return _gapAlertSvc;
+  try { _gapAlertSvc = require('./rcmAlertService'); } catch { _gapAlertSvc = false; }
+  return _gapAlertSvc;
+}
+
+function fireGapAlert(seq, payload) {
+  try {
+    const svc = getGapAlertService();
+    if (!svc || typeof svc.processMemberAlertDelta !== 'function' || !seq) return;
+    const bid = Number(payload.buyerId);
+    const pid = Number(payload.parentId);
+    if (!Number.isFinite(bid) || bid <= 0) return;
+
+    (async () => {
+      const targetId = payload.isNewJoining && Number.isFinite(pid) && pid > 0 ? pid : bid;
+      const [owners] = await seq.query(
+        `SELECT DISTINCT owner_id, leg, level
+           FROM rcm_tree_members
+          WHERE buyer_id = :tid AND owner_id <> :bid
+          LIMIT 40`,
+        { replacements: { tid: targetId, bid } }
+      ).catch(() => [[]]);
+
+      if (!Array.isArray(owners) || owners.length === 0) return;
+      for (const o of owners) {
+        if (typeof ownerId !== "undefined" && typeof month !== "undefined" && typeof year !== "undefined") { triggerRepeatBuyerFastLane(ownerId, month, year); }
+    await svc.processMemberAlertDelta({
+          ownerId: Number(o.owner_id),
+          buyerId: bid,
+          buyerName: payload.buyerName || '',
+          leg: o.leg || '',
+          level: payload.isNewJoining ? Number(o.level || 0) + 1 : Number(o.level || 0),
+          newPv: Number(payload.newPv || 0),
+          prevPv: payload.prevPv === null || payload.prevPv === undefined ? 0 : Number(payload.prevPv),
+          newAmt: Number(payload.amt || 0),
+          parentId: Number.isFinite(pid) && pid > 0 ? pid : null,
+          isNewJoining: Boolean(payload.isNewJoining),
+          isReactivated: Boolean(payload.isReactivated),
+          monthKey: payload.mKey || ''
+        }).catch(() => {});
+      }
+    })().catch(() => {});
+  } catch {}
+}
 /* rcm-patch-v3 */
 /* rcm-patch-v1 */
 
@@ -649,6 +708,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
         localNew += 1;
         stats.newChildren += 1;
         changedMembership = true;
+        fireGapAlert(seq, { buyerId: kNum, parentId: Number(pidStr), buyerName: kName, prevPv: 0, newPv: 0, amt: 0, isNewJoining: true, mKey });
         continue;
       }
       if (String(prev.parent_id || '').trim() !== pidStr) {
@@ -728,6 +788,7 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
       localNew += 1;
       stats.newChildren += 1;
       changedMembership = true;
+      fireGapAlert(seq, { buyerId: kNum, parentId: Number(pidStr), buyerName: kName, prevPv: 0, newPv: insSelf, amt: 0, isNewJoining: true, mKey });
 
       if (isLeaf && insSelf > EPS && leafInfoBudget > 0 && !onCooldown(amtCooldown, kNum)) {
         leafInfoBudget -= 1;
@@ -819,6 +880,19 @@ async function processFrontierWithSession(seq, scraper, activeView, session, fro
 
       if (Math.abs(nextSelf - prevSelf) > EPS) {
         await syncPvToActiveView(seq, activeView, kNum, mKey, nextSelf, now);
+      }
+      const becameActiveFromTerminated = prev && prevStatus === 0 && nextStatus === 1;
+      if (nextSelf > prevSelf + EPS || becameActiveFromTerminated) {
+        fireGapAlert(seq, {
+          buyerId: kNum,
+          parentId: Number(pidStr),
+          buyerName: kName,
+          prevPv: prevSelf,
+          newPv: nextSelf,
+          amt: prevAmt,
+          isReactivated: becameActiveFromTerminated,
+          mKey
+        });
       }
       if (parentChanged || (prevSelf <= EPS && nextSelf > EPS) || (prevSelf > EPS && nextSelf <= EPS) || prevStatus !== nextStatus) {
         changedMembership = true;
@@ -1044,6 +1118,41 @@ async function runGapHunterBody() {
           stats.processed += 1;
           markCooldown(frontierCooldown, f.buyerId, res.progress);
           if (res.changedMembership) triggerReconcile = true;
+
+          // FAST DRILL-DOWN: follow single active chain in the same tick (up to 60 hops)
+          let chainParentId = f.buyerId;
+          for (let hop = 0; hop < 60; hop++) {
+            if (Date.now() < pausedUntil) break;
+            const [activeKids] = await seq.query(
+              `SELECT buyer_id, total_group_pv, self_pv
+                 FROM rcm_downline_nodes
+                WHERE parent_id = :pid
+                  AND month_key = :mKey
+                  AND total_group_pv > 0
+                LIMIT 2`,
+              { replacements: { pid: String(chainParentId), mKey } }
+            ).catch(() => [[]]);
+
+            if (!activeKids || activeKids.length !== 1) break;
+            const nextKid = activeKids[0];
+            const nextId = Number(nextKid.buyer_id);
+            if (!nextId || nextId === chainParentId) break;
+            if (Number(nextKid.self_pv || 0) > EPS && Number(nextKid.total_group_pv || 0) <= Number(nextKid.self_pv || 0)) break;
+            if (onCooldown(frontierCooldown, nextId)) break;
+
+            await sleep(350 + jitter(150));
+            const nextFrontier = {
+              buyerId: nextId,
+              groupPv: Number(nextKid.total_group_pv || 0),
+              gapPv: Number(nextKid.total_group_pv || 0),
+            };
+            const hopRes = await processFrontierWithSession(seq, scraper, activeView, session, nextFrontier, ist, stats);
+            stats.processed += 1;
+            markCooldown(frontierCooldown, nextId, hopRes.progress);
+            if (hopRes.changedMembership) triggerReconcile = true;
+            chainParentId = nextId;
+          }
+
           done = true;
           break;
         } catch (err) {
