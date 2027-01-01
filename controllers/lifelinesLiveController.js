@@ -181,10 +181,18 @@ function startRefresh(rootId, session, { knownMacroPv = 0, includeStructure = tr
           onComplete: ({ isComplete, error }) => {
             invalidateTreeSafe(key);
             if (!error && isComplete) triggerLivePostCrawlSweep();
-            if (isComplete) refreshing.delete(key);
+            if (isComplete || error) refreshing.delete(key);
           }
         })
       );
+      if (isManual) {
+        try {
+          const smart = require('../services/smartReportService');
+          if (smart && typeof smart.syncSmartReportForRoot === 'function') {
+            smart.syncSmartReportForRoot(key, session, { pageSize: 500, maxPages: 4, delayMs: 250 }).catch(() => {});
+          }
+        } catch {}
+      }
       return { started: true, refreshing: true, throttled: false };
     } catch (err) {
       console.warn(`[LIVE CRAWLER START WARN] ${key}:`, err.message);

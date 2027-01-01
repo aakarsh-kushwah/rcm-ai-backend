@@ -1394,6 +1394,99 @@ function pruneTreeCache() {
   }
 }
 
+async function buildOwnerTreeFromDb(rootId) {
+  const rootNum = Number(rootId);
+  const rootKey = String(rootNum);
+  const startedAt = Date.now();
+  const cols = columnSql(await getNodeColumns());
+  const nodeMap = new Map();
+  const childrenMap = new Map();
+  const joinIndex = new Map();
+
+  const addNodeToMaps = (row, depthOverride = null) => {
+    if (!row || row.buyer_id === undefined || row.buyer_id === null) return;
+    const k = String(row.buyer_id);
+    if (nodeMap.has(k)) return;
+    const node = normalizeNode(row, depthOverride ?? 0);
+    if (depthOverride !== null) node.depth = depthOverride;
+    nodeMap.set(k, node);
+
+    if (node.parent_id !== null && node.parent_id !== node.buyer_id) {
+      const parentKey = String(node.parent_id);
+      let list = childrenMap.get(parentKey);
+      if (!list) {
+        list = [];
+        childrenMap.set(parentKey, list);
+      }
+      list.push(node);
+    }
+
+    let joined = node.join_date ? parseDateLoose(node.join_date) : null;
+    if (!joined && node.is_baseline === 0 && node.discovered_at) joined = parseDateLoose(node.discovered_at);
+    if (joined) {
+      const mk = monthKeyOf(joined);
+      let bucket = joinIndex.get(mk);
+      if (!bucket) {
+        bucket = [];
+        joinIndex.set(mk, bucket);
+      }
+      bucket.push(node.buyer_id);
+    }
+  };
+
+  const rootRows = await select(
+    `SELECT ${cols} FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1`,
+    { id: rootNum }
+  ).catch(() => []);
+  if (!Array.isArray(rootRows) || rootRows.length === 0) {
+    return { nodeMap, childrenMap, joinIndex, builtAt: Date.now(), truncated: false };
+  }
+  addNodeToMaps(rootRows[0], 0);
+
+  const memberRows = await select(
+    'SELECT buyer_id, depth FROM rcm_tree_members WHERE owner_id = :owner',
+    { owner: rootNum }
+  ).catch(() => []);
+
+  const depthById = new Map();
+  const ids = [];
+  for (const r of memberRows || []) {
+    const bid = Number(r.buyer_id);
+    if (!(bid > 0) || bid === rootNum) continue;
+    depthById.set(String(bid), Number(r.depth || 1));
+    ids.push(bid);
+  }
+
+  const CHUNK = 4000;
+  if (ids.length > 0) {
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const part = ids.slice(i, i + CHUNK);
+      const rows = await select(
+        `SELECT ${cols} FROM rcm_downline_nodes WHERE buyer_id IN (:ids)`,
+        { ids: part }
+      ).catch(() => []);
+      for (const row of rows || []) {
+        addNodeToMaps(row, depthById.get(String(row.buyer_id)) ?? 1);
+      }
+      if (i > 0 && i % (CHUNK * 3) === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+  } else {
+    const directRows = await select(
+      `SELECT ${cols} FROM rcm_downline_nodes WHERE parent_id = :pStr`,
+      { pStr: rootKey }
+    ).catch(() => []);
+    for (const row of directRows || []) addNodeToMaps(row, 1);
+  }
+
+  const builtAt = Date.now();
+  if (ids.length >= 5000) {
+    console.log(`[TREE BUILD SCOPED] owner=${rootNum} nodes=${nodeMap.size} ms=${builtAt - startedAt}`);
+  }
+  return { nodeMap, childrenMap, joinIndex, builtAt, truncated: false };
+}
+
 function startTreeBuild(key, rootId, fresh) {
   let entry = treeCache.get(key);
   if (entry && entry.building) return entry.building;
@@ -1404,21 +1497,19 @@ function startTreeBuild(key, rootId, fresh) {
   }
   const ref = entry;
 
-  const building = loadGlobalGraph({ fresh })
-    .then(async (graph) => {
-      let value = ref.value;
-      if (!value || value.builtAt !== graph.builtAt) {
-        value = await sliceSubtreeFromGraphAsync(graph, rootId);
-        ref.value = value;
-        if (value.nodeMap.size > 0) prewarmTree(value, rootId);
-      }
-      ref.at = Date.now();
-      return value;
-    })
-    .finally(() => {
-      if (ref.building === building) ref.building = null;
-      if (!ref.value && treeCache.get(key) === ref) treeCache.delete(key);
-    });
+  const building = (async () => {
+    if (!fresh && ref.value && (Date.now() - ref.at) < GRAPH_MIN_RELOAD_MS) {
+      return ref.value;
+    }
+    const value = await buildOwnerTreeFromDb(rootId);
+    ref.value = value;
+    ref.at = Date.now();
+    if (value.nodeMap.size > 0) prewarmTree(value, rootId);
+    return value;
+  })().finally(() => {
+    if (ref.building === building) ref.building = null;
+    if (!ref.value && treeCache.get(key) === ref) treeCache.delete(key);
+  });
 
   ref.building = building;
   return building;
@@ -1660,13 +1751,66 @@ async function syncLivePortalMacro({ rootId, session = null, force = false, mont
           rootSets.push('self_repurchase_amt = :exactSelfAmt');
           rootParams.exactSelfAmt = exactSelfAmt;
         }
+        const cleanInfoName =
+          selfInfoSnap && selfInfoSnap.ok && selfInfoSnap.name && !/^Associate\s*#/i.test(String(selfInfoSnap.name).trim())
+            ? String(selfInfoSnap.name).trim().slice(0, 100)
+            : null;
+        if (cleanInfoName && colSet.has('name')) {
+          rootSets.push(`name = IF(name IS NULL OR TRIM(name) = '' OR name LIKE 'Associate #%', :cleanInfoName, name)`);
+          rootParams.cleanInfoName = cleanInfoName;
+        }
         if (colSet.has('month_key')) rootSets.push('month_key = :monthKey');
         if (colSet.has('last_synced_at')) rootSets.push('last_synced_at = :now');
 
         if (rootSets.length > 0) {
-          await sequelize.query(
+          const [updRes] = await sequelize.query(
             `UPDATE rcm_downline_nodes SET ${rootSets.join(', ')} WHERE buyer_id = :id`,
             { replacements: rootParams }
+          ).catch(() => [{ affectedRows: 1 }]);
+          if (Number(updRes && updRes.affectedRows) === 0) {
+            const insSelf = selfPvVerified ? round2(exactSelfPv) : 0;
+            const insGpv = livePv > 0 ? round2(livePv) : insSelf;
+            const insAmt = exactSelfAmt > 0 ? round2(exactSelfAmt) : 0;
+            await sequelize.query(
+              `INSERT INTO rcm_downline_nodes
+                 (buyer_id, parent_id, root_buyer_id, leg_type, level, name,
+                  total_group_pv, self_pv, current_pv, pv, repurchase_amt, self_repurchase_amt,
+                  status, month_key, is_baseline, discovered_at, last_synced_at)
+               VALUES
+                 (:id, NULL, :id, NULL, 0, :nm,
+                  :gpv, :spv, :spv, :ipv, :amt, :amt,
+                  1, :monthKey, 0, :now, :now)
+               ON DUPLICATE KEY UPDATE
+                 total_group_pv = VALUES(total_group_pv),
+                 self_pv = IF(VALUES(self_pv) > 0, VALUES(self_pv), self_pv),
+                 current_pv = IF(VALUES(current_pv) > 0, VALUES(current_pv), current_pv),
+                 repurchase_amt = IF(VALUES(repurchase_amt) > 0, VALUES(repurchase_amt), repurchase_amt),
+                 self_repurchase_amt = IF(VALUES(self_repurchase_amt) > 0, VALUES(self_repurchase_amt), self_repurchase_amt),
+                 name = IF(name IS NULL OR TRIM(name) = '' OR name LIKE 'Associate #%', VALUES(name), name),
+                 month_key = VALUES(month_key),
+                 last_synced_at = VALUES(last_synced_at)`,
+              {
+                replacements: {
+                  id: rootNum,
+                  nm: cleanInfoName || `Associate #${rootNum}`,
+                  gpv: insGpv,
+                  spv: insSelf,
+                  ipv: Math.min(16777215, Math.max(0, Math.round(insSelf))),
+                  amt: insAmt,
+                  monthKey,
+                  now
+                }
+              }
+            ).catch(() => {});
+          }
+        }
+        if (cleanInfoName) {
+          await sequelize.query(
+            `UPDATE rcm_identities
+                SET name = :nm
+              WHERE buyer_id = :id
+                AND (name IS NULL OR TRIM(name) = '' OR name LIKE 'Associate #%')`,
+            { replacements: { nm: cleanInfoName, id: rootNum } }
           ).catch(() => {});
         }
 
@@ -2003,11 +2147,22 @@ async function buildAncestorPath(rootId, targetId, requestedMonthKey = '') {
   const chain = [];
   const visited = new Set();
   let curr = String(targetId);
+  let fallbackCols = null;
 
   for (let hop = 0; hop < 150 && curr; hop += 1) {
     if (visited.has(curr)) break;
     visited.add(curr);
-    const node = tree.nodeMap.get(curr);
+    let node = tree.nodeMap.get(curr);
+    if (!node && /^\d+$/.test(curr)) {
+      if (!fallbackCols) fallbackCols = columnSql(await getNodeColumns());
+      const dbRows = await select(
+        `SELECT ${fallbackCols} FROM rcm_downline_nodes WHERE buyer_id = :id LIMIT 1`,
+        { id: Number(curr) }
+      ).catch(() => []);
+      if (Array.isArray(dbRows) && dbRows[0]) {
+        node = normalizeNode(dbRows[0], 0);
+      }
+    }
     if (!node) break;
     chain.push(node);
     if (Number(node.buyer_id) === Number(rootId) || !node.parent_id) break;
@@ -2045,18 +2200,40 @@ async function isInSubtree(rootId, memberId) {
   if (!r || !m) return false;
   if (r === m) return true;
 
-  const tree = await loadTree(r);
-  if (tree.nodeMap.has(String(m))) return true;
-  if (tree.nodeMap.size === 0) return false;
+  const cached = treeCache.get(String(r));
+  if (cached && cached.value && cached.value.nodeMap.has(String(m))) return true;
 
-  const now = Date.now();
-  const last = freshMissAt.get(r) || 0;
-  if (now - last < FRESH_MISS_COOLDOWN_MS) return false;
-  freshMissAt.set(r, now);
-  if (freshMissAt.size > 500) freshMissAt.clear();
+  try {
+    const rows = await select(
+      `WITH RECURSIVE anc AS (
+         SELECT buyer_id, parent_id, 0 AS hop
+           FROM rcm_downline_nodes
+          WHERE buyer_id = :m
+         UNION ALL
+         SELECT n.buyer_id, n.parent_id, a.hop + 1
+           FROM anc a
+           JOIN rcm_downline_nodes n ON n.buyer_id = CAST(a.parent_id AS UNSIGNED)
+          WHERE a.hop < 120
+            AND a.buyer_id <> :r
+            AND a.parent_id IS NOT NULL
+            AND a.parent_id <> ''
+            AND a.parent_id REGEXP '^[0-9]+$'
+            AND CAST(a.parent_id AS UNSIGNED) <> a.buyer_id
+            AND CAST(a.parent_id AS UNSIGNED) <> :r
+       )
+       SELECT 1 AS ok
+         FROM anc
+        WHERE buyer_id = :r
+           OR (parent_id IS NOT NULL AND parent_id REGEXP '^[0-9]+$' AND CAST(parent_id AS UNSIGNED) = :r)
+        LIMIT 1`,
+      { r, m }
+    );
+    if (Array.isArray(rows) && rows.length > 0) return true;
+  } catch (err) {
+    console.warn('[isInSubtree CTE fallback]:', err.message);
+  }
 
-  const fresh = await loadTree(r, { fresh: true });
-  return fresh.nodeMap.has(String(m));
+  return false;
 }
 
 function isNodeTerminatedStrict(node, identity = {}) {
@@ -2943,13 +3120,7 @@ const hardRefreshAllCaches = (rootId) => {
     if (rootId !== undefined && rootId !== null) treeCache.delete(String(rootId));
     else treeCache.clear();
   } catch {}
-  try {
-    if (globalGraph && globalGraph.value && typeof patchGlobalGraphDelta === 'function') {
-      patchGlobalGraphDelta().catch((err) => console.warn('[GRAPH DELTA WARN]:', err.message));
-    } else if (typeof refreshGlobalGraph === 'function') {
-      refreshGlobalGraph().catch(() => {});
-    }
-  } catch {}
+  // Owner-scoped loadTree reads directly from DB; never trigger a full-table global graph build here.
 };
 
 setImmediate(() => {

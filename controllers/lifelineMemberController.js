@@ -189,7 +189,16 @@ exports.getMemberFullProfile = async (req, res) => {
 
     const tree = await loadTree(rootId);
     const _rawTargetNode = tree.nodeMap.get(String(memberId)) || null;
-    const targetNodeBase = _rawTargetNode ? { ..._rawTargetNode } : null;
+    let targetNodeBase = _rawTargetNode ? { ..._rawTargetNode } : null;
+    if (!targetNodeBase) {
+      const _fbRows = await select(
+        'SELECT * FROM rcm_downline_nodes WHERE buyer_id = :memberId LIMIT 1',
+        { memberId }
+      ).catch(() => []);
+      if (Array.isArray(_fbRows) && _fbRows[0]) {
+        targetNodeBase = normalizeNode(_fbRows[0], 0);
+      }
+    }
     if (!isPastMonth && targetNodeBase && typeof retrieveSessionSafely === 'function') {
       try {
         const _sess = await retrieveSessionSafely(rootId);

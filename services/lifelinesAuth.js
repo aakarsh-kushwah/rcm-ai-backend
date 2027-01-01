@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 
-const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365 days (always logged-in)
 const MAX_RATE_LIMIT_ENTRIES = 10000;
 const MAX_REVOKED_TOKENS = 10000;
 
