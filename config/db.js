@@ -182,7 +182,7 @@ const REPORT_CONCURRENCY = clamp(
   reportsPoolMax
 );
 const REPORT_QUEUE_MAX = parsePositiveInt(process.env.DB_REPORT_QUEUE_MAX, 20);
-const REPORT_QUEUE_WAIT_MS = Math.max(200, parsePositiveInt(process.env.DB_REPORT_QUEUE_WAIT_MS, 4000));
+const REPORT_QUEUE_WAIT_MS = Math.max(200, parsePositiveInt(process.env.DB_REPORT_QUEUE_WAIT_MS, 15000));
 const REPORT_CALL_TIMEOUT_MS = parsePositiveInt(process.env.DB_REPORT_CALL_TIMEOUT_MS, 6000);
 const REPORT_SLOT_MAX_MS = Math.max(2000, parsePositiveInt(process.env.DB_REPORT_SLOT_MAX_MS, 20000));
 const REPORT_RETRY_AFTER_SEC = Math.max(1, parsePositiveInt(process.env.DB_REPORT_RETRY_AFTER_SEC, 2));

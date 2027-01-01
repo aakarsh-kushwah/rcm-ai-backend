@@ -966,7 +966,7 @@ async function buildAssistantPayload(p) {
                 GROUP BY 1`,
               { o: ctx.rootId, mk: ctx.mk }
             ),
-          { timeoutMs: 4000 }
+          { timeoutMs: 15000 }
         ).catch(() => null)
       : Promise.resolve(null),
     fetchBucketRows(ctx, {
