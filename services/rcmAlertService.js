@@ -173,7 +173,7 @@ async function insertAlertRow(row) {
     socketService.emitToBuyer(Number(row.owner_id), 'lifelines:alert', saved);
   }
   if (alertPushHelper && typeof alertPushHelper.dispatchAlertPushForRow === 'function') {
-    alertPushHelper.dispatchAlertPushForRow(saved).catch(() => {});
+    alertPushHelper.dispatchAlertPushForRow(saved).then((r) => { if (r && r.skipped && r.reason !== 'NO_VERIFIED_DEVICES') console.log('[ALERT-PUSH SKIP]', saved.owner_id, saved.buyer_id, r.reason); }).catch((err) => console.warn('[ALERT-PUSH ERR]', saved.owner_id, err.message));
   }
   return saved;
 }

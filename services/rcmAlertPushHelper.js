@@ -47,7 +47,7 @@ function getPvClubTag(pv) {
   if (n >= 10000) return { label: 'Super Diamond Club', minTier: 10000, priority: 'HIGH', icon: CLUB_ICON_MAP[10000] };
   if (n >= 5000)  return { label: 'Diamond Club', minTier: 5000, priority: 'HIGH', icon: CLUB_ICON_MAP[5000] };
   if (n >= 2500)  return { label: 'Pre-Diamond Club', minTier: 2500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[2500] };
-  if (n >= 1500)  return { label: '1500+ PV Club', minTier: 1500, priority: 'MEDIUM', icon: CLUB_ICON_MAP[1500] };
+  if (n >= 1500)  return { label: '1500+ PV', minTier: 1500, priority: 'MEDIUM', icon: 'https://www.teamdekho.in/rcm_logo.png' };
   if (n >= 500)   return { label: '500+ PV', minTier: 500, priority: 'NORMAL', icon: 'https://www.teamdekho.in/icons/maskable-192.png' };
   return null;
 }
@@ -109,12 +109,19 @@ function buildShortPushMessage({ buyerName, buyerId, pv, leg, alertType }) {
       body: id ? ('New Joining \u2022 AB ID: ' + id) : 'New Joining',
     };
   }
+  if (alertType === 'REACTIVATED') {
+    return {
+      title,
+      body: id
+        ? ('Reactivated \u2022 ' + pvFormatted + ' PV | AB ID: ' + id)
+        : ('Reactivated \u2022 ' + pvFormatted + ' PV'),
+    };
+  }
 
   const tag = getPvClubTag(pvNum);
-  const clubLabel = tag ? tag.label : (pvFormatted + ' PV');
-  const body = id
-    ? (clubLabel + ' \u2022 ' + pvFormatted + ' PV Done | AB ID: ' + id)
-    : (clubLabel + ' \u2022 ' + pvFormatted + ' PV Done');
+  const isClub = tag && tag.minTier >= 5000;
+  const prefix = isClub ? (tag.label + ' \u2022 ' + pvFormatted + ' PV Done') : (pvFormatted + ' PV Purchase');
+  const body = id ? (prefix + ' | AB ID: ' + id) : prefix;
   return { title, body };
 }
 
