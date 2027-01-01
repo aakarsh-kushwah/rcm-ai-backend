@@ -70,8 +70,18 @@ const buildRichMessage = ({ title, body, imageUrl, actionUrl, icon, badge, dataP
     const finalActionPath = actionUrl || mergedData.url || mergedData.route || DEFAULT_ACTION_PATH;
 
     return {
+        notification: {
+            title: String(finalTitle),
+            body: String(finalBody),
+        },
         webpush: {
             headers: { Urgency: "high", TTL: "86400" },
+            notification: {
+                title: String(finalTitle),
+                body: String(finalBody),
+                icon: mergedData.icon || "https://www.teamdekho.in/rcm_logo.png",
+                badge: mergedData.badge || "https://www.teamdekho.in/icons/td-badge-96.png",
+            },
             fcmOptions: { link: toAbsoluteUrl(finalActionPath) },
         },
         data: {
@@ -128,6 +138,15 @@ const sendToTokens = async (deviceTokens, content) => {
         .sendEachForMulticast(buildRichMessage({ ...content, tokens: deviceTokens }));
 
     let purgedCount = 0;
+    if (response.successCount > 0) {
+        const okTokens = deviceTokens.filter((_, idx) => response.responses[idx]?.success);
+        if (okTokens.length > 0) {
+            await NotificationToken.update(
+                { lastNotifiedAt: new Date(), status: "ACTIVE", failureCount: 0 },
+                { where: { token: okTokens } }
+            ).catch(() => {});
+        }
+    }
     if (response.failureCount > 0) purgedCount = await purgeDeadTokens(deviceTokens, response);
 
     return { successCount: response.successCount, failureCount: response.failureCount, purgedCount };
