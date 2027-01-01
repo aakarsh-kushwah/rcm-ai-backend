@@ -639,7 +639,22 @@ async function getDueWatcherSessions(limit = 5) {
               )
             GROUP BY CAST(c.buyer_id AS UNSIGNED)
          ) due
-        ORDER BY due.sort_at ASC
+        ORDER BY (
+          CASE
+            WHEN EXISTS (
+              SELECT 1 FROM NotificationTokens nt
+               WHERE nt.activeBuyerId = CAST(due.buyer_id AS CHAR)
+                 AND nt.status = 'ACTIVE'
+                 AND nt.lifelineVerifiedAt IS NOT NULL
+            ) THEN 2
+            WHEN EXISTS (
+              SELECT 1 FROM rcm_lifeline_credentials lc
+               WHERE lc.buyer_id = CAST(due.buyer_id AS CHAR)
+                 AND lc.last_used_at >= DATE_SUB(:now, INTERVAL 3 DAY)
+            ) THEN 1
+            ELSE 0
+          END
+        ) DESC, due.sort_at ASC
         LIMIT ${safeLim}`,
       { replacements: { now } }
     );
