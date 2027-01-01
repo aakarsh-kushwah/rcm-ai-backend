@@ -358,13 +358,13 @@ function orderFrontiers(list) {
     }
   }
   const left = list.filter((f) => !folded.has(f.buyerId));
-  const isSmallerOrWorkingLeg = (f) => {
+  const getPriorityTier = (f) => {
+    if (Number.isFinite(f.priorityTier)) return f.priorityTier;
     if (f.legType && f.legType !== 'A') return 1;
-    if (f.groupPv > 0 && f.groupPv < 100000) return 1;
     return 0;
   };
   const real = left.filter((f) => net.get(f.buyerId) > GAP_THRESHOLD)
-    .sort((a, b) => (isSmallerOrWorkingLeg(b) - isSmallerOrWorkingLeg(a)) || (net.get(b.buyerId) - net.get(a.buyerId)));
+    .sort((a, b) => (getPriorityTier(b) - getPriorityTier(a)) || (net.get(b.buyerId) - net.get(a.buyerId)));
   const repair = left.filter((f) => net.get(f.buyerId) <= GAP_THRESHOLD)
     .sort((a, b) => Math.abs(b.gapPv) - Math.abs(a.gapPv));
   list.length = 0;
@@ -501,7 +501,60 @@ async function scanFrontiersAndLegs(seq, mKey) {
     });
     addedDrift += 1;
   }
-  if (addedDrift > 0) orderFrontiers(frontiers);
+  if (frontiers.length > 0) {
+    const [activeRows] = await seq.query(
+      `SELECT DISTINCT CAST(activeBuyerId AS UNSIGNED) AS oid
+         FROM NotificationTokens
+        WHERE status = 'ACTIVE' AND activeBuyerId IS NOT NULL AND lifelineVerifiedAt IS NOT NULL
+       UNION
+       SELECT DISTINCT CAST(buyer_id AS UNSIGNED) AS oid
+         FROM rcm_lifeline_credentials
+        WHERE last_used_at >= NOW() - INTERVAL 3 DAY`
+    ).catch(() => [[]]);
+    const activeOwners = [...new Set((activeRows || []).map((r) => Number(r.oid)).filter((n) => validUint32(n)))];
+
+    const legsByOwner = new Map();
+    for (const r of legRows || []) {
+      const oid = Number(r.owner_id);
+      if (!oid) continue;
+      if (!legsByOwner.has(oid)) legsByOwner.set(oid, []);
+      legsByOwner.get(oid).push({ leg: String(r.leg || '').toUpperCase(), pv: num(r.portal_pv) });
+    }
+    const powerLegByOwner = new Map();
+    for (const [oid, arr] of legsByOwner.entries()) {
+      if (arr.length >= 2) {
+        arr.sort((a, b) => b.pv - a.pv);
+        powerLegByOwner.set(oid, arr[0].leg);
+      }
+    }
+
+    const fids = [...new Set(frontiers.map((f) => Number(f.buyerId)).filter((n) => validUint32(n)))];
+    const tierByBuyer = new Map();
+    if (activeOwners.length > 0 && fids.length > 0) {
+      const [tmRows] = await seq.query(
+        `SELECT owner_id, buyer_id, UPPER(TRIM(COALESCE(leg, ''))) AS leg
+           FROM rcm_tree_members
+          WHERE owner_id IN (:activeOwners)
+            AND buyer_id IN (:fids)`,
+        { replacements: { activeOwners, fids } }
+      ).catch(() => [[]]);
+      for (const r of tmRows || []) {
+        const oid = Number(r.owner_id);
+        const bid = Number(r.buyer_id);
+        const leg = String(r.leg || '').toUpperCase();
+        const pLeg = powerLegByOwner.get(oid);
+        const tier = (leg && pLeg && leg !== pLeg) ? 3 : 2;
+        if (tier > (tierByBuyer.get(bid) || 0)) tierByBuyer.set(bid, tier);
+      }
+    }
+    for (const f of frontiers) {
+      const t = tierByBuyer.get(Number(f.buyerId));
+      f.priorityTier = t || ((f.legType && f.legType !== 'A') ? 1 : 0);
+    }
+    orderFrontiers(frontiers);
+  } else if (addedDrift > 0) {
+    orderFrontiers(frontiers);
+  }
 
   return { frontiers, legDrifts };
 }

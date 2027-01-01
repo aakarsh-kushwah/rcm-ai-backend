@@ -2486,7 +2486,8 @@ async function runSkeletonSync({
     queueStreamRow(viewEntry);
   };
 
-  const stack = new MaxHeap();
+  const stack = new MaxHeap();
+  let powerLeg = null;
   stack.push({
     type: 'live',
     id: root,
@@ -2640,6 +2641,14 @@ async function runSkeletonSync({
       return { k, idx, ckpt, prevK, pvJump };
     });
 
+    if (item.id === root && enrichedKids.length >= 2) {
+      let maxPv = -1;
+      let maxIdx = 0;
+      for (const ek of enrichedKids) {
+        if (ek.k.groupPv > maxPv) { maxPv = ek.k.groupPv; maxIdx = ek.idx; }
+      }
+      powerLeg = legLabel(maxIdx);
+    }
     enrichedKids.sort((a, b) => Math.abs(b.pvJump) - Math.abs(a.pvJump) || b.k.groupPv - a.k.groupPv);
 
     for (let ei = 0; ei < enrichedKids.length; ei += 1) {
@@ -2760,7 +2769,7 @@ async function runSkeletonSync({
           level: item.level + 1,
           name: k.name,
           leg,
-          priorityScore: Math.max(0, pvJump) * 1000 + k.groupPv
+          priorityScore: ((leg && powerLeg && leg !== powerLeg) ? 5e10 : 0) + Math.max(0, pvJump) * 1000 + k.groupPv
         });
       }
     }
