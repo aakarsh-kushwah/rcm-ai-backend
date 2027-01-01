@@ -3,7 +3,7 @@
 const axios = require('axios');
 const rcmSessionService = require('../services/rcmSessionService');
 
-const RCM_API_BASE = 'https://rcmapi.rcmworld.com';
+const RCM_API_BASE = 'https://ecomapi.rcmworld.com';
 const cache = new Map();
 
 function getCached(key) {
@@ -60,6 +60,28 @@ exports.getBillingTimer = async (req, res) => {
     });
 
     const d = raw?.data || raw || {};
+    // Ensure current IST month always appears for the active financial year (even if 0 PV)
+    if (year === getCurrentFinancialYear()) {
+      const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+      const curMonthNo = nowIst.getUTCMonth() + 1;
+      const curYearNum = nowIst.getUTCFullYear();
+      const MONTH_FULL = [
+        '', 'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December'
+      ];
+      const hasCurMonth = months.some((m) => Number(m.monthNo) === curMonthNo);
+      if (!hasCurMonth) {
+        months.push({
+          fyear: year,
+          monthNo: curMonthNo,
+          monthName: `${MONTH_FULL[curMonthNo]} ${curYearNum}`,
+          pv: 0,
+          amount: 0,
+          isCurrentMonth: true
+        });
+      }
+    }
+
     const payload = {
       showTimer: Boolean(d.show_timer),
       billingEnded: Boolean(d.billing_ended),
@@ -192,6 +214,68 @@ exports.getPurchaseHistory = async (req, res) => {
     return res.status(503).json({
       success: false,
       message: 'Could not fetch purchase history right now.'
+    });
+  }
+};
+
+exports.searchMembers = async (req, res) => {
+  try {
+    const ownerId = String(req.lifelinesRoot || '').trim();
+    if (!/^\d{4,12}$/.test(ownerId)) {
+      return res.status(401).json({ success: false, message: 'Verified RCM session required.' });
+    }
+
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const cacheKey = `sm:${ownerId}:${q.toLowerCase()}`;
+    const hit = getCached(cacheKey);
+    if (hit) return res.json({ success: true, cached: true, data: hit });
+
+    const { sequelize } = require('../models');
+    const isNumeric = /^\d+$/.test(q);
+    const qLower = q.toLowerCase();
+
+    const sql = isNumeric
+      ? `SELECT buyer_id, name, total_group_pv, self_pv
+         FROM rcm_downline_nodes
+         WHERE (root_buyer_id = :ownerId OR buyer_id = :ownerId)
+           AND (CAST(buyer_id AS CHAR) LIKE :idPrefix OR LOWER(name) LIKE :nameLike)
+         ORDER BY (buyer_id = :exactId) DESC, total_group_pv DESC
+         LIMIT 12`
+      : `SELECT buyer_id, name, total_group_pv, self_pv
+         FROM rcm_downline_nodes
+         WHERE (root_buyer_id = :ownerId OR buyer_id = :ownerId)
+           AND LOWER(name) LIKE :nameLike
+         ORDER BY (LOWER(name) LIKE :namePrefix) DESC, total_group_pv DESC
+         LIMIT 12`;
+
+    const rows = await sequelize.query(sql, {
+      replacements: {
+        ownerId,
+        exactId: isNumeric ? q : '0',
+        idPrefix: `${q}%`,
+        namePrefix: `${qLower}%`,
+        nameLike: `%${qLower}%`
+      },
+      type: sequelize.QueryTypes.SELECT
+    });
+
+    const results = (rows || []).map((r) => ({
+      buyerId: String(r.buyer_id),
+      name: String(r.name || '').trim(),
+      totalGroupPv: Number(r.total_group_pv || 0),
+      selfPv: Number(r.self_pv || 0)
+    }));
+
+    setCached(cacheKey, results, 30 * 1000);
+    return res.json({ success: true, cached: false, data: results });
+  } catch (err) {
+    return res.status(503).json({
+      success: false,
+      message: 'Could not search members right now.'
     });
   }
 };

@@ -16,5 +16,6 @@ router.get('/billing-timer', rcmInsightsController.getBillingTimer);
 // Authenticated user RCM insights
 router.get('/brand-categories', requireAuth, rcmInsightsController.getBrandCategories);
 router.get('/purchase-history', requireAuth, rcmInsightsController.getPurchaseHistory);
+router.get('/search-members', requireAuth, rcmInsightsController.searchMembers);
 
 module.exports = router;
